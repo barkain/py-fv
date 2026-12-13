@@ -1,6 +1,6 @@
 # py-fv: linking Python code to formal verification
 
-Status: draft v0.1
+Status: draft v0.2
 Scope: design only. No implementation yet.
 
 ## 1. Problem
@@ -71,7 +71,7 @@ A single universal IR is a trap. TLA+ is untyped set theory, Lean is dependent t
 
 | Dialect | Content | Typical backends |
 | --- | --- | --- |
-| `arith` | Pure functions. Types: `int` (ℤ), `bool`, `Fraction` (ℚ), tuples, frozen records, finite sequences. Control: `if`, `return`, recursion, `for` over `range` and `while`, both with invariant annotations. Calls to other `arith` functions and to declared externs. | Lean 4, Dafny, SMT |
+| `arith` | Pure functions. Types: `int` (ℤ), `bool`, `Fraction` (ℚ), tuples, frozen records, finite sequences. Control: `if`, `return`, recursion, `for` over `range` and `while`, both with `invariant(...)` calls (section 5.5). Calls to other `arith` functions and to declared externs. | Lean 4, Dafny, SMT |
 | `transition` | State variables, guarded atomic steps, branches and loops as program counters, resource operations (acquire, release, wait) with declared semantics, process instances for interleaving. | TLA+, also Lean/Dafny by encoding |
 
 New dialects are possible later, for example `collections` for maps and sets. A dialect is added only with at least one backend and one real case.
@@ -87,7 +87,7 @@ Each IR operator has one definition, taken from CPython. Backends must lower to 
 | `a - b` on `int` | ℤ subtraction | Lean `Nat` truncates at 0 | always lower `int` to `Int`, never `Nat`; express non-negativity in the domain |
 | `x and y`, `x or y` | short-circuit, returns an operand | boolean connective | allowed only on `bool` operands in the subset |
 | `bool` | subtype of `int` (`True + 1 == 2`) | distinct type | arithmetic on `bool` is rejected by `extract` |
-| `Decimal` | rounds to context precision (default 28 digits) | exact ℚ | not in the subset; use `Fraction`, or an extern with a contract |
+| `Decimal` | rounds to context precision (default 28 digits) | exact ℚ | not in the subset (decision D2); use `Fraction`, integer minor units, or an extern with a contract |
 | `float` | IEEE 754 binary64 | ℝ or IEEE, depending on the tool | not in the subset |
 | `round(x)` | round half to even | varies | extern with contract, or rejected |
 | `a < b < c` | chained, `b` evaluated once | n/a | desugared in `extract` |
@@ -101,6 +101,29 @@ Every IR node keeps its Python origin (file, line, column) and its model origin 
 ### 5.4 Versioning
 
 The IR has a version. A backend declares the IR versions it accepts. A change in IR semantics is a breaking change and needs a spec owner's review.
+
+### 5.5 Annotations in Python
+
+Annotations are ordinary Python. `ast` parses them, and type checkers and linters see them. The helpers come from a small runtime package, `pyfv`.
+
+```python
+from pyfv import extern, invariant
+
+@extern(contract="specs/Limits.lean#credit_limit_nonneg")
+def credit_limit(account_id: int) -> int: ...
+
+def triangle(n: int) -> int:          # domain: n >= 0
+    acc = 0
+    for i in range(n):
+        invariant(acc == i * (i - 1) // 2)
+        acc += i
+    return acc
+```
+
+- **`invariant(expr)`** is the first statement of a loop body. Several calls are allowed. `extract` reads it as a loop-head invariant: it must hold before each iteration and at exit. For `for i in range(...)`, the exit obligation uses `i` equal to the stop value, or the start value if the range is empty. For `while`, it is the usual obligation at the loop head.
+- At run time, `invariant` does nothing by default. A debug mode can turn it into an `assert`. That mode checks loop entries only, not the exit obligation.
+- **`@extern(contract=...)`** marks a function outside the subset. `extract` does not read its body. The contract is a reference to a statement in the backend language. It is assumed, and it is listed in the assumption ledger.
+- `invariant` and `extern` are the only annotation forms. `extract` rejects an `invariant` call in any other position.
 
 ## 6. Backend contract
 
@@ -285,17 +308,24 @@ Rule: a transaction that holds the queue-position lock never waits for a task ro
 ## 13. Limits
 
 - The subset is small on purpose. Verified modules should follow its style: typed, pure where possible, few dependencies.
-- Loop invariants in `arith` are written by people, as Python annotations. This is the main cost for developers. Recursion often needs none.
+- Loop invariants in `arith` are written by people, as `invariant(...)` calls (section 5.5). This is the main cost for developers. Recursion often needs none.
 - A pass covers the stated rule, domain and assumptions only. Side effects such as "record the charge exactly once" need their own case.
 - The extractor is trusted, not proven.
 
-## 14. Open questions
+## 14. Decisions and open questions
 
-1. Annotation syntax for invariants and externs: decorators, `typing.Annotated`, or structured comments?
-2. Should `Open` with a waiver expire after a fixed time?
-3. `transition` dialect: how do we declare resource semantics (locks, queues) once and reuse them across cases?
-4. Do we support `Decimal` with an explicit precision model, or keep `Fraction` only?
-5. Is trace validation (runtime events checked against the TLA+ spec) part of v1 or a later extension?
+Decisions:
+
+| ID | Decision | Reason |
+| --- | --- | --- |
+| D1 | Annotations are plain Python: `invariant(expr)` calls for loop invariants and `@extern(contract=...)` for externs (section 5.5). | `ast` parses them. Type checkers and linters see them. No comment parsing and no second expression language. |
+| D2 | No `Decimal` in v1. Exact rationals use `Fraction`. Money uses integer minor units. | `Decimal` rounds to the context precision, so it is not ℚ. A precision model would add a large trusted part for little gain. |
+
+Open questions:
+
+1. Should `Open` with a waiver expire after a fixed time?
+2. `transition` dialect: how do we declare resource semantics (locks, queues) once and reuse them across cases?
+3. Is trace validation (runtime events checked against the TLA+ spec) part of v1 or a later extension?
 
 ## 15. Roadmap
 
