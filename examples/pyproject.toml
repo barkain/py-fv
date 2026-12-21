@@ -1,0 +1,8 @@
+[tool.pyfv.cases.checkout]
+code = "shop.checkout:checkout"
+model = "models.checkout:bill"
+rules = "models.checkout:rules"
+
+[tool.pyfv.cases.billing]
+code = "shop.billing:additional_charge"
+model = "models.billing:additional_charge"
