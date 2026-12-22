@@ -41,6 +41,85 @@ The price is 2 and the customer paid 1. The code charges 2, but the correct char
 
 The code has type hints only. It has no decorators, and there is no build step.
 
+## How it works
+
+py-fv does these steps for each function:
+
+1. It reads the Python source of the code and the model. It does not run the functions.
+2. It translates them to math. Each parameter becomes a symbol for all values of its type.
+3. It makes **goals**. A goal is a statement that must be true for all inputs.
+4. It sends each goal to two solvers, z3 and cvc5.
+
+### The goal
+
+For the billing example, the main goal is:
+
+```math
+\forall\, price, paid \in \mathbb{Z}:\quad
+price \ge 0 \,\land\, paid \ge 0
+\;\Rightarrow\;
+code(price, paid) = model(price, paid)
+```
+
+The conditions `price ≥ 0` and `paid ≥ 0` come from the type `Cents`. Two other goals prove that the code and the model never return a negative amount.
+
+### The math code
+
+A solver cannot try all numbers, because there is no end to them. Thus py-fv asks the opposite question: **is there an input for which the code and the model are different?**
+
+This is the question for the correct code. The language is [SMT-LIB](https://smt-lib.org/), the standard input language for these solvers. It is simplified to make it easier to read.
+
+```smt2
+(declare-const price Int)
+(declare-const paid Int)
+
+; the type Cents
+(assert (>= price 0))
+(assert (>= paid 0))
+
+; code:  price - paid if paid < price else 0
+(define-fun code () Int (ite (< paid price) (- price paid) 0))
+
+; model: max(price - paid, 0)
+(define-fun model () Int (ite (>= (- price paid) 0) (- price paid) 0))
+
+; find values for which they are different
+(assert (not (= code model)))
+(check-sat) ; unsat
+```
+
+`ite` means "if, then, else". The answer `unsat` means that no such values exist. This is the proof: the code and the model are equal for all inputs.
+
+For the incorrect code, only one line is different:
+
+```smt2
+(declare-const price Int)
+(declare-const paid Int)
+(assert (>= price 0))
+(assert (>= paid 0))
+
+; code:  price if paid < price else 0
+(define-fun code () Int (ite (< paid price) price 0))
+(define-fun model () Int (ite (>= (- price paid) 0) (- price paid) 0))
+
+(assert (not (= code model)))
+(check-sat) ; sat
+```
+
+The answer `sat` means that such values exist. The solver gives an example, such as `price=2` and `paid=1`. py-fv shows it to you.
+
+### Loops
+
+A cart can have any number of lines, so py-fv uses **induction**. Let $`c`$ and $`m`$ be the running totals of the code and the model:
+
+| Goal | Statement |
+| --- | --- |
+| Before the loop | $`c_0 = m_0`$ |
+| Each item | $`c = m \Rightarrow step_{code}(c, item) = step_{model}(m, item)`$ |
+| Result | $`c = m \Rightarrow result_{code}(c) = result_{model}(m)`$ |
+
+If the three goals are true, the results are equal for carts of all lengths.
+
 ## Install
 
 You must have [uv](https://docs.astral.sh/uv/) and Python 3.12 or later.
