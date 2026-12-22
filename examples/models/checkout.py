@@ -37,7 +37,7 @@ def add_line(t: Totals, line: Line, coupon: Coupon) -> Totals:
 
 
 def vip_discount(net: Cents, subtotal: Cents, vip: bool) -> Cents:
-    return net * 5 // 100 if vip and subtotal > 100_00 else 0
+    return net * 50 // 100 if vip and subtotal > 100_00 else 0
 
 
 def shipping_fee(net: Cents, vip: bool, express: bool) -> Cents:

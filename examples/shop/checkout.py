@@ -25,7 +25,7 @@ def checkout(cart: tuple[Line, ...], coupon: Coupon, customer: Customer, express
         discount += off
 
     if customer.vip and subtotal > 100_00:
-        discount += (subtotal - discount) * 5 // 100
+        discount += (subtotal - discount) * 50 // 100
     net = subtotal - discount
 
     if net >= 50_00 or customer.vip:
