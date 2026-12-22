@@ -10,7 +10,7 @@ from enum import StrEnum
 import cvc5
 import z3
 
-from pyfv.translate import Goal
+from pyfv.translate import Goal, Term, text_of
 
 
 class Answer(StrEnum):
@@ -40,17 +40,24 @@ ANSWERS = {"unsat": Answer.PROVED, "sat": Answer.REFUTED}
 
 
 def solve(goal: Goal, timeout_ms: int) -> Check:
-    solver = z3.Solver()
+    # Each goal gets its own z3 state. Otherwise earlier goals change the search order, and the
+    # same goal can sometimes run out of time.
+    state = z3.Context()
+    solver = z3.Solver(ctx=state)
     solver.set("timeout", timeout_ms)
-    solver.add(*goal.premises, z3.Not(goal.claim))
+    solver.add(*[p.translate(state) for p in (*goal.premises, z3.Not(goal.claim))])
     first = ANSWERS.get(str(solver.check()), Answer.UNKNOWN)
     example: dict[str, str] = {}
     if first is Answer.REFUTED:
         found = solver.model()
-        example = {str(d): str(found[d]) for d in sorted(found.decls(), key=str)}
+        example = {str(d): show(found[d]) for d in sorted(found.decls(), key=str)}
     second = ask_cvc5(solver.to_smt2(), timeout_ms)
     status = combine(first, second)
     return Check(goal.name, goal.where, status, {"z3": first, "cvc5": second}, example)
+
+
+def show(value: Term) -> str:
+    return f'"{text_of(value)}"' if z3.is_bv_value(value) else str(value)
 
 
 def combine(first: Answer, second: Answer) -> Status:

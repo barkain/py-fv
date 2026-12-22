@@ -12,7 +12,13 @@ FILES = {
 code = "shop.billing:charge"
 model = "models.billing:charge"
 rules = "models.billing:rules"
+
+[tool.pyfv.systems.queue]
+spec = "specs/Queue.tla"
+operators = { Charge = "models.billing:charge" }
 """,
+    "specs/Queue.tla": "---- MODULE Queue ----\n====\n",
+    "specs/Queue.cfg": "INVARIANT Safe\n",
     "shop/__init__.py": "",
     "models/__init__.py": "",
     "shop/domain.py": """
@@ -170,6 +176,27 @@ def test_weaker_specification_needs_approval(
     assert message in output
 
 
+@pytest.mark.parametrize(
+    ("file", "old", "new", "message"),
+    [
+        pytest.param("specs/Queue.cfg", "Safe", "Other", "specs/Queue.cfg", id="settings"),
+        pytest.param("specs/Queue.tla", "\n====", "\nX == 1\n====", "specs/Queue.tla", id="spec"),
+        pytest.param(
+            "models/billing.py", "max(price - paid, 0)", "0", "models/billing.py", id="model"
+        ),
+        pytest.param("pyproject.toml", "Charge =", "Other =", "registration", id="registration"),
+        pytest.param("pyproject.toml", "systems.queue", "systems.x", "SYSTEM REMOVED", id="name"),
+    ],
+)
+def test_changed_system_needs_approval(
+    project: Project, file: str, old: str, new: str, message: str
+) -> None:
+    project.edit(file, old, new)
+    code, output = project.check("--only", "queue")
+    assert code == 3, output
+    assert message in output[output.index("Specification compared") :]
+
+
 def test_all_cases_removed(project: Project) -> None:
     project.add("pyproject.toml", "")
     code, output = project.check()
@@ -212,7 +239,8 @@ def test_model_that_uses_the_code(project: Project) -> None:
 
 def test_new_case_is_reported(project: Project) -> None:
     registration = FILES["pyproject.toml"]
-    project.add("pyproject.toml", registration + registration.replace("billing]", "second]"))
+    case = registration[: registration.index("[tool.pyfv.systems")]
+    project.add("pyproject.toml", registration + case.replace("cases.billing]", "cases.second]"))
     code, output = project.check()
     assert code == 0
     assert "second: NEW CASE" in output

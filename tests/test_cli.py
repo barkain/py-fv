@@ -15,7 +15,7 @@ def run(project: Path) -> subprocess.CompletedProcess[str]:
 def test_examples_pass() -> None:
     result = run(EXAMPLES)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.count("PROVED") == 2
+    assert result.stdout.count("PROVED") == 3
 
 
 @pytest.mark.parametrize(

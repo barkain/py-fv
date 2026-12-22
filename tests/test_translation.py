@@ -10,11 +10,23 @@ import z3
 from annotated_types import Ge, Le
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from jobs import machine
 from models import billing as billing_model
 from models import checkout as checkout_model
+from models import job as job_model
 from shop import billing, checkout
 
-from pyfv.translate import Env, Record, Translator, Value, hints, item_type, resolve
+from pyfv.translate import (
+    Env,
+    Record,
+    Translator,
+    Value,
+    hints,
+    item_type,
+    resolve,
+    text_of,
+    text_term,
+)
 
 
 def values(tp: Any) -> Any:
@@ -23,7 +35,8 @@ def values(tp: Any) -> Any:
     if item := item_type(tp):
         return st.lists(values(item), max_size=4).map(tuple)
     if isinstance(tp, type) and dataclasses.is_dataclass(tp):
-        return st.builds(tp, **{k: values(h) for k, h in hints(tp).items()})
+        fields = st.fixed_dictionaries({k: values(h) for k, h in hints(tp).items()})
+        return fields.filter(lambda given: is_valid(tp, given)).map(lambda given: tp(**given))
     if typing.get_origin(tp) is typing.Literal:
         return st.sampled_from(typing.get_args(tp))
     if tp is bool:
@@ -36,12 +49,20 @@ def values(tp: Any) -> Any:
     return st.integers(low, 12) | st.integers(low, 1_000) | st.integers(low, 30_000)
 
 
+def is_valid(tp: Any, given: dict[str, Any]) -> bool:
+    try:
+        tp(**given)
+    except AssertionError:
+        return False
+    return True
+
+
 def lift(value: Any) -> Value:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return Record(type(value), {k: lift(getattr(value, k)) for k in hints(type(value))})
     if isinstance(value, bool):
         return z3.BoolVal(value)
-    return z3.IntVal(value) if isinstance(value, int) else z3.StringVal(value)
+    return z3.IntVal(value) if isinstance(value, int) else text_term(value)
 
 
 def simplify(value: Value) -> Value:
@@ -54,6 +75,8 @@ def lower(value: Value) -> Any:
     if isinstance(value, Record):
         return value.cls(**{k: lower(v) for k, v in value.fields.items()})
     simple = z3.simplify(value)
+    if z3.is_bv_value(simple):
+        return text_of(simple)
     return simple.as_long() if z3.is_int_value(simple) else z3.is_true(simple)
 
 
@@ -77,6 +100,8 @@ def run_translation(function: Callable[..., Any], arguments: dict[str, Any]) -> 
         checkout_model.bill,
         billing.additional_charge,
         billing_model.additional_charge,
+        machine.step,
+        job_model.step,
     ],
     ids=lambda f: f"{f.__module__}.{f.__name__}",
 )

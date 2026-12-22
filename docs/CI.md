@@ -87,6 +87,8 @@ Comments and formatting are not a change.
 | `NEW CASE` | The base version does not have this case. Review the model. | No |
 | `MODEL CHANGED` | The specification is different. | Yes |
 | `CASE REMOVED` | py-fv no longer checks this function. | Yes |
+| `SPECIFICATION CHANGED` | The TLA+ files, the registration or the Python models of a system are different. | Yes |
+| `SYSTEM REMOVED` | py-fv no longer checks this system. | Yes |
 | `MODEL DEPENDS ON THE CODE` | The model imports the production code. The proof has no value. | Yes. Correct the model. |
 
 For a changed model, py-fv also checks the new code against the old model. If they do not agree, the message shows values that cause a difference.
@@ -140,6 +142,7 @@ This repository uses the same steps in [`prove.yml`](../.github/workflows/prove.
 
    ```
    /models/          @your-org/billing-owners
+   /specs/           @your-org/billing-owners
    /shop/domain.py   @your-org/billing-owners
    /pyproject.toml   @your-org/billing-owners
    /uv.lock          @your-org/billing-owners
@@ -151,6 +154,8 @@ This repository uses the same steps in [`prove.yml`](../.github/workflows/prove.
 8. Also select the option that cancels an approval after a new commit.
 
 The label only tells the job that a person approved the change. It stays on the pull request after new commits. The review of the code owners is the real protection, so do steps 6 to 8.
+
+If your project has TLA+ systems, add `--tla` to the command. The GitHub runners have Java.
 
 For other CI systems, use the same command. `HEAD^1` is correct only if CI checks out a merge commit. If it does not, use your main branch: `--base origin/main`. Then CI must also get the history of that branch.
 

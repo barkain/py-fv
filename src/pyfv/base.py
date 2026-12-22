@@ -15,8 +15,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from pyfv.config import Case, read_cases
-from pyfv.snapshot import Snapshot, take
+from pyfv.config import Case, System, read_cases, read_systems
+from pyfv.snapshot import Snapshot, fingerprint, take
+from pyfv.tla import spec_files
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +53,29 @@ def compare_with_base(project: Path, ref: str) -> tuple[str, list[Comparison]]:
         results += [
             Comparison(name, "CASE REMOVED", needs_approval=True) for name in old if name not in new
         ]
+        before, after = read_systems(base), read_systems(project)
+        for name in before | after:
+            results.append(compare_system(name, before.get(name), after.get(name), base, project))
     return commit, results
+
+
+def compare_system(
+    name: str, old: System | None, new: System | None, base: Path, project: Path
+) -> Comparison:
+    if new is None:
+        return Comparison(name, "SYSTEM REMOVED", needs_approval=True)
+    if old is None:
+        return Comparison(name, "NEW SYSTEM", ("review the specification and its .cfg file",))
+    changes = [] if old == new else ["registration"]
+    changes += changed_files(system_files(base, old), system_files(project, new))
+    if not changes:
+        return Comparison(name, "SPECIFICATION UNCHANGED")
+    return Comparison(name, "SPECIFICATION CHANGED", tuple(changes), needs_approval=True)
+
+
+def system_files(project: Path, system: System) -> Snapshot:
+    files = {str(f.relative_to(project)): fingerprint(f) for f in spec_files(project, system)}
+    return take(project, system.modules) | {name: (name, digest) for name, digest in files.items()}
 
 
 def compare_case(

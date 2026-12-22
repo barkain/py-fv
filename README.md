@@ -138,6 +138,30 @@ A cart can have any number of lines, so py-fv uses **induction**. Let $`c`$ and 
 
 If the three goals are true, the results are equal for carts of all lengths.
 
+## Locks and concurrency
+
+A proof about one function says nothing about several processes that run at the same time. For this, py-fv uses [TLA+](https://lamport.azurewebsites.net/tla/tla.html), a language for concurrent systems. Its model checker, TLC, examines every possible order of the steps.
+
+1. Write the state machine as a pure function, for example `step(job, event)`. py-fv proves that the production code agrees with the model.
+2. Write the system in TLA+: the processes, the database lock, the crashes and the time.
+3. py-fv translates the Python model to a TLA+ operator. Thus you do not write the state machine again, and the two cannot become different.
+
+```toml
+[tool.pyfv.systems.job_queue]
+spec = "specs/JobQueue.tla"
+operators = { Step = "models.job:step", ValidJob = "jobs.domain:Job" }
+```
+
+You must have Java. Run the check with `--tla`:
+
+```bash
+uv run pyfv examples --tla
+```
+
+The result is `job_queue: CHECKED (all 4324 states)`. This is not the same as `PROVED`: TLC examines a system of a fixed size, for example three workers. The [example guide](examples/README.md#the-job-case) shows an error that only TLC can find.
+
+> **Note:** At the first run, py-fv downloads a fixed version of the TLA+ tools from GitHub and checks its hash. To use your own copy, set `PYFV_TLA_TOOLS`.
+
 ## Install
 
 You must have [uv](https://docs.astral.sh/uv/) and Python 3.12 or later.
@@ -160,6 +184,8 @@ You must have [uv](https://docs.astral.sh/uv/) and Python 3.12 or later.
    ```
    checkout: PROVED (116/116 goals)
    billing: PROVED (3/3 goals)
+   job: PROVED (70/70 goals)
+   job_queue: NOT CHECKED (use --tla)
    ```
 
 The [example guide](examples/README.md) shows you how to change the code and read the results.
@@ -198,9 +224,11 @@ If the model, its rules or its types are different, the exit code is 3. Then a p
 | `refuted` | A solver found values that cause a difference. | Correct the code or the model. |
 | `open` | A solver did not give an answer in time. | Make the function simpler. |
 | `conflict` | The two solvers do not agree. | Do not trust the result. One solver has an error. |
+| `CHECKED` | TLC examined all states of a TLA+ system and found no error. | Continue. |
+| `NOT CHECKED` | You did not use `--tla`. This does not change the exit code. | Use `--tla` in CI. |
 | `NOT TRANSLATABLE` | The function uses Python that py-fv does not support. | Change the line in the message. |
 
-Only `PROVED` for all cases gives exit code 0.
+Exit code 0 means that all cases are `PROVED`. With `--tla`, all systems must also be `CHECKED`.
 
 ## Why you can trust a result
 
@@ -214,7 +242,7 @@ Only `PROVED` for all cases gives exit code 0.
 - **An incorrect model.** py-fv proves that the code agrees with the model. People must review the model.
 - **An error in the translation.** Both solvers use the same translation from Python. It is tested, but it is not proved.
 - **Invalid inputs.** Python does not check limits such as `Cents` when it runs. Validate the data before you call the function.
-- **Other code.** Databases, external services and callers are not in the proof. Continue to test them.
+- **Other code.** Databases, external services and callers are not in the proof. A TLA+ specification describes how a lock must work, but it does not test your SQL. Continue to test these parts.
 
 > **Warning:** py-fv imports the modules that it checks. Do not use it on code that you do not trust.
 
@@ -243,5 +271,5 @@ uv run ruff check .
 Run the type checker:
 
 ```bash
-uv run mypy src tests examples/shop examples/models
+uv run mypy src tests examples/shop examples/models examples/jobs
 ```

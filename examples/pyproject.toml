@@ -6,3 +6,12 @@ rules = "models.checkout:rules"
 [tool.pyfv.cases.billing]
 code = "shop.billing:additional_charge"
 model = "models.billing:additional_charge"
+
+[tool.pyfv.cases.job]
+code = "jobs.machine:step"
+model = "models.job:step"
+rules = "models.job:rules"
+
+[tool.pyfv.systems.job_queue]
+spec = "specs/JobQueue.tla"
+operators = { Step = "models.job:step", ValidJob = "jobs.domain:Job" }

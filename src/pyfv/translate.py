@@ -75,6 +75,26 @@ COMPARE: dict[type[ast.cmpop], Callable[[Term, Term], Term]] = {
 }
 
 
+# --- Texts ---------------------------------------------------------------------------------
+
+# The subset can only compare texts for equality. So each text becomes a unique number, in a
+# sort that is separate from int. Solvers decide this much faster than real strings.
+TEXT = z3.BitVecSort(32)
+_texts: list[str] = []
+
+
+def text_term(text: str) -> Term:
+    if text not in _texts:
+        _texts.append(text)
+    return z3.BitVecVal(_texts.index(text), TEXT)
+
+
+def text_of(term: Term) -> str | None:
+    """Return the text that a constant stands for. An unknown number has no text."""
+    number = term.as_long()
+    return _texts[number] if number < len(_texts) else None
+
+
 # --- Types ---------------------------------------------------------------------------------
 
 
@@ -137,7 +157,7 @@ def sort_of(tp: Any) -> Any:
         return z3.BoolSort()
     is_literal = typing.get_origin(tp) is typing.Literal
     if is_literal and all(isinstance(a, str) for a in typing.get_args(tp)):
-        return z3.StringSort()
+        return TEXT
     raise Untranslatable(f"type {tp} is not supported")
 
 
@@ -164,7 +184,7 @@ def named_rules(tp: Any, value: Value) -> list[tuple[str, Term]]:
     if isinstance(value, Record) or value.sort() != sort_of(tp):
         raise Untranslatable(f"a value does not match its type {tp}")
     if typing.get_origin(tp) is typing.Literal:
-        return [("", z3.Or(*[value == z3.StringVal(a) for a in typing.get_args(tp)]))]
+        return [("", z3.Or(*[value == text_term(a) for a in typing.get_args(tp)]))]
     if typing.get_origin(tp) is not typing.Annotated:
         return []
     base, *limits = typing.get_args(tp)
@@ -321,7 +341,7 @@ class Translator:
             case ast.Constant(value=int() as constant):
                 return z3.IntVal(constant)
             case ast.Constant(value=str() as constant):
-                return z3.StringVal(constant)
+                return text_term(constant)
             case ast.Name(id=name) if name in env:
                 return env[name]
             case ast.Attribute(value=owner, attr=name):
