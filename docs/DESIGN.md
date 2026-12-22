@@ -1,6 +1,6 @@
 # py-fv: proving Python code against a model
 
-Status: draft v0.3. A first prototype exists. Section 10 lists what it covers.
+Status: draft v0.4. A first prototype exists. Section 10 lists what it covers.
 
 ## 1. Idea
 
@@ -13,7 +13,7 @@ The checker proves that both return the **same result for every valid input**. O
 
 ```
 model.py  ── reviewed by people ──────────────┐
-                                              ├─▶ translate ─▶ goals ─▶ z3 ─▶ merge or block
+                                              ├─▶ translate ─▶ goals ─▶ z3 and cvc5 ─▶ merge or block
 code.py   ── edited by developers ────────────┘
    │
    └─▶ your Python interpreter (unchanged, no build step)
@@ -95,7 +95,7 @@ rules = "models.checkout:rules"   # optional
 
 ### 4.1 Functions without a loop
 
-The checker runs both functions on symbolic inputs. Each path gives a condition and a result. For each field of the result, z3 looks for an input where the code and the model differ. If z3 proves that none exists, the goal is proved.
+The checker runs both functions on symbolic inputs. Each path gives a condition and a result. For each field of the result, the solvers look for an input where the code and the model differ. If both prove that none exists, the goal is proved.
 
 ### 4.2 Functions with a loop
 
@@ -111,14 +111,24 @@ Developers write no loop invariant. The invariant is always "both versions have 
 
 The totals are matched by name. The fields of a dataclass count as separate totals.
 
-### 4.3 Verdicts
+### 4.3 Order of the goals
 
-| Verdict | Meaning | CI |
+Each goal can assume the goals before it on the same path. For example, the goal for `gift_used` can assume that `tax` is already equal. This makes later goals much easier for the solvers.
+
+It is sound because a case passes only if every goal is proved. By induction over the order, no goal then depends on a false one. If a goal fails, the later goals of that path say nothing, so developers should fix the first failure first.
+
+### 4.4 Two solvers
+
+z3 and cvc5 both solve every goal. They are separate programs from separate teams. z3 gets the goal directly. cvc5 gets it as SMT-LIB text.
+
+| z3 and cvc5 | Verdict | CI |
 | --- | --- | --- |
-| Proved | The claim holds for every allowed input. | pass |
-| Refuted | z3 found values that break the claim. | fail |
-| Open | z3 gave no answer in time. | fail |
-| Not translatable | The code left the subset. | fail |
+| Both prove the goal | Proved | pass |
+| One proves it, the other refutes it | Conflict: one solver is wrong | fail |
+| At least one refutes it, none proves it | Refuted, with values that break the claim | fail |
+| Anything else, such as a timeout | Open | fail |
+
+There is no option to accept only one solver. Code outside the subset never reaches the solvers. Its verdict is "not translatable", and CI fails.
 
 A refuted goal inside a loop needs care. Its example starts from arbitrary totals, and real inputs might never reach them. Then the model needs one more `assert` about its totals.
 
@@ -154,7 +164,7 @@ A proof makes example tests of the same calculation unnecessary. These tests sta
 
 1. **The model** expresses what the business wants. Only people can check this.
 2. **The translation** from Python to z3 is correct. It is tested, not proved. The test suite runs the translated function and the real function on random inputs and compares the results.
-3. **z3** is correct.
+3. **The solvers** do not both make the same mistake. A single wrong "proved" from z3 or cvc5 cannot pass a goal. The two solvers do share the translation in point 2, so they cannot find a mistake there.
 4. **The interpreter** follows the Python language reference for the subset. CPython is not required. Numba and C-typed Cython are not covered, because their integers can overflow.
 5. **Callers respect the types.** Python does not check `Annotated` limits at run time. Validate data at the system boundary, for example with Pydantic.
 6. **Nothing replaces functions at run time**, such as monkeypatching.
@@ -169,21 +179,22 @@ The checker imports the modules that it checks, so their top-level code runs. Do
 | D2 | No decorators, `ensure` or `invariant` in production code. | They add repetition and make the code harder to read. |
 | D3 | The model is written in Python. | Reviewers and developers already know it. The same translation reads both files. |
 | D4 | No `float` or `Decimal`. | Both round. Integer cents are exact. |
-| D5 | No separate intermediate representation (IR) yet. | With one prover, translating directly to z3 is simpler. A second prover will need an IR. |
+| D5 | No separate intermediate representation (IR) yet. | Translating directly to z3 terms is simpler, and cvc5 reads the SMT-LIB export. A prover that is not an SMT solver, such as Lean, will need an IR. |
 | D6 | Python is not generated from the model. | The production code stays free to differ in structure and speed. |
+| D7 | z3 and cvc5 must both prove each goal. | A solver is a large program and can have errors. Two independent solvers make a wrong proof much less likely. The cost is about 3 seconds instead of 1 for the examples. |
 
 D1 to D3 replace the design of draft v0.2, which used annotations in the code and specs in the language of each prover.
 
 ## 10. Status and next steps
 
-The prototype covers sections 3 to 5 with z3. It proves the checkout example and rejects the wrong edits in `tests/test_edits.py`.
+The prototype covers sections 3 to 5 with z3 and cvc5. It proves the checkout example and rejects the wrong edits in `tests/test_edits.py`.
 
 | Step | Content | Why |
 | --- | --- | --- |
 | 1 | Check against the model from the base branch, with a CI example | Without this, one pull request can change the code and weaken the model. |
 | 2 | Translation tests as a command for the user's own cases | Section 8, point 2 should hold for every project, not only for the examples. |
 | 3 | More of the subset: `break`, methods, several loops, module constants | Real code needs them. |
-| 4 | IR and a Lean 4 backend | For goals that z3 leaves open, such as harder nonlinear arithmetic. |
+| 4 | IR and a Lean 4 backend | For goals that the solvers leave open, such as harder nonlinear arithmetic. |
 | 5 | Concurrency with TLA+ | Locks and queues need a model of interleavings. A function model cannot describe them. This is a separate track. |
 
 Open questions:

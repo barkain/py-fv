@@ -143,21 +143,32 @@ def sort_of(tp: Any) -> Any:
 
 def type_rules(tp: Any, value: Value) -> list[Term]:
     """Return what a type promises about a value."""
+    return [rule for _, rule in named_rules(tp, value)]
+
+
+def named_rules(tp: Any, value: Value) -> list[tuple[str, Term]]:
+    """Return the rules of a type, each with the field or `assert` that it comes from."""
     tp = resolve(tp)
     if isinstance(tp, type) and dataclasses.is_dataclass(tp):
         if not isinstance(value, Record) or value.cls is not tp:
             raise Untranslatable(f"expected a {tp.__name__}")
-        rules = [r for k, h in hints(tp).items() for r in type_rules(h, value.fields[k])]
+        rules = [
+            (f"{key}.{name}" if name else key, rule)
+            for key, hint in hints(tp).items()
+            for name, rule in named_rules(hint, value.fields[key])
+        ]
         scope = Scope(vars(inspect.getmodule(tp)), tp)
-        return rules + [Translator().expr(e, {"self": value}, scope) for e in class_rules(tp)]
+        for node in class_rules(tp):
+            rules.append((ast.unparse(node), Translator().expr(node, {"self": value}, scope)))
+        return rules
     if isinstance(value, Record) or value.sort() != sort_of(tp):
         raise Untranslatable(f"a value does not match its type {tp}")
     if typing.get_origin(tp) is typing.Literal:
-        return [z3.Or(*[value == z3.StringVal(a) for a in typing.get_args(tp)])]
+        return [("", z3.Or(*[value == z3.StringVal(a) for a in typing.get_args(tp)]))]
     if typing.get_origin(tp) is not typing.Annotated:
         return []
     base, *limits = typing.get_args(tp)
-    return type_rules(base, value) + [limit_rule(limit, value) for limit in limits]
+    return named_rules(base, value) + [("", limit_rule(limit, value)) for limit in limits]
 
 
 def limit_rule(limit: Any, value: Term) -> Term:
@@ -248,16 +259,18 @@ class Translator:
 
     goals: list[Goal] = field(default_factory=list)
     premises: list[Term] = field(default_factory=list)
+    claimed: list[Term] = field(default_factory=list)  # goals that later goals may assume
     active: list[Any] = field(default_factory=list)
 
     @contextmanager
     def assuming(self, *conditions: Term) -> Iterator[None]:
-        size = len(self.premises)
+        size, claims = len(self.premises), len(self.claimed)
         self.premises.extend(conditions)
         try:
             yield
         finally:
             del self.premises[size:]
+            del self.claimed[claims:]
 
     def check_possible(self, what: str) -> None:
         """Reject contradictory assumptions: they would make every claim true."""
@@ -267,11 +280,19 @@ class Translator:
             raise Untranslatable(f"no value satisfies the types of {what}")
 
     def require(self, name: str, where: str, claim: Term) -> None:
-        self.goals.append(Goal(name, where, tuple(self.premises), claim))
+        """Add a goal. Later goals in the same scope may assume it.
+
+        This is sound because a case passes only if every goal is proved.
+        """
+        known = (*self.premises, *self.claimed)
+        if any(claim.eq(other) for other in known):
+            return
+        self.goals.append(Goal(name, where, known, claim))
+        self.claimed.append(claim)
 
     def require_type(self, name: str, where: str, tp: Any, value: Value) -> None:
-        if rules := type_rules(tp, value):
-            self.require(name, where, z3.And(*rules))
+        for part, rule in named_rules(tp, value):
+            self.require(f"{name}: {part}" if part else name, where, rule)
 
     # Expressions
 

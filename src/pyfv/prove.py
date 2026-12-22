@@ -3,11 +3,11 @@
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import Any
 
 import z3
 
+from pyfv.solve import Check, Status, solve
 from pyfv.translate import (
     Env,
     Goal,
@@ -22,20 +22,6 @@ from pyfv.translate import (
     item_type,
     type_rules,
 )
-
-
-class Status(StrEnum):
-    PROVED = "proved"
-    REFUTED = "refuted"
-    OPEN = "open"  # the solver gave no answer in time
-
-
-@dataclass(frozen=True, slots=True)
-class Check:
-    name: str
-    where: str
-    status: Status
-    example: dict[str, str]  # inputs that break the claim
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,17 +151,3 @@ def compare(t: Translator, name: str, code: Value, model: Value) -> None:
         raise Untranslatable(f"{name}: the code and the model have different types")
     else:
         t.require(f"{name} equals the model", "", code == model)
-
-
-def solve(goal: Goal, timeout_ms: int) -> Check:
-    solver = z3.Solver()
-    solver.set("timeout", timeout_ms)
-    solver.add(*goal.premises, z3.Not(goal.claim))
-    answer = solver.check()
-    if answer == z3.unsat:
-        return Check(goal.name, goal.where, Status.PROVED, {})
-    if answer == z3.unknown:
-        return Check(goal.name, goal.where, Status.OPEN, {})
-    found = solver.model()
-    example = {str(d): str(found[d]) for d in sorted(found.decls(), key=str)}
-    return Check(goal.name, goal.where, Status.REFUTED, example)

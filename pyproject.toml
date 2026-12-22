@@ -5,7 +5,11 @@ description = "Prove that ordinary Python code gives the same result as a review
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
-dependencies = ["annotated-types>=0.7", "z3-solver>=4.13"]
+dependencies = [
+    "annotated-types>=0.7",
+    "cvc5>=1.5",
+    "z3-solver>=5.5",
+]
 
 [project.scripts]
 pyfv = "pyfv.cli:main"
@@ -18,10 +22,17 @@ build-backend = "hatchling.build"
 packages = ["src/pyfv"]
 
 [dependency-groups]
-dev = ["hypothesis>=6.100", "mypy>=1.13", "pytest>=8", "ruff>=0.8"]
+dev = [
+    "hypothesis>=6.100",
+    "mypy>=1.13",
+    "pytest>=8",
+    "pytest-xdist>=3.9.0",
+    "ruff>=0.8",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-n auto"
 pythonpath = ["examples"]
 
 [tool.ruff]
@@ -38,6 +49,6 @@ strict = true
 mypy_path = "src:examples"
 
 [[tool.mypy.overrides]]
-module = "z3.*"
+module = ["z3.*", "cvc5.*"]
 ignore_missing_imports = true
 follow_imports = "skip"

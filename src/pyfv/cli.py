@@ -27,7 +27,8 @@ def show(name: str, report: Report) -> None:
             continue
         seen.add((check.name, check.where))
         place = f" [{check.where}]" if check.where else ""
-        print(f"  {check.status}: {check.name}{place}")
+        answers = ", ".join(f"{solver}: {answer}" for solver, answer in check.answers.items())
+        print(f"  {check.status}: {check.name}{place} ({answers})")
         if check.example:
             print("    " + ", ".join(f"{k}={v}" for k, v in check.example.items()))
     if any(key.startswith("total ") for c in report.failures for key in c.example):

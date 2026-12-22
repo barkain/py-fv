@@ -50,17 +50,30 @@ def test_correct_refactor_is_proved(make_module: MakeModule, old: str, new: str)
 @pytest.mark.parametrize(
     ("old", "new", "claim"),
     [
-        pytest.param("* 5 // 100", "* 50 // 100", "result.discount", id="vip discount"),
-        pytest.param("max(0, left - 50)", "left - 50", "result.gift_used", id="negative gift"),
-        pytest.param(SKIP_CLEARANCE, "", "each item: discount", id="no clearance rule"),
-        pytest.param(SKIP_EMPTY, "", "each item: discount", id="no quantity check"),
-        pytest.param("subtotal = 0", "subtotal = 1", "before the loop: subtotal", id="bad start"),
+        pytest.param(
+            "* 5 // 100", "* 50 // 100", "result.discount equals the model", id="vip discount"
+        ),
+        pytest.param(
+            "max(0, left - 50)", "left - 50", "Bill is valid: gift_used", id="negative gift"
+        ),
+        pytest.param(
+            SKIP_CLEARANCE, "", "each item: discount equals the model", id="no clearance rule"
+        ),
+        pytest.param(
+            SKIP_EMPTY, "", "each item: discount equals the model", id="no quantity check"
+        ),
+        pytest.param(
+            "subtotal = 0",
+            "subtotal = 1",
+            "before the loop: subtotal equals the model",
+            id="bad start",
+        ),
     ],
 )
 def test_wrong_edit_is_refuted(make_module: MakeModule, old: str, new: str, claim: str) -> None:
     report = prove(make_module(edit(old, new)).checkout, bill, rules)
     refuted = {c.name for c in report.failures if c.status is Status.REFUTED}
-    assert f"{claim} equals the model" in refuted
+    assert claim in refuted
 
 
 def test_negative_gift_card_happens_in_real_python(make_module: MakeModule) -> None:
