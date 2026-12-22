@@ -39,6 +39,8 @@ For a changed model, py-fv also checks the new code against the old model. If th
 
 ## Set up GitHub Actions
 
+This repository uses the same steps in [`prove.yml`](../.github/workflows/prove.yml).
+
 1. Add this workflow to your project:
 
    ```yaml
@@ -52,10 +54,10 @@ For a changed model, py-fv also checks the new code against the old model. If th
      prove:
        runs-on: ubuntu-latest
        steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@v7
            with:
              fetch-depth: 2 # the merge commit and its parents
-         - uses: astral-sh/setup-uv@v5
+         - uses: astral-sh/setup-uv@v10.4.2
          - run: uv sync --locked
          - name: Prove the code and protect the models
            env:

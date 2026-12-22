@@ -1,0 +1,31 @@
+name: prove
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # the merge commit and its parents
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      - name: Prove the code
+        if: github.event_name == 'push'
+        run: uv run pyfv examples
+      - name: Prove the code and protect the models
+        if: github.event_name == 'pull_request'
+        env:
+          ACCEPT: ${{ contains(github.event.pull_request.labels.*.name, 'model-change-approved') && '--accept-model-changes' || '' }}
+        run: uv run pyfv examples --base HEAD^1 $ACCEPT
