@@ -1,5 +1,68 @@
 # Use py-fv in CI
 
+CI runs one command and reads its exit code. If the code is incorrect, the job fails before the code reaches production.
+
+## Example
+
+This is the model of the `billing` case. A person reviewed it:
+
+```python
+def additional_charge(price: Cents, paid: Cents) -> Cents:
+    return max(price - paid, 0)
+```
+
+A pull request changes the production code. The developer does not subtract `paid`:
+
+```diff
+ def additional_charge(price: Cents, paid: Cents) -> Cents:
+-    return price - paid if paid < price else 0
++    return price if paid < price else 0
+```
+
+The types are correct, so a type checker finds no error. Unit tests can also miss the error, because it occurs only for a partial payment:
+
+| Input | Code | Model | Equal |
+| --- | --- | --- | --- |
+| `paid = 0` | `price` | `price` | Yes |
+| `0 < paid < price` | `price` | `price - paid` | **No** |
+| `paid >= price` | `0` | `0` | Yes |
+
+CI runs this command:
+
+```bash
+uv run pyfv . --base HEAD^1
+```
+
+The job fails with exit code 1:
+
+```
+billing: FAILED (2/3 goals)
+  refuted: result equals the model (z3: refuted, cvc5: refuted)
+    paid=1, price=2
+
+Specification compared with HEAD^1 (184c189):
+billing: MODEL UNCHANGED
+```
+
+To correct the error:
+
+1. Read the values. For `price=2` and `paid=1`, the code returns 2, but the model returns 1.
+2. Find which side is incorrect. Here, it is the code.
+3. Correct the code and push it. CI runs again.
+
+The job now passes with exit code 0:
+
+```
+billing: PROVED (3/3 goals)
+
+Specification compared with HEAD^1 (184c189):
+billing: MODEL UNCHANGED
+```
+
+If the business rule changed, the model is incorrect. Then refer to [When a business rule changes](#when-a-business-rule-changes).
+
+## Protect the model
+
 A pull request can change the code and the model together. Then the two can agree, but both can be wrong. The option `--base` finds this:
 
 ```bash
@@ -41,7 +104,14 @@ For a changed model, py-fv also checks the new code against the old model. If th
 
 This repository uses the same steps in [`prove.yml`](../.github/workflows/prove.yml).
 
-1. Add this workflow to your project:
+1. Add py-fv to your project. It is not on PyPI, so install it from GitHub:
+
+   ```bash
+   uv add --dev "py-fv @ git+https://github.com/barkain/py-fv"
+   ```
+
+2. Commit `pyproject.toml` and `uv.lock`. The lock file keeps the same version of py-fv in CI.
+3. Add this workflow to your project:
 
    ```yaml
    name: pyfv
@@ -65,8 +135,8 @@ This repository uses the same steps in [`prove.yml`](../.github/workflows/prove.
            run: uv run pyfv . --base HEAD^1 $ACCEPT
    ```
 
-2. Add the label `model-change-approved` to the repository.
-3. Add the owners of the specification to `.github/CODEOWNERS`:
+4. Add the label `model-change-approved` to the repository.
+5. Add the owners of the specification to `.github/CODEOWNERS`:
 
    ```
    /models/          @your-org/billing-owners
@@ -76,11 +146,13 @@ This repository uses the same steps in [`prove.yml`](../.github/workflows/prove.
    /.github/         @your-org/billing-owners
    ```
 
-4. In the branch protection rules, make the `prove` job a required check.
-5. In the same rules, require a review from code owners.
-6. Also select the option that cancels an approval after a new commit.
+6. In the branch protection rules, make the `prove` job a required check.
+7. In the same rules, require a review from code owners.
+8. Also select the option that cancels an approval after a new commit.
 
-The label only tells the job that a person approved the change. It stays on the pull request after new commits. The review of the code owners is the real protection, so do steps 4 to 6.
+The label only tells the job that a person approved the change. It stays on the pull request after new commits. The review of the code owners is the real protection, so do steps 6 to 8.
+
+For other CI systems, use the same command. `HEAD^1` is correct only if CI checks out a merge commit. If it does not, use your main branch: `--base origin/main`. Then CI must also get the history of that branch.
 
 ## When a business rule changes
 

@@ -41,6 +41,24 @@ The price is 2 and the customer paid 1. The code charges 2, but the correct char
 
 The code has type hints only. It has no decorators, and there is no build step.
 
+## When to run it
+
+py-fv is a check, such as a linter or a type checker. It does not run in production.
+
+| When | How | If there is an error |
+| --- | --- | --- |
+| During development | You run `pyfv`. | You see the failure immediately. |
+| In a pull request | CI runs `pyfv` with `--base`. | The CI job fails. |
+| After a merge (optional) | CI runs `pyfv` without `--base`. | The CI job fails. |
+
+In CI, this is the command:
+
+```yaml
+- run: uv run pyfv . --base HEAD^1
+```
+
+The [CI guide](docs/CI.md) shows this example from the pull request to the correction.
+
 ## How it works
 
 py-fv does these steps for each function:
