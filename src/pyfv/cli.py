@@ -3,11 +3,27 @@
 import argparse
 import importlib
 import sys
-import tomllib
 from pathlib import Path
 from typing import Any
 
+from pyfv.base import BaseError, compare_with_base
+from pyfv.config import read_cases
 from pyfv.prove import Report, prove
+
+EXIT_CODES = (
+    "Exit codes: 0 = all goals proved, 1 = a goal is not proved, 2 = the check cannot run, "
+    "3 = a person must approve a changed specification."
+)
+
+
+def hidden_modules(project: Path) -> list[str]:
+    """Return project files that hide a module which the checker has already loaded.
+
+    Production would use the project file, but the checker would use the other module.
+    """
+    names = {name.partition(".")[0] for name in sys.modules}
+    files = [f"{name}{end}" for name in names for end in (".py", "/__init__.py")]
+    return sorted(file for file in files if (project / file).exists())
 
 
 def load(reference: str) -> Any:
@@ -37,23 +53,59 @@ def show(name: str, report: Report) -> None:
         )
 
 
+def show_comparison(project: Path, ref: str) -> bool:
+    """Print the comparison with the base version. Return True if nothing needs approval."""
+    commit, comparisons = compare_with_base(project, ref)
+    print(f"\nSpecification compared with {ref} ({commit[:7]}):")
+    for item in comparisons:
+        print(f"{item.case}: {item.summary}")
+        for line in item.details:
+            print(f"  {line}")
+    return not any(item.needs_approval for item in comparisons)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="pyfv", description=__doc__)
+    parser = argparse.ArgumentParser(prog="pyfv", description=__doc__, epilog=EXIT_CODES)
     parser.add_argument("project", nargs="?", type=Path, default=Path("."))
-    project: Path = parser.parse_args(argv).project.resolve()
-    config = tomllib.loads((project / "pyproject.toml").read_text())
-    cases: dict[str, dict[str, str]] = config.get("tool", {}).get("pyfv", {}).get("cases", {})
-    if not cases:
-        print("No cases in [tool.pyfv.cases]", file=sys.stderr)
+    parser.add_argument("--only", metavar="CASE", help="check one case")
+    parser.add_argument("--base", metavar="REF", help="compare the models with this git version")
+    parser.add_argument(
+        "--accept-model-changes",
+        action="store_true",
+        help="show model changes, but do not fail. Use it only after a review",
+    )
+    options = parser.parse_args(argv)
+    project: Path = options.project.resolve()
+    cases = read_cases(project)
+    if options.only:
+        cases = {name: case for name, case in cases.items() if name == options.only}
+    if not cases and not options.base:
+        print("No matching cases in [tool.pyfv.cases]", file=sys.stderr)
+        return 2
+    if hidden := hidden_modules(project):
+        print(f"These files hide an installed module: {', '.join(hidden)}", file=sys.stderr)
         return 2
     sys.path.insert(0, str(project))
     passed = True
     for name, case in cases.items():
-        rules = load(case["rules"]) if "rules" in case else None
-        report = prove(load(case["code"]), load(case["model"]), rules)
+        rules = load(case.rules) if case.rules else None
+        report = prove(load(case.code), load(case.model), rules)
         show(name, report)
         passed &= report.ok
-    return 0 if passed else 1
+
+    accepted = True
+    if options.base:
+        try:
+            accepted = show_comparison(project, options.base)
+        except (BaseError, RuntimeError) as error:
+            print(f"Cannot compare with {options.base}: {error}", file=sys.stderr)
+            return 2
+        if not accepted:
+            print("\nA person must approve the changes to the specification.")
+        accepted |= options.accept_model_changes
+    if not passed:
+        return 1
+    return 0 if accepted else 3
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # py-fv: proving Python code against a model
 
-Status: draft v0.4. A first prototype exists. Section 10 lists what it covers.
+Status: draft v0.5. A first prototype exists. Section 10 lists what it covers.
 
 ## 1. Idea
 
@@ -150,7 +150,18 @@ Use integer minor units, such as cents, for money.
 
 - **The code changes, the policy does not.** The proof runs again. A correct refactor passes with no extra work.
 - **The policy changes.** The model and the code both change. Reviewers read the model change.
-- **Protection of the model.** A pull request must not weaken the model unnoticed. CI should check the new code against the model from the base branch as well. Model files should have code owners. The prototype does not do this yet.
+- **Protection of the model.** `pyfv PROJECT --base REF` compares the specification of each case with the base version. The [CI guide](CI.md) explains the setup.
+
+The specification is the registration and every project file that the model and the rules load. Shared types belong to it: a pull request that limits `Cents` to zero would make almost every proof pass.
+
+There are two situations:
+
+1. **The specification is the same.** Then the normal check has already proved the new code against the base model.
+2. **The specification is different.** Then a person must approve it, and the exit code is 3. For the reviewer, the checker also proves the new code against the old model and shows any difference.
+
+A changed specification always needs approval, even if the new code agrees with the old model. The reason is that this second proof uses the old types and helpers, so it is not a proof about the exact new code.
+
+The checker finds the files by importing the modules in a separate process. It therefore also notices a new file that hides an old one. A model that imports the production code is reported, because the two are then not independent.
 
 ## 7. What happens to unit tests
 
@@ -187,15 +198,14 @@ D1 to D3 replace the design of draft v0.2, which used annotations in the code an
 
 ## 10. Status and next steps
 
-The prototype covers sections 3 to 5 with z3 and cvc5. It proves the checkout example and rejects the wrong edits in `tests/test_edits.py`.
+The prototype covers sections 3 to 6 with z3 and cvc5. It proves the checkout example and rejects the wrong edits in `tests/test_edits.py`.
 
 | Step | Content | Why |
 | --- | --- | --- |
-| 1 | Check against the model from the base branch, with a CI example | Without this, one pull request can change the code and weaken the model. |
-| 2 | Translation tests as a command for the user's own cases | Section 8, point 2 should hold for every project, not only for the examples. |
-| 3 | More of the subset: `break`, methods, several loops, module constants | Real code needs them. |
-| 4 | IR and a Lean 4 backend | For goals that the solvers leave open, such as harder nonlinear arithmetic. |
-| 5 | Concurrency with TLA+ | Locks and queues need a model of interleavings. A function model cannot describe them. This is a separate track. |
+| 1 | Translation tests as a command for the user's own cases | Section 8, point 2 should hold for every project, not only for the examples. |
+| 2 | More of the subset: `break`, methods, several loops, module constants | Real code needs them. |
+| 3 | IR and a Lean 4 backend | For goals that the solvers leave open, such as harder nonlinear arithmetic. |
+| 4 | Concurrency with TLA+ | Locks and queues need a model of interleavings. A function model cannot describe them. This is a separate track. |
 
 Open questions:
 

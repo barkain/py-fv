@@ -83,6 +83,16 @@ The [example guide](examples/README.md) shows you how to change the code and rea
 
 The exit code is 0 only if py-fv proves all goals. Use this exit code to stop an incorrect change in CI.
 
+## Protect the model
+
+A pull request can weaken the code and the model together. To find this, compare the model with the version on your main branch:
+
+```bash
+uv run pyfv examples --base origin/main
+```
+
+If the model, its rules or its types are different, the exit code is 3. Then a person must review the change. The [CI guide](docs/CI.md) shows how to set this up in GitHub Actions.
+
 ## Results
 
 | Result | Meaning | What to do |
@@ -93,11 +103,12 @@ The exit code is 0 only if py-fv proves all goals. Use this exit code to stop an
 | `conflict` | The two solvers do not agree. | Do not trust the result. One solver has an error. |
 | `NOT TRANSLATABLE` | The function uses Python that py-fv does not support. | Change the line in the message. |
 
-Only `PROVED` gives exit code 0.
+Only `PROVED` for all cases gives exit code 0.
 
 ## Why you can trust a result
 
 - **Two solvers.** [z3](https://github.com/Z3Prover/z3) and [cvc5](https://cvc5.github.io/) are different programs. py-fv accepts a goal only if both prove it.
+- **Protected model.** The option `--base` finds each change to the model, its rules and its types.
 - **No silent skip.** py-fv stops if it finds Python that it does not support.
 - **Tested translation.** The tests compare the translation with real Python on random inputs.
 
