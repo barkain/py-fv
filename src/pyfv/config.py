@@ -1,8 +1,9 @@
-"""Read the registered cases from `pyproject.toml`."""
+"""Read the registered cases and systems from `pyproject.toml`."""
 
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,9 +26,30 @@ class Case:
         return sorted({ref.partition(":")[0] for ref in (self.model, self.rules) if ref})
 
 
-def read_cases(project: Path) -> dict[str, Case]:
+@dataclass(frozen=True, slots=True)
+class System:
+    """A TLA+ specification, and the Python models that become TLA+ operators in it."""
+
+    spec: str
+    operators: dict[str, str]
+
+    @property
+    def modules(self) -> list[str]:
+        return sorted({ref.partition(":")[0] for ref in self.operators.values()})
+
+
+def read_settings(project: Path, kind: str) -> dict[str, Any]:
     path = project / "pyproject.toml"
     if not path.exists():
         return {}
     tool = tomllib.loads(path.read_text()).get("tool", {})
-    return {name: Case(**case) for name, case in tool.get("pyfv", {}).get("cases", {}).items()}
+    settings: dict[str, Any] = tool.get("pyfv", {}).get(kind, {})
+    return settings
+
+
+def read_cases(project: Path) -> dict[str, Case]:
+    return {name: Case(**case) for name, case in read_settings(project, "cases").items()}
+
+
+def read_systems(project: Path) -> dict[str, System]:
+    return {name: System(**system) for name, system in read_settings(project, "systems").items()}

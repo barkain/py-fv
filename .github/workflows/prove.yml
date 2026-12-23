@@ -23,9 +23,9 @@ jobs:
       - run: uv sync --locked
       - name: Prove the code
         if: github.event_name == 'push'
-        run: uv run pyfv examples
+        run: uv run pyfv examples --tla
       - name: Prove the code and protect the models
         if: github.event_name == 'pull_request'
         env:
           ACCEPT: ${{ contains(github.event.pull_request.labels.*.name, 'model-change-approved') && '--accept-model-changes' || '' }}
-        run: uv run pyfv examples --base HEAD^1 $ACCEPT
+        run: uv run pyfv examples --tla --base HEAD^1 $ACCEPT

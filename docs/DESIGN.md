@@ -1,6 +1,6 @@
 # py-fv: proving Python code against a model
 
-Status: draft v0.5. A first prototype exists. Section 10 lists what it covers.
+Status: draft v0.6. A first prototype exists. Section 10 lists what it covers.
 
 ## 1. Idea
 
@@ -163,6 +163,22 @@ A changed specification always needs approval, even if the new code agrees with 
 
 The checker finds the files by importing the modules in a separate process. It therefore also notices a new file that hides an old one. A model that imports the production code is reported, because the two are then not independent.
 
+### 6.1 Concurrency
+
+A function model cannot describe interleavings. For these, a person writes a TLA+ specification of the system. The state transitions in it are not written by hand:
+
+```
+models/job.py: step ─▶ z3 terms ─┬─▶ goals: jobs/machine.py gives the same result
+                                 └─▶ TLA+ operator Step ─▶ TLC with specs/JobQueue.tla
+```
+
+So the production code equals the model, and TLC examines the same model in the system. Both paths use the same translation. A test compares the generated operators with real Python.
+
+Two gaps stay open:
+
+1. TLC examines a fixed size, for example three workers. This is not a proof for all sizes.
+2. Nobody proves that the database and the SQL behave as the specification says.
+
 ## 7. What happens to unit tests
 
 A proof makes example tests of the same calculation unnecessary. These tests stay useful:
@@ -193,19 +209,20 @@ The checker imports the modules that it checks, so their top-level code runs. Do
 | D5 | No separate intermediate representation (IR) yet. | Translating directly to z3 terms is simpler, and cvc5 reads the SMT-LIB export. A prover that is not an SMT solver, such as Lean, will need an IR. |
 | D6 | Python is not generated from the model. | The production code stays free to differ in structure and speed. |
 | D7 | z3 and cvc5 must both prove each goal. | A solver is a large program and can have errors. Two independent solvers make a wrong proof much less likely. The cost is about 3 seconds instead of 1 for the examples. |
+| D8 | TLA+ operators are generated from the Python models for each run. | A state machine that people write two times can become different. A generated file in the repository can become outdated. |
+| D9 | TLC runs only with `--tla`. | TLC needs Java. Without the option, the output says `NOT CHECKED`. |
 
 D1 to D3 replace the design of draft v0.2, which used annotations in the code and specs in the language of each prover.
 
 ## 10. Status and next steps
 
-The prototype covers sections 3 to 6 with z3 and cvc5. It proves the checkout example and rejects the wrong edits in `tests/test_edits.py`.
+The prototype covers sections 3 to 6 with z3 and cvc5. It proves the checkout and job examples and rejects the wrong edits in `tests/test_edits.py` and `tests/test_jobs.py`. It also checks the job queue with TLA+.
 
 | Step | Content | Why |
 | --- | --- | --- |
 | 1 | Translation tests as a command for the user's own cases | Section 8, point 2 should hold for every project, not only for the examples. |
 | 2 | More of the subset: `break`, methods, several loops, module constants | Real code needs them. |
 | 3 | IR and a Lean 4 backend | For goals that the solvers leave open, such as harder nonlinear arithmetic. |
-| 4 | Concurrency with TLA+ | Locks and queues need a model of interleavings. A function model cannot describe them. This is a separate track. |
 
 Open questions:
 

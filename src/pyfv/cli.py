@@ -1,4 +1,4 @@
-"""Command line: check every case that `pyproject.toml` registers."""
+"""Command line: check every case and system that `pyproject.toml` registers."""
 
 import argparse
 import importlib
@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from pyfv.base import BaseError, compare_with_base
-from pyfv.config import read_cases
+from pyfv.config import read_cases, read_systems
 from pyfv.prove import Report, prove
+from pyfv.tla import ToolsError, check_system
 
 EXIT_CODES = (
     "Exit codes: 0 = all goals proved, 1 = a goal is not proved, 2 = the check cannot run, "
@@ -67,7 +68,8 @@ def show_comparison(project: Path, ref: str) -> bool:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pyfv", description=__doc__, epilog=EXIT_CODES)
     parser.add_argument("project", nargs="?", type=Path, default=Path("."))
-    parser.add_argument("--only", metavar="CASE", help="check one case")
+    parser.add_argument("--only", metavar="NAME", help="check one case or system")
+    parser.add_argument("--tla", action="store_true", help="check the TLA+ systems, needs Java")
     parser.add_argument("--base", metavar="REF", help="compare the models with this git version")
     parser.add_argument(
         "--accept-model-changes",
@@ -76,11 +78,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     options = parser.parse_args(argv)
     project: Path = options.project.resolve()
-    cases = read_cases(project)
+    cases, systems = read_cases(project), read_systems(project)
     if options.only:
         cases = {name: case for name, case in cases.items() if name == options.only}
-    if not cases and not options.base:
-        print("No matching cases in [tool.pyfv.cases]", file=sys.stderr)
+        systems = {name: item for name, item in systems.items() if name == options.only}
+    if not cases and not systems and not options.base:
+        print("No matching cases or systems in [tool.pyfv]", file=sys.stderr)
         return 2
     if hidden := hidden_modules(project):
         print(f"These files hide an installed module: {', '.join(hidden)}", file=sys.stderr)
@@ -92,6 +95,20 @@ def main(argv: list[str] | None = None) -> int:
         report = prove(load(case.code), load(case.model), rules)
         show(name, report)
         passed &= report.ok
+
+    for name, system in systems.items():
+        if not options.tla:
+            print(f"{name}: NOT CHECKED (use --tla)")
+            continue
+        try:
+            result = check_system(project, system, load)
+        except ToolsError as error:
+            print(f"Cannot check {name}: {error}", file=sys.stderr)
+            return 2
+        print(f"{name}: {result.summary}")
+        for line in result.details:
+            print(f"  {line}")
+        passed &= result.ok
 
     accepted = True
     if options.base:

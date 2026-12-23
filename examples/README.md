@@ -1,14 +1,17 @@
 # Examples
 
-This directory is a small project with two cases:
+This directory is a small project with three cases:
 
 | Case | Production code | Model |
 | --- | --- | --- |
 | `billing` | [`shop/billing.py`](shop/billing.py) | [`models/billing.py`](models/billing.py) |
 | `checkout` | [`shop/checkout.py`](shop/checkout.py) | [`models/checkout.py`](models/checkout.py) |
+| `job` | [`jobs/machine.py`](jobs/machine.py) | [`models/job.py`](models/job.py) |
 
-- [`shop/domain.py`](shop/domain.py) contains the data types. The code and the models use the same types.
-- [`pyproject.toml`](pyproject.toml) connects each function to its model.
+It also has one system, `job_queue`. Its TLA+ specification is [`specs/JobQueue.tla`](specs/JobQueue.tla).
+
+- [`shop/domain.py`](shop/domain.py) and [`jobs/domain.py`](jobs/domain.py) contain the data types. The code and the models use the same types.
+- [`pyproject.toml`](pyproject.toml) connects each function to its model, and the system to its Python operators.
 
 Do all commands on this page from the root directory of the repository.
 
@@ -47,11 +50,13 @@ The result is:
 ```
 checkout: PROVED (116/116 goals)
 billing: PROVED (3/3 goals)
+job: PROVED (70/70 goals)
+job_queue: NOT CHECKED (use --tla)
 ```
 
-This proof is for all prices, all quantities, and carts of all lengths.
+The proof of `checkout` is for all prices, all quantities, and carts of all lengths.
 
-## Try some changes
+## Change the checkout
 
 Make each change in `examples/shop/checkout.py`. Run the check again. Then undo the change:
 
@@ -117,3 +122,83 @@ A failure has these parts:
 - A name that starts with `total` is a value from the loop, not an input. In this example, the discount is 9899 and the subtotal is 10001 after the loop.
 
 Correct the first failure first. The other goals can depend on it.
+
+## The job case
+
+Several workers take jobs from one queue. A worker gets a job for 60 seconds. This time is the **lease**. If the worker crashes, another worker can take the job after the lease.
+
+```
+          claim               complete
+queued ─────────▶ running ─────────────▶ done
+   ▲                │ │
+   └──── fail ──────┘ └── third fail, or a claim after the third lease ──▶ failed
+```
+
+- Each claim increases the `token` of the job. An old worker has an old token, so it cannot complete the job of another worker.
+- A job has a maximum of 3 attempts.
+
+This logic is a pure function, `step(job, event)`. It does not use a database. In production, a small function around it gets the lock and saves the result. This function is not in the example:
+
+```python
+def handle(db, job_id: int, event: Event) -> None:
+    with db.transaction():
+        job = load_for_update(db, job_id)  # SELECT ... FOR UPDATE
+        save(db, job_id, step(job, event))
+```
+
+### What each tool checks
+
+| Question | Tool |
+| --- | --- |
+| Does the production `step` agree with the model? | z3 and cvc5 |
+| Does each step keep the job valid, for all jobs and events? | z3 and cvc5 |
+| Can two workers have the same job? | TLA+ |
+| Does each job end, also after crashes? | TLA+ |
+| Does the database give the lock? | Not checked. Test it with the real database. |
+
+### Run the TLA+ check
+
+You must have Java.
+
+```bash
+uv run pyfv examples --tla --only job_queue
+```
+
+```
+job_queue: CHECKED (all 4324 states)
+```
+
+### Remove the database lock
+
+In `examples/specs/JobQueue.cfg`, change `UseLock = TRUE` to `UseLock = FALSE`. This describes a query without `FOR UPDATE`. The check fails:
+
+```
+job_queue: FAILED
+  Error: Invariant OneOwner is violated.
+```
+
+The output shows the steps:
+
+1. Worker 1 reads the job. Its state is `queued`.
+2. Worker 2 reads the same job before worker 1 saves it.
+3. Worker 1 saves the job and starts to work with token 1.
+4. Worker 2 also saves the job and starts to work with token 1.
+
+Two workers now do the same job. The function `step` is correct, so z3 and cvc5 cannot find this error.
+
+### Make a job that never ends
+
+In `examples/models/job.py`, change `return Job("failed", job.token, 0, 3)` to `return job`. Now nobody can take a job whose worker crashed in the third attempt. TLC finds that the job stays in the state `running`:
+
+```
+job_queue: FAILED
+  Error: Temporal properties were violated.
+```
+
+The `rules` of the model also find this error, but only because one of them describes it. The TLA+ property is more general: each job ends.
+
+To undo your changes:
+
+```bash
+git restore examples
+```
