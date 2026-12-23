@@ -128,15 +128,28 @@ The answer `sat` means that such values exist. The solver gives an example, such
 
 ### Loops
 
-A cart can have any number of lines, so py-fv uses **induction**. Let $`c`$ and $`m`$ be the running totals of the code and the model:
+A cart can have any number of lines, so py-fv uses **induction**. Let $`c`$ and $`m`$ be the running totals of the code and the model. Let $`c'`$ and $`m'`$ be the totals after one more item.
+
+The proof also needs an **invariant** $`I(m)`$: a fact about the totals that is true after each item. It comes from the types and the `assert` lines of the totals in the model. For the checkout, it is:
+
+```math
+I(m):\quad subtotal \ge 0 \;\land\; discount \ge 0 \;\land\; discount \le subtotal
+```
+
+py-fv proves these goals for all valid items and all other valid inputs:
 
 | Goal | Statement |
 | --- | --- |
-| Before the loop | $`c_0 = m_0`$ |
-| Each item | $`c = m \Rightarrow step_{code}(c, item) = step_{model}(m, item)`$ |
-| Result | $`c = m \Rightarrow result_{code}(c) = result_{model}(m)`$ |
+| Before the loop | $`c_0 = m_0 \land I(m_0)`$ |
+| Each item | $`c = m \land I(m) \Rightarrow c' = m' \land I(m')`$ |
+| Result | $`c = m \land I(m) \Rightarrow result_{code}(c) = result_{model}(m)`$ |
 
 If the three goals are true, the results are equal for carts of all lengths.
+
+This method has two limits. They can cause a failure for correct code, but they cannot accept incorrect code:
+
+- The code and the model must have the same running totals, with the same names.
+- If the invariant is too weak, a solver can show totals that no real cart can have. Then add an `assert` to the type of the totals.
 
 ## Locks and concurrency
 

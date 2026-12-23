@@ -103,11 +103,11 @@ The number of items is unknown, so the proof uses induction. The two loops run s
 
 | Goal | Claim |
 | --- | --- |
-| Before the loop | The running totals of both versions are equal. |
-| Each item | If the totals are equal, they are still equal after any item. |
-| Result | Equal totals give equal results. |
+| Before the loop | The running totals of both versions are equal and valid. |
+| Each item | If the totals are equal and valid, they are still equal and valid after any valid item. |
+| Result | Equal and valid totals give equal results. |
 
-Developers write no loop invariant. The invariant is always "both versions have equal totals". The model can add facts about its totals as `assert` lines in a dataclass. In the example, `Totals` states that the discount is never more than the subtotal.
+The invariant has two parts. The first part is always "both versions have equal totals", and nobody writes it. The second part is "the totals are valid". It comes from the types and the `assert` lines of the dataclass that holds the totals in the model. In the example, `Totals` states that the discount is never more than the subtotal. The proof of the checkout fails without this part. If the totals are plain variables, the second part is empty.
 
 The totals are matched by name. The fields of a dataclass count as separate totals.
 
