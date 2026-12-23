@@ -1,6 +1,6 @@
 # py-fv: proving Python code against a model
 
-Status: draft v0.6. A first prototype exists. Section 10 lists what it covers.
+Status: draft v0.7. A first prototype exists. Section 10 lists what it covers.
 
 ## 1. Idea
 
@@ -117,7 +117,19 @@ Each goal can assume the goals before it on the same path. For example, the goal
 
 It is sound because a case passes only if every goal is proved. By induction over the order, no goal then depends on a false one. If a goal fails, the later goals of that path say nothing, so developers should fix the first failure first.
 
-### 4.4 Two solvers
+### 4.4 What a proof may assume
+
+Every rule of a type is a goal for the code that creates a value. For a value that already exists, such as an input, the origin of the rule decides:
+
+| Origin | Example | For an existing value |
+| --- | --- | --- |
+| Type annotation of the value | `paid: Cents` | Assumed. The callers must respect it (section 8). |
+| `assert` that Python runs | `assert self.discount <= self.subtotal` | Assumed. If it is false, the value does not exist. |
+| Type annotation used inside an `assert` | The return type of a helper function | Never assumed. It stays a goal, because nobody checks it. |
+
+A loop must not change the type of a running total, because the proof uses the rules of the first type for all items.
+
+### 4.5 Two solvers
 
 z3 and cvc5 both solve every goal. They are separate programs from separate teams. z3 gets the goal directly. cvc5 gets it as SMT-LIB text.
 
@@ -140,7 +152,8 @@ A refuted goal inside a loop needs care. Its example starts from arbitrary total
 | Statements | Assignment, `+=` and similar, `if`, `return`, `continue`, one `for` loop over a parameter | `while`, `break`, `return` inside a loop, `try`, `with`, nested or repeated loops |
 | Expressions | `+ - *`, comparisons, `and or not`, conditional expressions, `min` and `max` of two values, field access | Attribute assignment, comprehensions, lambdas |
 | Division | `//` and `%` by a positive constant | `/`, and division by a variable |
-| Calls | Plain, typed, non-recursive functions without decorators, and dataclass constructors | Methods, all other library calls, a function with the name of a local variable |
+| Calls | Plain, typed, non-recursive functions without decorators, and dataclass constructors | Methods, generators, all other library calls, a function with the name of a local variable |
+| Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators |
 
 `int` is unbounded in Python, so it maps exactly to ℤ. z3 division is Euclidean and Python's is floor division. They agree for a positive divisor, which is why other divisors are rejected.
 
@@ -190,8 +203,8 @@ A proof makes example tests of the same calculation unnecessary. These tests sta
 ## 8. What a proof relies on
 
 1. **The model** expresses what the business wants. Only people can check this.
-2. **The translation** from Python to z3 is correct. It is tested, not proved. The test suite runs the translated function and the real function on random inputs and compares the results.
-3. **The solvers** do not both make the same mistake. A single wrong "proved" from z3 or cvc5 cannot pass a goal. The two solvers do share the translation in point 2, so they cannot find a mistake there. This is the largest risk: version 0.1.0 accepted some incorrect programs for this reason. `tests/test_soundness.py` contains each known case.
+2. **The translation** from Python to z3 is correct. It is tested, not proved. The test suite runs the translated function and the real function on random inputs and compares the results. It also writes 500 random programs, and checks that each program with the verdict "proved" gives the same result as its model in Python. Version 0.1.0 accepted some incorrect programs. `tests/test_soundness.py` contains each known case.
+3. **The solvers** do not both make the same mistake. A single wrong "proved" from z3 or cvc5 cannot pass a goal. The two solvers do share the translation in point 2, so they cannot find a mistake there. This is the largest risk.
 4. **The interpreter** follows the Python language reference for the subset. CPython is not required. Numba and C-typed Cython are not covered, because their integers can overflow.
 5. **Callers respect the types.** Python does not check `Annotated` limits at run time. Validate data at the system boundary, for example with Pydantic.
 6. **Nothing replaces functions at run time**, such as monkeypatching.
@@ -211,6 +224,7 @@ The checker imports the modules that it checks, so their top-level code runs. Do
 | D7 | z3 and cvc5 must both prove each goal. | A solver is a large program and can have errors. Two independent solvers make a wrong proof much less likely. The cost is about 3 seconds instead of 1 for the examples. |
 | D8 | TLA+ operators are generated from the Python models for each run. | A state machine that people write two times can become different. A generated file in the repository can become outdated. |
 | D9 | TLC runs only with `--tla`. | TLC needs Java. Without the option, the output says `NOT CHECKED`. |
+| D10 | py-fv compares the source of each function with the code that Python compiled. | A proof about source text is worthless if Python runs something else. |
 
 D1 to D3 replace the design of draft v0.2, which used annotations in the code and specs in the language of each prover.
 

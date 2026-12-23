@@ -7,6 +7,10 @@ from pyfv import Status, prove
 
 HEADER = """
 from dataclasses import dataclass
+from typing import Annotated, Literal
+from annotated_types import Ge
+
+type Nat = Annotated[int, Ge(0)]
 
 def helper(n: int) -> int:
     return n + 1
@@ -100,7 +104,7 @@ def test_a_valid_constructor_inside_an_assert_is_proved(
             "@dataclass(frozen=True)\nclass A:\n    n: int\n"
             "A.__post_init__ = lambda self: helper('')\n"
             "def f(n: int) -> A:\n    return A(n)",
-            "cannot find the source",
+            "different __post_init__",
         ),
         (
             "@dataclass(frozen=True)\nclass A:\n    n: int\n"
@@ -111,6 +115,140 @@ def test_a_valid_constructor_inside_an_assert_is_proved(
     ],
 )
 def test_code_with_another_meaning_is_rejected(
+    make_module: MakeModule, source: str, reason: str
+) -> None:
+    f = make_module(HEADER + source).f
+    report = prove(f, f)
+    assert reason in (report.untranslatable or ""), report
+
+
+def test_a_type_promise_inside_an_assert_is_not_assumed(make_module: MakeModule) -> None:
+    module = make_module(
+        HEADER
+        + """
+def left(price: int, paid: int) -> Nat:  # wrong: the result can be negative
+    return price - paid
+
+@dataclass(frozen=True)
+class Bill:
+    price: Nat
+    paid: Nat
+
+    def __post_init__(self) -> None:
+        assert left(self.price, self.paid) == self.price - self.paid
+
+def model(bill: Bill) -> int:
+    return bill.price - bill.paid if bill.price >= bill.paid else 0
+
+def code(bill: Bill) -> int:
+    return bill.price - bill.paid
+"""
+    )
+    assert module.code(module.Bill(1, 2)) != module.model(module.Bill(1, 2))
+
+    report = prove(module.code, module.model)
+
+    assert [c.name for c in report.failures] == ["bill: left return type"]
+    example = report.failures[0].example
+    assert example.keys() == {"bill.paid", "bill.price"}
+    assert int(example["bill.paid"]) > int(example["bill.price"])
+
+
+def test_a_chained_comparison_stops_at_the_first_false_part(make_module: MakeModule) -> None:
+    module = make_module(
+        HEADER
+        + INNER
+        + """
+@dataclass(frozen=True)
+class Range:
+    a: int
+    b: int
+
+    def __post_init__(self) -> None:
+        assert not (0 < self.a < Inner(self.b).n) or self.a == self.a
+
+def model(r: Range) -> int:
+    return r.b if r.b >= 0 else 0
+
+def code(r: Range) -> int:
+    return r.b
+"""
+    )
+    assert module.code(module.Range(0, -1)) != module.model(module.Range(0, -1))
+    assert [c.status for c in prove(module.code, module.model).failures] == [Status.REFUTED]
+
+
+@pytest.mark.parametrize(
+    ("first", "later"),
+    [("Inner(0)", "Free(x)"), ("0", "x > 0")],
+)
+def test_a_loop_total_keeps_its_type(make_module: MakeModule, first: str, later: str) -> None:
+    source = f"""
+@dataclass(frozen=True)
+class Free:
+    n: int
+
+def f(xs: tuple[int, ...]) -> int:
+    t = {first}
+    for x in xs:
+        t = {later}
+    return 1
+"""
+    f = make_module(HEADER + INNER + source).f
+    assert "changes the type of t" in (prove(f, f).untranslatable or "")
+
+
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        (  # the text loses its indentation if the function is read alone
+            "def make():\n"
+            "    def f(s: Literal['a\\n    b', 'a\\nb']) -> bool:\n"
+            '        return s == """a\n    b"""\n'
+            "    return f\n"
+            "f = make()",
+            "top level",
+        ),
+        (  # `check` is another function inside `make`
+            "def check(n: int) -> bool:\n    return n == n\n"
+            "def make():\n"
+            "    def check(n: int) -> bool:\n        return n > 5\n"
+            "    @dataclass(frozen=True)\n    class A:\n        n: int\n"
+            "        def __post_init__(self) -> None:\n            assert check(self.n)\n"
+            "    return A\n"
+            "A = make()\n"
+            "def f(n: int) -> A:\n    return A(n)",
+            "top level",
+        ),
+        (
+            "class Meta(type):\n    def __call__(cls, n):\n        return super().__call__(n + 1)\n"
+            "@dataclass(frozen=True)\nclass A(metaclass=Meta):\n    n: int\n"
+            "def f(n: int) -> int:\n    return A(n).n",
+            "metaclass",
+        ),
+        ("def f(n: int) -> int:\n    return n\n    yield", "generator"),
+        (
+            "def __check(n: int) -> bool:\n    return n == n\n"
+            "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+            "    def __post_init__(self) -> None:\n        assert __check(self.n)\n"
+            "def f(n: int) -> A:\n    return A(n)",
+            "private name",
+        ),
+        (
+            "def f(n: int) -> int:\n    return n\n"
+            "f.__code__ = f.__code__.replace(co_consts=(None, 7), co_name='f')",
+            "different code",
+        ),
+        ("def f(s: Annotated[Literal['a', 'b'], Ge(1)]) -> int:\n    return 1", "only an int"),
+        (
+            "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+            "    def __post_init__(self) -> None:\n        assert A(self.n).n == 0\n"
+            "def f(n: int) -> A:\n    return A(n)",
+            "uses itself",
+        ),
+    ],
+)
+def test_python_must_run_the_code_that_is_proved(
     make_module: MakeModule, source: str, reason: str
 ) -> None:
     f = make_module(HEADER + source).f

@@ -1,0 +1,146 @@
+"""Find the source of a function or class, and reject it if Python runs something else.
+
+A proof is about a syntax tree. It is true for the program only if both have the same meaning.
+"""
+
+import ast
+import dataclasses
+import inspect
+from collections.abc import Iterator
+from functools import cache
+from pathlib import Path
+from types import CodeType, FunctionType
+from typing import Any
+
+SPECIAL = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
+
+
+class Untranslatable(Exception):
+    """The code uses something outside the supported subset."""
+
+
+def location(node: ast.AST, owner: Any) -> str:
+    path = inspect.getsourcefile(owner) or "?"
+    return f"{path.rsplit('/', 1)[-1]}:{getattr(node, 'lineno', '?')}"
+
+
+def reject(node: ast.AST, owner: Any, reason: str) -> Untranslatable:
+    code = ast.unparse(node).splitlines()[0]
+    return Untranslatable(f"{location(node, owner)}: `{code}`: {reason}")
+
+
+def all_code(code: CodeType) -> Iterator[CodeType]:
+    yield code
+    for constant in code.co_consts:
+        if isinstance(constant, CodeType):
+            yield from all_code(constant)
+
+
+@cache
+def read(content: bytes) -> tuple[ast.Module, frozenset[CodeType]]:
+    """Return the syntax tree of a file, and all the code that Python makes from it."""
+    compiled = compile(content, "source", "exec", dont_inherit=True)
+    return ast.parse(content), frozenset(all_code(compiled))
+
+
+def source_of(target: Any) -> tuple[ast.Module, frozenset[CodeType]]:
+    """Read the whole file. The text of one function can lose its indentation or its scope."""
+    if target.__qualname__ != target.__name__:
+        raise Untranslatable(f"{target.__qualname__} must be at the top level of a module")
+    try:
+        path = inspect.getsourcefile(target)
+    except TypeError:
+        path = None
+    if path is None or not Path(path).is_file():
+        raise Untranslatable(f"{target.__name__} has no source file")
+    return read(Path(path).read_bytes())
+
+
+@cache
+def function_node(function: Any) -> ast.FunctionDef:
+    """Return the source of a function, if the source is all there is to it."""
+    if not isinstance(function, FunctionType) or hasattr(function, "__wrapped__"):
+        raise Untranslatable(f"{function!r} is not a plain Python function")
+    name, code = function.__name__, function.__code__
+    tree, compiled = source_of(function)
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == name
+        and node.lineno == code.co_firstlineno  # different if the function has a decorator
+    ]
+    if len(nodes) != 1 or nodes[0].decorator_list or function.__closure__:
+        raise Untranslatable(
+            f"{name} must be a plain function without decorators, at the top level of a module"
+        )
+    if code not in compiled:
+        raise Untranslatable(f"{name}: Python runs different code than its source file")
+    node, args = nodes[0], nodes[0].args
+    if args.vararg or args.kwarg or args.defaults or any(args.kw_defaults):
+        raise Untranslatable(f"{name} uses defaults, *args or **kwargs")
+    if code.co_flags & SPECIAL:  # also true for a `yield` that is never reached
+        raise Untranslatable(f"{name} is a generator, so a call does not run it")
+    # Python decides at compile time which names are local. A local name never means a global.
+    local = {*code.co_varnames, *code.co_cellvars}
+    for call in ast.walk(node):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in local:
+            raise reject(call, function, "this calls a local name")
+    return node
+
+
+@cache
+def class_asserts(cls: type) -> tuple[ast.expr, ...]:
+    """Return the `assert` conditions in `__post_init__`, after checking the class is plain."""
+    name = cls.__name__
+    params = getattr(cls, "__dataclass_params__", None)
+    if params is None or not params.frozen or not params.init or len(cls.__mro__) != 2:
+        raise Untranslatable(f"{name} must be a frozen dataclass without base classes")
+    tree, compiled = source_of(cls)
+    nodes = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == name]
+    if len(nodes) != 1 or nodes[0] not in tree.body:
+        raise Untranslatable(f"{name} must be defined once, at the top level of its module")
+    node = nodes[0]
+    if type(cls) is not type or node.keywords:
+        raise Untranslatable(f"{name} must not have a metaclass or other class arguments")
+    if not is_only_dataclass(node.decorator_list, vars(inspect.getmodule(cls))):
+        raise Untranslatable(f"{name} must have only the decorator @dataclass")
+
+    asserts: list[ast.expr] = []
+    sources = 0
+    for item in node.body:
+        match item:
+            case ast.AnnAssign(value=None) | ast.Expr(value=ast.Constant()):
+                pass
+            case ast.FunctionDef(name="__post_init__", body=body, decorator_list=[]):
+                sources += 1
+                if ast.unparse(item.args) != "self":
+                    raise reject(item, cls, "the only parameter must be `self`")
+                for statement in body:
+                    if not isinstance(statement, ast.Assert):
+                        raise reject(statement, cls, "only `assert` is allowed in __post_init__")
+                    asserts.append(statement.test)
+            case _:
+                raise reject(item, cls, "only plain fields and __post_init__ are supported")
+    for part in (n for test in asserts for n in ast.walk(test)):
+        if isinstance(part, ast.Name) and part.id.startswith("__"):
+            raise reject(part, cls, "Python renames a private name inside a class")
+    post_init = vars(cls).get("__post_init__")
+    if sources != (post_init is not None) or (post_init and not is_plain(post_init, compiled)):
+        raise Untranslatable(f"{name}: Python runs a different __post_init__ than its source file")
+    return tuple(asserts)
+
+
+def is_plain(function: Any, compiled: frozenset[CodeType]) -> bool:
+    is_function = isinstance(function, FunctionType) and function.__closure__ is None
+    return is_function and function.__code__ in compiled
+
+
+def is_only_dataclass(decorators: list[ast.expr], names: dict[str, Any]) -> bool:
+    """Return True if the only decorator is `@dataclass(...)` of the standard library."""
+    match decorators:
+        case [ast.Call(func=ast.Name(id=name))]:
+            return names.get(name) is dataclasses.dataclass
+        case [ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="dataclass"))]:
+            return names.get(name) is dataclasses
+    return False

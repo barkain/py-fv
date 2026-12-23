@@ -15,8 +15,8 @@ from jobs.domain import Event, Job
 from models.job import step
 
 from pyfv.config import read_systems
+from pyfv.source import Untranslatable
 from pyfv.tla import Result, check_system, generate, read_output, tools
-from pyfv.translate import Untranslatable
 
 
 def load(reference: str) -> Any:

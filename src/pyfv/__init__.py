@@ -2,6 +2,6 @@
 
 from pyfv.prove import Report, prove
 from pyfv.solve import Answer, Check, Status
-from pyfv.translate import Untranslatable
+from pyfv.source import Untranslatable
 
 __all__ = ["Answer", "Check", "Report", "Status", "Untranslatable", "prove"]
