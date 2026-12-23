@@ -140,7 +140,7 @@ A refuted goal inside a loop needs care. Its example starts from arbitrary total
 | Statements | Assignment, `+=` and similar, `if`, `return`, `continue`, one `for` loop over a parameter | `while`, `break`, `return` inside a loop, `try`, `with`, nested or repeated loops |
 | Expressions | `+ - *`, comparisons, `and or not`, conditional expressions, `min` and `max` of two values, field access | Attribute assignment, comprehensions, lambdas |
 | Division | `//` and `%` by a positive constant | `/`, and division by a variable |
-| Calls | Plain, typed, non-recursive functions without decorators, and dataclass constructors | Methods, all other library calls |
+| Calls | Plain, typed, non-recursive functions without decorators, and dataclass constructors | Methods, all other library calls, a function with the name of a local variable |
 
 `int` is unbounded in Python, so it maps exactly to ℤ. z3 division is Euclidean and Python's is floor division. They agree for a positive divisor, which is why other divisors are rejected.
 
@@ -191,7 +191,7 @@ A proof makes example tests of the same calculation unnecessary. These tests sta
 
 1. **The model** expresses what the business wants. Only people can check this.
 2. **The translation** from Python to z3 is correct. It is tested, not proved. The test suite runs the translated function and the real function on random inputs and compares the results.
-3. **The solvers** do not both make the same mistake. A single wrong "proved" from z3 or cvc5 cannot pass a goal. The two solvers do share the translation in point 2, so they cannot find a mistake there.
+3. **The solvers** do not both make the same mistake. A single wrong "proved" from z3 or cvc5 cannot pass a goal. The two solvers do share the translation in point 2, so they cannot find a mistake there. This is the largest risk: version 0.1.0 accepted some incorrect programs for this reason. `tests/test_soundness.py` contains each known case.
 4. **The interpreter** follows the Python language reference for the subset. CPython is not required. Numba and C-typed Cython are not covered, because their integers can overflow.
 5. **Callers respect the types.** Python does not check `Annotated` limits at run time. Validate data at the system boundary, for example with Pydantic.
 6. **Nothing replaces functions at run time**, such as monkeypatching.

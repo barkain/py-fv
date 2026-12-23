@@ -45,6 +45,11 @@ class Goal:
     premises: tuple[Term, ...]
     claim: Term
 
+    @property
+    def formula(self) -> Term:
+        # SMT-LIB has no `and` without operands.
+        return z3.Implies(z3.And(*self.premises), self.claim) if self.premises else self.claim
+
 
 @dataclass(frozen=True, slots=True)
 class Outcome:
@@ -123,12 +128,22 @@ def class_rules(cls: type) -> tuple[ast.expr, ...]:
         raise Untranslatable(f"{cls.__name__} must be a frozen dataclass without base classes")
     node = parse(cls)
     assert isinstance(node, ast.ClassDef)
+    if not is_only_dataclass(node.decorator_list, vars(inspect.getmodule(cls))):
+        raise Untranslatable(f"{cls.__name__} must have only the decorator @dataclass")
+    # Python 3.12 finds a class by its name, so make sure that this is the source of `cls`.
+    post_init = vars(cls).get("__post_init__")
+    expected = post_init.__code__.co_firstlineno if post_init else None
+    found = [i.lineno for i in node.body if getattr(i, "name", None) == "__post_init__"]
+    if found != ([expected] if expected else []):
+        raise Untranslatable(f"{cls.__name__}: cannot find the source of its __post_init__")
     rules: list[ast.expr] = []
     for item in node.body:
         match item:
             case ast.AnnAssign(value=None) | ast.Expr(value=ast.Constant()):
                 pass
             case ast.FunctionDef(name="__post_init__", body=body, decorator_list=[]):
+                if ast.unparse(item.args) != "self":
+                    raise reject(item, cls, "the only parameter must be `self`")
                 for statement in body:
                     if not isinstance(statement, ast.Assert):
                         raise reject(statement, cls, "only `assert` is allowed in __post_init__")
@@ -136,6 +151,16 @@ def class_rules(cls: type) -> tuple[ast.expr, ...]:
             case _:
                 raise reject(item, cls, "only plain fields and __post_init__ are supported")
     return tuple(rules)
+
+
+def is_only_dataclass(decorators: list[ast.expr], names: dict[str, Any]) -> bool:
+    """Return True if the only decorator is `@dataclass(...)` of the standard library."""
+    match decorators:
+        case [ast.Call(func=ast.Name(id=name))]:
+            return names.get(name) is dataclasses.dataclass
+        case [ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="dataclass"))]:
+            return names.get(name) is dataclasses
+    return False
 
 
 def fresh(tp: Any, name: str) -> Value:
@@ -179,7 +204,11 @@ def named_rules(tp: Any, value: Value) -> list[tuple[str, Term]]:
         ]
         scope = Scope(vars(inspect.getmodule(tp)), tp)
         for node in class_rules(tp):
-            rules.append((ast.unparse(node), Translator().expr(node, {"self": value}, scope)))
+            # The calls in an `assert` have their own goals. They are rules of the type too.
+            inner = Translator()
+            rule = inner.truth(node, {"self": value}, scope)
+            rules += [(goal.name, goal.formula) for goal in inner.goals]
+            rules.append((ast.unparse(node), rule))
         return rules
     if isinstance(value, Record) or value.sort() != sort_of(tp):
         raise Untranslatable(f"a value does not match its type {tp}")
@@ -243,6 +272,11 @@ def function_node(function: Any) -> ast.FunctionDef:
     args = node.args
     if args.vararg or args.kwarg or args.defaults or any(args.kw_defaults):
         raise Untranslatable(f"{function.__name__} uses defaults, *args or **kwargs")
+    # Python decides at compile time which names are local. A local name never means a global.
+    local = {*function.__code__.co_varnames, *function.__code__.co_cellvars}
+    for call in ast.walk(node):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in local:
+            raise reject(call, function, "this calls a local name")
     return node
 
 

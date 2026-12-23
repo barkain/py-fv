@@ -84,7 +84,8 @@ def lockstep(t: Translator, code: Loop, model: Loop, rules: Function | None, inp
     totals = flatten(state)
     code_state = {name: rebuild(value, name, totals) for name, value in code.start.items()}
 
-    item = fresh(model.item_type, "item")
+    # The space makes the name different from every parameter. Equal names are one variable.
+    item = fresh(model.item_type, "loop item")
     with t.assuming(*known, *type_rules(model.item_type, item)):
         t.check_possible("the loop")
         compare_state(t, "each item", code.step(code_state, item), model.step(state, item))
