@@ -49,7 +49,7 @@ The main goal becomes: for each valid input, the code and the model give the sam
 \forall x \in D:\quad \mathrm{outcome}_{code}(x) = \mathrm{outcome}_{model}(x)
 ```
 
-Two normal outcomes are equal if the values have the same type and are equal. Two raised outcomes are equal if they have the same class. The IR does not contain the message of an exception.
+Two normal outcomes are equal if the values have the same type and are equal. Two raised outcomes are equal if they have exactly the same class. A subclass is a different class: if the code raises `KeyError` and the model raises `LookupError`, the proof fails. The IR does not contain the message of an exception.
 
 The type is a part of the comparison because `True == 1` and `1 == 1.0` are true in Python.
 
@@ -170,9 +170,9 @@ In step 1, all examples must give the same verdicts as before.
 
 ## 7. Decisions
 
-| Question | Proposal |
-| --- | --- |
-| Must the code and the model raise the same exception class? | Yes. A case can later accept a common base class. |
-| Is an exception for a valid input allowed? | Yes, if the model raises it too. Then the reviewer can see it in the model. |
-| Do we support mutable objects as parameters? | No. A change of an argument is a side effect. |
-| Do we extend `translate.py` during step 1? | No. Only soundness fixes. |
+| Question | Answer | Status |
+| --- | --- | --- |
+| Must the code and the model raise the same exception class? | Yes, exactly the same class. py-fv ignores the message. | Decided |
+| Is an exception for a valid input allowed? | Yes, if the model raises it too. Then the reviewer can see it in the model. | Proposal |
+| Do we support mutable objects as parameters? | No. A change of an argument is a side effect. | Proposal |
+| Do we extend `translate.py` during step 1? | No. Only soundness fixes. | Proposal |
