@@ -1,5 +1,7 @@
 """A pull request must not weaken the specification unnoticed."""
 
+import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -192,7 +194,7 @@ def test_changed_system_needs_approval(
     project: Project, file: str, old: str, new: str, message: str
 ) -> None:
     project.edit(file, old, new)
-    code, output = project.check("--only", "queue")
+    code, output = project.check(*(() if "REMOVED" in message else ("--only", "queue")))
     assert code == 3, output
     assert message in output[output.index("Specification compared") :]
 
@@ -233,6 +235,134 @@ def test_model_that_uses_the_code(project: Project) -> None:
     )
     code, output = project.check()
     assert "billing: PROVED" in output
+    assert "MODEL DEPENDS ON THE CODE" in output
+    assert code == 3
+
+
+LIMIT = """
+import json
+from pathlib import Path
+from typing import Annotated
+from annotated_types import Ge
+
+FILE = Path(__file__).parents[1] / "limits.json"
+type Cents = Annotated[int, Ge(json.loads(FILE.read_text()))]
+"""
+
+FIND = """
+import sys
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parents[2]))
+"""
+
+
+def share_code(project: Project, way: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the code and the model use a file outside the project."""
+    root = project.path.parent
+    project.add("../common/prices.py", "def discount(price: int) -> int:\n    return price // 20\n")
+    for name in ("shop", "models"):
+        project.add(
+            f"{name}/billing.py",
+            "from common.prices import discount\n\n"
+            "def charge(price: int) -> int:\n    return price - discount(price)\n",
+        )
+    if way == "PYTHONPATH":
+        monkeypatch.setenv("PYTHONPATH", str(root))
+    elif way == "link":
+        (project.path / "common").symlink_to("../common")
+    elif way == "code":
+        project.add("shop/__init__.py", FIND)
+        project.add("models/__init__.py", FIND)
+    case = FILES["pyproject.toml"].partition("[tool.pyfv.systems")[0]
+    project.add("pyproject.toml", case.replace('rules = "models.billing:rules"\n', ""))
+    project.git("add", "-A", str(root))
+    project.git("commit", "-qm", "share")
+
+
+@pytest.mark.parametrize("way", ["PYTHONPATH", "link", "code"])
+def test_shared_code_outside_the_project(
+    project: Project, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    share_code(project, way, monkeypatch)
+    code, output = project.check(base="HEAD")
+    assert code == 0, output
+    assert "billing: MODEL UNCHANGED" in output
+
+    project.edit("../common/prices.py", "// 20", "// 2")
+    code, output = project.check(base="HEAD")
+    assert code == 3, output
+    assert "billing: PROVED" in output  # the code and the model use the same wrong rule
+    assert "agrees with the old model if it uses the old ../common/prices.py" in output
+
+
+def test_shared_code_outside_the_repository(
+    project: Project, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    share_code(project, "other", monkeypatch)
+    (project.path.parent / "common").rename(tmp_path / "common")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    code, output = project.check(base="HEAD")
+    assert code == 2, output
+    assert "common.prices is not in this git repository" in output
+
+
+def test_shared_code_that_is_a_copy(
+    project: Project, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    share_code(project, "other", monkeypatch)
+    site = tmp_path / "site-packages"
+    shutil.copytree(project.path.parent / "common", site / "common")
+    source = {"url": (project.path.parent / "common").as_uri(), "dir_info": {}}
+    for name, text in {
+        "METADATA": "Name: common\nVersion: 1\n",
+        "RECORD": "common/prices.py,,\n",
+        "direct_url.json": json.dumps(source),
+    }.items():
+        project.add(str(site / "common-1.dist-info" / name), text)
+    monkeypatch.setenv("PYTHONPATH", str(site))
+    code, output = project.check(base="HEAD")
+    assert code == 2, output
+    assert "the package common is installed as a copy" in output
+
+
+def test_a_new_path_to_shared_code(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The base version cannot find its file, so a person must review the move."""
+    share_code(project, "PYTHONPATH", monkeypatch)
+    root = project.path.parent
+    (root / "common").rename(root / "moved")
+    project.git("commit", "-qam", "remove")
+    project.add("../new/common/prices.py", "def discount(price: int) -> int:\n    return 0\n")
+    monkeypatch.setenv("PYTHONPATH", str(root / "new"))
+    code, output = project.check(base="HEAD")
+    assert code == 3, output
+    assert "billing: MODEL CHANGED\n  ../new/common/prices.py" in output
+    assert "did not check it" in output
+    assert project.check("--accept-model-changes", base="HEAD")[0] == 0
+
+
+def test_data_that_a_type_reads(project: Project) -> None:
+    project.add("limits.json", "0")
+    project.add("shop/limits.py", LIMIT)
+    project.edit("shop/billing.py", "import Cents, discount", "import discount")
+    for file in ("shop/billing.py", "models/billing.py"):
+        text = (project.path / file).read_text().replace("from shop.domain import Cents\n", "")
+        project.add(file, "from shop.limits import Cents\n" + text)
+    project.git("add", "-A")
+    project.git("commit", "-qm", "limits")
+    assert project.check(base="HEAD")[0] == 0
+    project.add("limits.json", "7")
+    code, output = project.check(base="HEAD")
+    assert code != 0
+    assert "billing: MODEL CHANGED\n  limits.json" in output
+
+
+def test_model_that_uses_the_code_with_another_name(
+    project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONPATH", str(project.path.parent))
+    project.edit("models/billing.py", "from shop", "import project.shop.billing\nfrom shop")
+    code, output = project.check()
     assert "MODEL DEPENDS ON THE CODE" in output
     assert code == 3
 

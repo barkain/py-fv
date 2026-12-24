@@ -238,10 +238,10 @@ If the model, its rules or its types are different, the exit code is 3. Then a p
 | `open` | A solver did not give an answer in time. | Make the function simpler. |
 | `conflict` | The two solvers do not agree. | Do not trust the result. One solver has an error. |
 | `CHECKED` | TLC examined all states of a TLA+ system and found no error. | Continue. |
-| `NOT CHECKED` | You did not use `--tla`. This does not change the exit code. | Use `--tla` in CI. |
+| `NOT CHECKED` | You did not use `--tla`. | Use `--tla` in CI. |
 | `NOT TRANSLATABLE` | The function uses Python that py-fv does not support. | Change the line in the message. |
 
-Exit code 0 means that all cases are `PROVED`. With `--tla`, all systems must also be `CHECKED`.
+Exit code 0 means that all cases are `PROVED`. With `--tla`, all systems must also be `CHECKED`. If py-fv checked nothing, the exit code is 2.
 
 ## Why you can trust a result
 

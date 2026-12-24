@@ -55,7 +55,8 @@ def prove(
 
 def goals_for(code: Function, model: Function, rules: Function | None) -> list[Goal]:
     types = check_annotations(model)
-    if list(types.items()) != list(check_annotations(code).items()):
+    same_types = list(types.items()) == list(check_annotations(code).items())
+    if not same_types or kinds(code) != kinds(model):
         raise Untranslatable(f"{code.__name__} and {model.__name__} have different signatures")
     translator = Translator()
     inputs = {n: fresh(t, n) for n, t in types.items() if n != "return" and not item_type(t)}
@@ -70,6 +71,11 @@ def goals_for(code: Function, model: Function, rules: Function | None) -> list[G
         else:
             raise Untranslatable("only one of the code and the model has a loop")
     return translator.goals
+
+
+def kinds(function: Function) -> list[Any]:
+    """Return how a caller can pass each parameter: by position, by name, or both."""
+    return [parameter.kind for parameter in inspect.signature(function).parameters.values()]
 
 
 def lockstep(t: Translator, code: Loop, model: Loop, rules: Function | None, inputs: Env) -> None:

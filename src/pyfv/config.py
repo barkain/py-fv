@@ -47,6 +47,13 @@ def read_settings(project: Path, kind: str) -> dict[str, Any]:
     return settings
 
 
+def unknown_tables(project: Path) -> list[str]:
+    """Return names that py-fv does not read, for example `case` instead of `cases`."""
+    path = project / "pyproject.toml"
+    tool = tomllib.loads(path.read_text()).get("tool", {}) if path.exists() else {}
+    return sorted(tool.get("pyfv", {}).keys() - {"cases", "systems"})
+
+
 def read_cases(project: Path) -> dict[str, Case]:
     return {name: Case(**case) for name, case in read_settings(project, "cases").items()}
 

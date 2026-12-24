@@ -167,7 +167,7 @@ Use integer minor units, such as cents, for money.
 - **The policy changes.** The model and the code both change. Reviewers read the model change.
 - **Protection of the model.** `pyfv PROJECT --base REF` compares the specification of each case with the base version. The [CI guide](CI.md) explains the setup.
 
-The specification is the registration and every project file that the model and the rules load. Shared types belong to it: a pull request that limits `Cents` to zero would make almost every proof pass.
+The specification is the registration and every file of the git repository that the model and the rules load. This includes files outside the project folder and data files. A file must belong to the compared version or to an installed package. If it does not, the check stops. Shared types belong to it: a pull request that limits `Cents` to zero would make almost every proof pass.
 
 There are two situations:
 

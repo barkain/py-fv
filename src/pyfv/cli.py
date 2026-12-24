@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from pyfv.base import BaseError, compare_with_base
-from pyfv.config import read_cases, read_systems
+from pyfv.config import read_cases, read_systems, unknown_tables
 from pyfv.prove import Report, prove
 from pyfv.tla import ToolsError, check_system
 
@@ -78,11 +78,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     options = parser.parse_args(argv)
     project: Path = options.project.resolve()
+    if unknown := unknown_tables(project):
+        print(f"Unknown names in [tool.pyfv]: {', '.join(unknown)}", file=sys.stderr)
+        return 2
     cases, systems = read_cases(project), read_systems(project)
     if options.only:
         cases = {name: case for name, case in cases.items() if name == options.only}
         systems = {name: item for name, item in systems.items() if name == options.only}
-    if not cases and not systems and not options.base:
+    if not cases and not systems and (options.only or not options.base):
         print("No matching cases or systems in [tool.pyfv]", file=sys.stderr)
         return 2
     if hidden := hidden_modules(project):
@@ -122,7 +125,12 @@ def main(argv: list[str] | None = None) -> int:
         accepted |= options.accept_model_changes
     if not passed:
         return 1
-    return 0 if accepted else 3
+    if not accepted:
+        return 3
+    if not cases and not (systems and options.tla):
+        print("Nothing was checked", file=sys.stderr)
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

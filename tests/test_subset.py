@@ -93,10 +93,24 @@ def test_loop_totals_must_match(make_module: MakeModule) -> None:
     assert "last" in (prove(code, model).untranslatable or "")
 
 
-def test_signatures_must_match(make_module: MakeModule) -> None:
-    code = make_module("def f(a: int) -> int:\n    return a").f
-    model = make_module("def f(b: int) -> int:\n    return b").f
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        "b: int, a: int",
+        "a: int, c: int",
+        "a: int, b: bool",
+        "a: int, *, b: int",
+        "*, a: int, b: int",
+        "a: int, b: int, /",
+        "a: int, /, b: int",
+    ],
+)
+def test_signatures_must_match(make_module: MakeModule, parameters: str) -> None:
+    code = make_module(f"def f({parameters}) -> int:\n    return a").f
+    model = make_module("def f(a: int, b: int) -> int:\n    return a").f
     assert "signatures" in (prove(code, model).untranslatable or "")
+    assert "signatures" in (prove(model, code).untranslatable or "")
+    assert prove(code, code).ok
 
 
 @pytest.mark.parametrize(

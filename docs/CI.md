@@ -77,7 +77,8 @@ The **specification** of a case has these parts:
 
 - The registration in `pyproject.toml`.
 - The files of the model and the rules.
-- All project files that these files import. This includes the shared types, because a proof assumes them.
+- All files of the git repository that these files import. This includes the shared types, because a proof assumes them.
+- All files of the git repository that these files read during the import, for example a JSON file with limits.
 
 Comments and formatting are not a change.
 
@@ -91,6 +92,21 @@ Comments and formatting are not a change.
 | `SYSTEM REMOVED` | py-fv no longer checks this system. | Yes |
 | `MODEL DEPENDS ON THE CODE` | The model imports the production code. The proof has no value. | Yes. Correct the model. |
 
+### Shared code in a monorepo
+
+A model can use code outside the project folder, for example with `PYTHONPATH`, a symbolic link or an editable package. py-fv compares these files too. For the base version, it uses the same folders of the base commit.
+
+If py-fv cannot compare a file, the exit code is 2:
+
+| Message | Correction |
+| --- | --- |
+| `the package X is installed as a copy` | Install the package as editable. With uv, use a workspace, or add `editable = true` to the source. |
+| `X is not in this git repository` | Install the package from a lock file, or move it into the repository. |
+
+If the folder of the shared code moves, py-fv reports `MODEL CHANGED`. py-fv does not compare installed packages. The lock file protects their versions.
+
+### The old model
+
 For a changed model, py-fv also checks the new code against the old model. If they do not agree, the message shows values that cause a difference.
 
 ## Exit codes
@@ -99,7 +115,7 @@ For a changed model, py-fv also checks the new code against the old model. If th
 | --- | --- |
 | 0 | py-fv proved all goals, and no approval is necessary. |
 | 1 | py-fv did not prove a goal. |
-| 2 | The check cannot run. |
+| 2 | The check cannot run, or it checked nothing. |
 | 3 | A person must approve a changed specification. |
 
 ## Set up GitHub Actions
