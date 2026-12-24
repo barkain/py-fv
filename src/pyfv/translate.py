@@ -17,7 +17,7 @@ import z3
 from annotated_types import Ge, Gt, Le, Lt
 
 from pyfv.annotations import field_types, function_types, is_record, item_type, signature
-from pyfv.isolation import Untranslatable
+from pyfv.isolation import Untranslatable, state
 from pyfv.source import (
     Module,
     class_asserts,
@@ -116,14 +116,14 @@ COMPARE: dict[type[ast.cmpop], Callable[[Term, Term], Term]] = {
 
 # The subset can only compare texts for equality. So each text becomes a unique number, in a
 # sort that is separate from int. Solvers decide this much faster than real strings.
-TEXT = z3.BitVecSort(32)
+TEXT_BITS = 32
 _texts: list[str] = []
 
 
 def text_term(text: str) -> Term:
     if text not in _texts:
         _texts.append(text)
-    return z3.BitVecVal(_texts.index(text), TEXT)
+    return z3.BitVecVal(_texts.index(text), TEXT_BITS, state())
 
 
 def text_of(term: Term) -> str | None:
@@ -152,11 +152,11 @@ def sort_of(tp: Any) -> Any:
     if typing.get_origin(tp) is typing.Annotated:
         return sort_of(typing.get_args(tp)[0])
     if tp is int:
-        return z3.IntSort()
+        return z3.IntSort(state())
     if tp is bool:
-        return z3.BoolSort()
+        return z3.BoolSort(state())
     if typing.get_origin(tp) is typing.Literal:
-        return TEXT
+        return z3.BitVecSort(TEXT_BITS, state())
     raise Untranslatable(f"type {tp} is not supported")
 
 
@@ -181,7 +181,7 @@ def rules_of(tp: Any, value: Value) -> list[Rule]:
     if typing.get_origin(tp) is not typing.Annotated:
         return []
     base, *limits = typing.get_args(tp)
-    if value.sort() != z3.IntSort():
+    if not z3.is_int(value):
         raise Untranslatable(f"only an int can have limits, not {tp}")
     return rules_of(base, value) + [Rule("", limit_rule(x, value), Origin.TYPE) for x in limits]
 
@@ -257,7 +257,7 @@ class Translator:
 
     def check_possible(self, what: str) -> None:
         """Reject contradictory assumptions: they would make every claim true."""
-        solver = z3.Solver()
+        solver = z3.Solver(ctx=state())
         solver.set("timeout", 10_000)
         solver.add(*self.premises)
         match solver.check():
@@ -303,22 +303,22 @@ class Translator:
 
     def number(self, node: ast.expr, env: Env, module: Module) -> Term:
         value = self.expr(node, env, module)
-        if isinstance(value, Record) or value.sort() != z3.IntSort():
+        if isinstance(value, Record) or not z3.is_int(value):
             raise reject(node, module, "expected an int")
         return value
 
     def truth(self, node: ast.expr, env: Env, module: Module) -> Term:
         value = self.expr(node, env, module)
-        if isinstance(value, Record) or value.sort() != z3.BoolSort():
+        if isinstance(value, Record) or not z3.is_bool(value):
             raise reject(node, module, "expected a bool")
         return value
 
     def _expr(self, node: ast.expr, env: Env, module: Module) -> Value:
         match node:
             case ast.Constant(value=bool() as constant):
-                return z3.BoolVal(constant)
+                return z3.BoolVal(constant, state())
             case ast.Constant(value=int() as constant):
-                return z3.IntVal(constant)
+                return z3.IntVal(constant, state())
             case ast.Constant(value=str() as constant):
                 return text_term(constant)
             case ast.Name(id=name) if name in env:

@@ -185,15 +185,30 @@ Use integer minor units, such as cents, for money.
 Two layers protect this rule. Each layer has its own tests, which do not use the other one.
 
 1. **py-fv calls nothing.** It does not evaluate annotations, class bodies or `type` statements. It reads them as a small language. Python computes the value of a `type` statement in a function, when something reads the value for the first time. py-fv compares this function with the source, and does not call it.
-2. **A guard stops everything else.** During a proof, `sys.monitoring` reports the start of each Python function. The guard stops each function that does not belong to Python, py-fv or its libraries. Then the case fails, also if a library catches the error.
+2. **A guard stops everything else.** During a proof, `sys.monitoring` reports the start of each Python function. The guard stops each function that does not belong to Python, py-fv or its libraries. Then the case fails, also if a library catches the error. The guard also stops tracers, profilers and other monitors, because Python does not report the functions that they call.
 
 An independent monitor in the tests checks layer 1 without the guard. Other tests break layer 1 on purpose, and check that the guard stops the code.
 
-The guard has three limits:
+Each proof has its own z3 state, and py-fv translates only one program at a time in a process. So proofs in several threads do not change each other. The solvers can run in parallel.
+
+The guard has four limits:
 
 - It sees Python functions. It does not see a function of a compiled extension.
+- It does not see audit hooks (`sys.addaudithook`) and signal handlers.
 - It works during the proof. The import itself must run the code of the project.
 - It looks only at the thread of the proof. A thread that the project starts during the import continues to run.
+
+### 5.3 The checker never imports the project
+
+The import of a project can change its complete process: the search path, the environment, the current folder and the exit code. So `pyfv` never imports the project in its own process.
+
+- It starts one new process (a worker) for each version, always with the same folder, environment and search path. So one version cannot change the other one.
+- The worker imports the version, proves the cases and describes the files of the specification. It writes its answer to a file as its last step.
+- `pyfv` accepts only a complete answer. It ignores the exit code of the worker. If the project stops the worker, the exit code of `pyfv` is 2.
+
+`tests/test_process.py` tests this rule. One test looks at the loaded modules of the checker after a run. The other tests contain projects that change their process on purpose.
+
+The Python function `prove` has no worker, because its caller has already imported the program.
 
 ## 6. When the code changes
 
@@ -210,11 +225,19 @@ There are two situations:
 
 A changed specification always needs approval, even if the new code agrees with the old specification. The reason is that this second proof uses the old types and helpers, so it is not a proof about the exact new code.
 
-Section 5.1 explains why this list of files is complete. A program can change where Python searches for a module. So the checker imports both versions, each in its own process, and does the same work for both. The base version is a real checkout, made with `git worktree`. So the checker also notices a new file that hides an old one, a link to another folder, a changed submodule, and a change of `sys.path`.
+Section 5.1 explains why this list of files is complete. A program can change where Python searches for a module. So a worker imports each version (section 5.3), and does the same work for both. The base version is a real checkout, made with `git worktree`. So the checker also notices a new file that hides an old one, a link to another folder, a changed submodule, and a change of `sys.path`.
 
 The checker cannot see one thing: git does not contain the environment of the CI job. Both versions run with the present environment, for example with the same `PYTHONPATH`. The [CI guide](CI.md) explains this limit.
 
-If the base version does not run, its meaning is not known. Then a person must approve the change. A model that uses the file of the production function is reported, because the two are then not independent. The code and the model can still call the same helper function. The proof says nothing about this helper, so the output names it.
+If the base version does not run, its meaning is not known. Then a person must approve the change.
+
+The code and the model must be independent:
+
+- A model that uses the production function itself is an error, because the proof is then trivial.
+- A model that uses only the file of the production function is reported.
+- The code and the model can call the same helper function. The proof says nothing about this helper, so the output names it.
+
+A case can move to another project of the same repository. Then it looks new there. So the checker also compares the registrations of all other projects with the base version.
 
 ### 6.1 Concurrency
 

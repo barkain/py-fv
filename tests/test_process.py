@@ -1,0 +1,274 @@
+"""The code of a project can change its process. This must never change the verdict.
+
+An independent attack on this project found these cases.
+"""
+
+import ast
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from conftest import MakeModule
+from test_versions import CASE, Files, Repository, charge
+
+from pyfv import Status, prove
+from pyfv.isolation import one_proof, state
+from pyfv.prove import goals_for
+
+RIGHT = "def code(a: int, b: int) -> int:\n    return a if a <= b else b\n"
+WRONG = "def code(a: int, b: int) -> int:\n    return a if a < b else b + 1\n"
+MODEL = "\ndef model(a: int, b: int) -> int:\n    return min(a, b)\n"
+
+
+def run(folder: Path, *arguments: str) -> tuple[int, str]:
+    command = [sys.executable, "-B", "-m", "pyfv.cli", *arguments]
+    result = subprocess.run(command, cwd=folder, capture_output=True, text=True, check=False)
+    output = result.stdout + result.stderr
+    assert "Traceback" not in output, output
+    return result.returncode, output
+
+
+def write(folder: Path, files: Files) -> None:
+    for name, text in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+
+
+# --- Threads ---------------------------------------------------------------------------------
+
+
+def test_threads_do_not_mix_their_proofs(make_module: MakeModule) -> None:
+    """With one shared z3 state, a wrong program was proved."""
+    programs = [make_module(text + MODEL) for text in (RIGHT, WRONG) * 60]
+    with ThreadPoolExecutor(8) as threads:
+        reports = list(threads.map(lambda p: prove(p.code, p.model), programs))
+    expected = [Status.PROVED, Status.REFUTED] * 60
+    assert [report.checks[0].status for report in reports] == expected
+
+
+def test_each_proof_has_its_own_state(make_module: MakeModule) -> None:
+    program = make_module(RIGHT + MODEL)
+    states = []
+    for _ in range(2):
+        with one_proof():
+            goals = goals_for(program.code, program.model, None)
+            assert {goal.formula.ctx for goal in goals} == {state()}
+            states.append(state())
+    assert states[0] is not states[1]
+    with pytest.raises(RuntimeError, match="only a proof can make z3 terms"):
+        state()
+
+
+RACE = """
+import queue, threading, time
+from pyfv.isolation import new_state
+import z3
+
+terms, state, end = queue.SimpleQueue(), new_state(), time.monotonic() + 1.5
+
+def free() -> None:
+    while (term := terms.get()) is not None:
+        del term
+
+thread = threading.Thread(target=free)
+thread.start()
+x = z3.Int("x", state)
+while time.monotonic() < end:
+    terms.put([x + n > n for n in range(9)])
+    z3.simplify(z3.Sum([x * n for n in range(20)]))
+terms.put(None)
+thread.join()
+"""
+
+
+def test_another_thread_can_free_terms() -> None:
+    """The garbage collector of Python runs in any thread. This stopped the process."""
+    result = subprocess.run([sys.executable, "-c", RACE], timeout=30, check=False)
+    assert result.returncode == 0
+
+
+# --- The state of the process ----------------------------------------------------------------
+
+LEAKS = {
+    "a variable": """
+import os, sys
+from pathlib import Path
+os.environ.setdefault("RULES", "{}")
+sys.path.insert(0, str(Path(__file__).parent / os.environ["RULES"]))
+""",
+    "the current folder": """
+import os, sys
+os.chdir("{}")
+sys.path.insert(0, os.getcwd())
+""",
+}
+
+
+@pytest.mark.parametrize("text", LEAKS.values(), ids=LEAKS)
+def test_the_new_version_does_not_change_the_old_one(tmp_path: Path, text: str) -> None:
+    repository = Repository(tmp_path / "repository")
+    files = {"old/fee.py": charge(1), "new/fee.py": charge(2), "impl.py": charge(1)}
+    head = "import start\n"
+    registration = CASE.format("fee").replace("impl:", "entry:")
+    entry = f"{head}from impl import charge\n"
+    files |= {"pyproject.toml": registration, "entry.py": entry, "start.py": text.format("old")}
+    repository.commit(files)
+    code, output = repository.check()
+    assert (code, "MODEL UNCHANGED" in output) == (0, True), output
+    repository.add({"start.py": text.format("new"), "impl.py": charge(2)})
+    code, output = repository.check()
+    assert "c: PROVED" in output, output
+    assert "c: MODEL CHANGED\n  new/fee.py\n  old/fee.py" in output
+    assert code == 3
+
+
+def test_two_projects_in_one_process(tmp_path: Path) -> None:
+    """Both projects use the same names, without `__init__.py`."""
+    for name, wrong in (("eu", 1), ("us", 2)):
+        registration = CASE.format("models.fee").replace("impl:", "shop.fee:")
+        files = {"pyproject.toml": registration, "models/fee.py": charge(1)}
+        write(tmp_path / name, {**files, "shop/fee.py": charge(wrong)})
+    script = "from pyfv.cli import main\nprint([main([name]) for name in ('eu', 'us', 'eu')])"
+    command = [sys.executable, "-B", "-c", script]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines()[-1] == "[0, 1, 0]", result.stdout
+
+
+@pytest.mark.parametrize("options", [[], ["--base", "HEAD"]], ids=["alone", "with base"])
+def test_the_checker_never_imports_the_project(tmp_path: Path, options: list[str]) -> None:
+    """The process that prints the verdict has no module of any version of the project."""
+    repository = Repository(tmp_path / "repository")
+    files = {"pyproject.toml": CASE.format("policy"), "policy.py": charge(1)}
+    log = tmp_path / "log"
+    note = f"import os\nopen({str(log)!r}, 'a').write(str(os.getpid()) + '\\n')\n"
+    repository.commit({**files, "impl.py": note + charge(1)})
+    repository.add({"policy.py": charge(1).replace("+ 1", "+ 1 + 0")})
+    script = f"""
+import os, sys
+from pyfv.cli import main
+before = set(sys.modules)
+code = main({[str(repository.root), *options]!r})
+places = [str(getattr(sys.modules[name], "__file__", "")) for name in set(sys.modules) - before]
+print([code, os.getpid(), [place for place in places if {str(tmp_path)!r} in place]])
+"""
+    command = [sys.executable, "-B", "-c", script]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=True)
+    code, process, imported = ast.literal_eval(result.stdout.splitlines()[-1])
+    assert (code, imported) == (3 if options else 0, []), result.stdout
+    used = log.read_text().split()
+    assert str(process) not in used
+    assert len(used) == len(set(used)) == (3 if options else 1)  # also: new code, old model
+
+
+def test_an_installed_module_in_the_place_of_the_model(tmp_path: Path) -> None:
+    """A folder without `__init__.py` loses against a package at a later place."""
+    registration = CASE.format("models.fee")
+    write(tmp_path / "app", {"pyproject.toml": registration, "models/fee.py": charge(1)})
+    path = "import sys\nsys.path.append('../other')\n"
+    write(tmp_path / "app", {"impl.py": path + charge(2)})
+    write(tmp_path / "other", {"models/__init__.py": "", "models/fee.py": charge(2)})
+    code, output = run(tmp_path / "app")
+    assert "Python imports models.fee from " in output
+    assert code == 2
+
+
+STOPS = {
+    "at the import": "import os\nos._exit(0)\n",
+    "in another process": "import os\nif os.fork():\n    os._exit(0)\n",
+    "in an exit handler": "import atexit, os\natexit.register(os._exit, 0)\n",
+}
+
+
+@pytest.mark.parametrize("base", [False, True], ids=["alone", "with base"])
+@pytest.mark.parametrize("way", STOPS)
+def test_the_exit_code_of_the_project_is_not_the_verdict(
+    tmp_path: Path, way: str, base: bool
+) -> None:
+    repository = Repository(tmp_path / "repository")
+    files = {"pyproject.toml": CASE.format("policy"), "policy.py": charge(1)}
+    repository.commit({**files, "impl.py": STOPS[way] + charge(2)})
+    code, output = run(repository.root, *(["--base", "HEAD"] if base else []))
+    if way == "in an exit handler":
+        assert "c: FAILED" in output
+        assert code == 1
+    else:
+        assert output == "the program stops its process with the exit code 0\n"
+        assert code == 2
+
+
+def test_a_program_that_continues_does_not_stop_the_check(tmp_path: Path) -> None:
+    """It keeps the output open, for example as a helper of a library."""
+    repository = Repository(tmp_path / "repository")
+    start = "import subprocess\nsubprocess.Popen(['sleep', '60'])\n"
+    files = {"pyproject.toml": CASE.format("policy"), "policy.py": start + charge(1)}
+    repository.commit({**files, "impl.py": charge(1)})
+    command = [sys.executable, "-B", "-m", "pyfv.cli", ".", "--base", "HEAD"]
+    with (tmp_path / "output").open("w") as output:
+        result = subprocess.run(command, cwd=repository.root, stdout=output, timeout=30)
+    assert result.returncode == 0
+
+
+# --- The registration ------------------------------------------------------------------------
+
+
+def test_the_code_is_not_its_own_model(tmp_path: Path) -> None:
+    registration = CASE.format("impl")
+    write(tmp_path, {"pyproject.toml": registration, "impl.py": charge(1)})
+    code, output = run(tmp_path)
+    assert "The registration of c is not correct: the code and the model are the same" in output
+    assert code == 2
+
+
+def test_a_folder_that_does_not_exist(tmp_path: Path) -> None:
+    assert run(tmp_path, "nothing", "--base", "HEAD") == (2, "nothing is not a folder\n")
+
+
+@pytest.mark.parametrize("way", ["link", "other meaning", "wrong registration"])
+def test_a_moved_project_is_noticed(tmp_path: Path, way: str) -> None:
+    """The new project has the old case with another model, so it must not only look new."""
+    repository = Repository(tmp_path / "repository")
+    old = {"a/pyproject.toml": CASE.format("policy"), "a/impl.py": charge(1)}
+    old |= {"a/policy.py": charge(1), "pyproject.toml": ""}
+    if way == "wrong registration":  # an older version of py-fv accepted this
+        old["a/pyproject.toml"] += "rules = false\n"
+    repository.commit(old)
+    repository.git("mv", "a", "b")
+    new = {"b/pyproject.toml": CASE.format("policy")}
+    repository.add({**new, "b/impl.py": charge(2), "b/policy.py": charge(2)})
+    if way == "link":
+        repository.link("a", "b")
+    if way == "other meaning":
+        files = {"a/pyproject.toml": CASE.format("other"), "a/other.py": charge(1)}
+        repository.add({**files, "a/impl.py": charge(1)})
+    code, output = repository.check(folder="b")
+    expected = {
+        "link": "a: PROJECT REMOVED",
+        "other meaning": "a: c: CHANGED IN ANOTHER PROJECT",
+        "wrong registration": "a: PROJECT NOT COMPARED",
+    }
+    assert expected[way] in output, output
+    assert code == 3
+
+
+@pytest.mark.parametrize(("option", "code"), [("-B", 0), ("-O", 1)])
+def test_the_worker_uses_the_options_of_python(tmp_path: Path, option: str, code: int) -> None:
+    """With `-O`, Python does not run the `assert` lines, so the proof cannot use them."""
+    price = """
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Price:
+    n: int
+
+    def __post_init__(self) -> None:
+        assert self.n >= 0
+"""
+    files = {"pyproject.toml": CASE.format("policy"), "price.py": price}
+    head = "from price import Price\n\ndef charge(price: Price) -> int:\n    return "
+    files |= {"impl.py": f"{head}price.n\n", "policy.py": f"{head}max(price.n, 0)\n"}
+    write(tmp_path, files)
+    command = [sys.executable, option, "-m", "pyfv.cli", str(tmp_path)]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert result.returncode == code, result.stdout

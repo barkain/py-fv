@@ -117,7 +117,7 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
-from pyfv import cli, config, isolation, tla
+from pyfv import config, isolation, source, tla, worker
 
 isolation.guard = nullcontext
 project = Path(sys.argv[1])
@@ -134,9 +134,9 @@ def start(code, *_):
 sys.monitoring.use_tool_id(4, "monitor")
 sys.monitoring.register_callback(4, events.PY_START, start)
 sys.monitoring.set_events(4, events.PY_START)
-print(all(cli.check_case(case).ok for case in cases.values()))
+print(all(worker.check_case(case).ok for case in cases.values()))
 for system in systems.values():
-    operators = {name: cli.load(text) for name, text in system.operators.items()}
+    operators = {name: source.load(text) for name, text in system.operators.items()}
     print(len(tla.generate("M", operators)) > 0)
 sys.monitoring.set_events(4, 0)
 print(set(sys.modules) - modules)
@@ -262,3 +262,37 @@ def test_the_garbage_collector_does_not_call_the_project() -> None:
     with one_proof():
         assert not gc.isenabled()
     assert gc.isenabled()
+
+
+@pytest.mark.parametrize("scope", ["all functions", "one function"])
+@pytest.mark.parametrize("event", ["PY_START", "BRANCH"])
+def test_the_guard_stops_other_monitors(event: str, scope: str) -> None:
+    """Python does not report the functions that another monitor calls."""
+    seen, wanted = list[str](), getattr(sys.monitoring.events, event)
+    number = next(n for n in range(6) if not sys.monitoring.get_tool(n))
+    sys.monitoring.use_tool_id(number, "project")
+    sys.monitoring.register_callback(number, wanted, lambda *_: seen.append("ran"))
+    try:
+        if scope == "one function":
+            sys.monitoring.set_local_events(number, ast.parse.__code__, wanted)
+        else:
+            sys.monitoring.set_events(number, wanted)
+        with one_proof():
+            seen.clear()
+            ast.unparse(ast.parse("1 + 1"))
+            assert not seen
+        ast.unparse(ast.parse("1 + 1"))
+        assert seen
+    finally:
+        sys.monitoring.set_local_events(number, ast.parse.__code__, 0)
+        sys.monitoring.set_events(number, 0)
+        sys.monitoring.register_callback(number, wanted, None)
+        sys.monitoring.free_tool_id(number)
+
+
+def test_the_guard_does_not_touch_a_compiled_profiler(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`sys.getprofile` returns the data of such a profiler, and Python cannot set it again."""
+    monkeypatch.setattr(sys, "getprofile", lambda: object())
+    monkeypatch.setattr(sys, "setprofile", lambda _: pytest.fail("the profiler would stop"))
+    with one_proof():
+        pass

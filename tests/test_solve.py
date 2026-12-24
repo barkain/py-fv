@@ -7,7 +7,7 @@ import pyfv.solve
 from pyfv.solve import Answer, Status, ask_cvc5, combine, solve
 from pyfv.translate import Goal
 
-X = z3.Int("x")
+X = z3.Int("x", z3.Context())
 TRUE_CLAIM = Goal("claim", "", (X > 1,), X * X > X)
 FALSE_CLAIM = Goal("claim", "", (X > 0,), X * X > X)
 

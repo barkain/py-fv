@@ -535,3 +535,25 @@ Good == {check}
 def test_a_class_without_fields_has_no_operator(make_module: MakeModule) -> None:
     with pytest.raises(Untranslatable, match="Empty has no fields"):
         generate("M", {"Valid": make_module(ORDER).Empty})
+
+
+def test_an_operator_without_parameters(tmp_path: Path, make_module: MakeModule) -> None:
+    rows = ROWS.replace("Known == row.n < 9", "Known == row.n < Valid").replace("Valid(r)", "TRUE")
+    (tmp_path / "Rows.tla").write_text(rows)
+    (tmp_path / "Rows.cfg").write_text(START + "INVARIANT Known\n")
+    limit = make_module("def limit() -> int:\n    return 4\n").limit
+    result = check_system(tmp_path, System("Rows.tla", {"Valid": "target"}), lambda _: limit)
+    assert result == Result(True, "CHECKED (all 4 states)")
+
+
+def test_a_parameter_with_the_name_none(make_module: MakeModule) -> None:
+    program = make_module("def same(none: int, none_: int) -> int:\n    return none\n")
+    assert "[none__ \\in {} |-> none__]" in generate("M", {"Same": program.same})
+
+
+@pytest.mark.parametrize("keyword", ["ALIAS", "POSTCONDITION"])
+def test_a_keyword_of_a_newer_tlc(tmp_path: Path, make_module: MakeModule, keyword: str) -> None:
+    """Without its keyword, an empty list of invariants could contain the next section."""
+    result = check_rows(tmp_path, make_module, START + f"INVARIANTS\n{keyword} Known\n")
+    assert not result.ok
+    assert result.details == (f"the .cfg file contains `{keyword}`, which py-fv does not read",)

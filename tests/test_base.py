@@ -236,7 +236,20 @@ def test_model_that_uses_the_code(project: Project) -> None:
         "def rules(result: Cents, price: Cents) -> bool:\n    return result <= price\n",
     )
     code, output = project.check()
-    assert "billing: PROVED" in output
+    assert "billing: NOT CHECKED\n  the model uses shop.billing.charge" in output
+    assert code == 2
+
+
+def test_model_in_the_file_of_the_code(project: Project) -> None:
+    """The two functions are different, but a change of the code is a change of the model."""
+    model = "\n\ndef policy(price: Cents, paid: Cents) -> Cents:\n    return max(price - paid, 0)\n"
+    text = (project.path / "shop/billing.py").read_text()
+    project.add("shop/billing.py", text + model)
+    project.edit(
+        "pyproject.toml", 'model = "models.billing:charge"', 'model = "shop.billing:policy"'
+    )
+    code, output = project.check()
+    assert "billing: PROVED" in output, output
     assert "MODEL DEPENDS ON THE CODE" in output
     assert code == 3
 

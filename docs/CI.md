@@ -89,9 +89,10 @@ Comments and formatting are not a change. An `import` that the model does not us
 | `SPECIFICATION CHANGED` | The TLA+ files, the registration or the Python models of a system are different. | Yes |
 | `SYSTEM REMOVED` | py-fv no longer checks this system. | Yes |
 | `PROJECT REMOVED` | Another project of the repository no longer registers a case or a system. Perhaps its cases moved to your project. Then they look new here. Compare the old and the new models. | Yes |
-| `REMOVED FROM ANOTHER PROJECT` | The same, for one case or system of another project. | Yes |
+| `CHANGED IN ANOTHER PROJECT` | Your project has a new case or system. At the same time, another project removed one, or registered it in a different way. Compare the old and the new models. | Yes |
+| `PROJECT NOT COMPARED` | The base registration of another project is not correct, and this registration changed. So its old cases are not known. | Yes |
 | `MODEL NOT COMPARED` | The base version does not run here, for example because the change removes a package or a git submodule. So its meaning is not known. | Yes |
-| `MODEL DEPENDS ON THE CODE` | The model uses the file of the production function. The proof has no value. | Yes. Correct the model. |
+| `MODEL DEPENDS ON THE CODE` | The model uses the file of the production function. So a change of the code can also change the model. | Yes. Correct the model. |
 
 ### Shared code in a monorepo
 
@@ -101,12 +102,15 @@ For the base version, py-fv makes a temporary checkout with `git worktree`, and 
 
 > **Limit:** git does not contain the environment of a CI job. So the base version runs with the environment of the new version. If a pull request changes `PYTHONPATH` in a workflow file, the model can use another file, and py-fv does not notice this. Code owners must review the workflow files, as in the setup below.
 
-If py-fv cannot compare a file, the exit code is 2:
+If py-fv cannot do the check, the exit code is 2:
 
 | Message | Correction |
 | --- | --- |
 | `the package X is installed as a copy` | Install the package as editable. With uv, use a workspace, or add `editable = true` to the source. |
 | `X is not in this git repository` | Move the file into the repository. If it is a package, you can also install it from a lock file. |
+| `A model must not use the function that it checks` | Write the model independently of the code. Otherwise the proof is trivial. |
+| `the program stops its process` | The import of the project ends Python, for example with `os._exit`. Remove this from the import. |
+| `Python imports X from Y, and not from Z` | Another package has the same name as a folder of your project. Rename the folder, or add `__init__.py` to it. |
 | `py-fv cannot read X` | The model or one of its types is outside the supported subset. For example, a limit comes from a data file or from an environment variable. Write the limit in the Python file. |
 
 If the folder of the shared code moves, py-fv reports `MODEL CHANGED`.
@@ -115,7 +119,7 @@ py-fv does not compare installed packages. The lock file protects their versions
 
 ### The old model
 
-To compare the versions, py-fv imports both of them. So the top-level code of the base version runs too.
+To compare the versions, py-fv imports both of them, each in a process of its own. So the top-level code of the base version runs too.
 
 For a changed model, py-fv also checks the new code with the old files of the specification. If they do not agree, the message shows values that cause a difference.
 

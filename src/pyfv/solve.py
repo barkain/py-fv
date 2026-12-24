@@ -10,6 +10,7 @@ from enum import StrEnum
 import cvc5
 import z3
 
+from pyfv.isolation import new_state
 from pyfv.translate import Goal, Term, shown_name, text_of
 
 
@@ -42,7 +43,7 @@ ANSWERS = {"unsat": Answer.PROVED, "sat": Answer.REFUTED}
 def solve(goal: Goal, timeout_ms: int) -> Check:
     # Each goal gets its own z3 state. Otherwise earlier goals change the search order, and the
     # same goal can sometimes run out of time.
-    state = z3.Context()
+    state = new_state()
     solver = z3.Solver(ctx=state)
     solver.set("timeout", timeout_ms)
     solver.add(*[p.translate(state) for p in (*goal.premises, z3.Not(goal.claim))])

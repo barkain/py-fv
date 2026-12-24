@@ -188,12 +188,19 @@ def as_text(live: Any, module: Module) -> Any:
     if kind is type(Literal[""]) and all(type(text) is str for text in live.__args__):
         return live
     if kind is type(Annotated[int, 0]):
-        for limit in live.__metadata__:
-            name = next((name for kind, name in LIMITS.items() if kind is type(limit)), None)
-            if name is None or type(getattr(limit, name)) is not int:
-                raise Untranslatable(f"a limit of type {type(limit).__name__} is not supported")
-        return Annotated[as_text(live.__origin__, module), *live.__metadata__]
+        limits = [limit_as_text(limit, module) for limit in live.__metadata__]
+        return Annotated[as_text(live.__origin__, module), *limits]
     raise Untranslatable("Python stores a type that is different from the source file")
+
+
+def limit_as_text(live: Any, module: Module) -> Any:
+    name = next((name for kind, name in LIMITS.items() if kind is type(live)), None)
+    number = getattr(live, name) if name else None
+    if type(number) is ForwardRef:  # Python 3.14: the name had no value at that time
+        number = read_number(parse(number.__forward_arg__), module)
+    if type(number) is not int:
+        raise Untranslatable(f"a limit of type {type(live).__name__} is not supported")
+    return type(live)(number)
 
 
 def read_all(

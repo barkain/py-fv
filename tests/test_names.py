@@ -59,11 +59,16 @@ def test_the_control_case(tmp_path: Path) -> None:
         "domain.clamp = same",  # before the import of the model
         "domain.clamp.__code__ = same.__code__",
         "domain.same.__name__ = 'clamp'\ndomain.clamp = same",
-        "import sys\nsys.modules['policy'] = sys.modules[__name__]\nmodel = code",
     ],
 )
 def test_the_code_cannot_replace_the_model(tmp_path: Path, change: str) -> None:
     assert "NOT TRANSLATABLE" in check(tmp_path, CODE + change + "\n")
+
+
+def test_another_module_in_the_place_of_the_model(tmp_path: Path) -> None:
+    """The check cannot run, so there is only an error message."""
+    change = "import sys\nsys.modules['policy'] = sys.modules[__name__]\nmodel = code\n"
+    assert check(tmp_path, CODE + change) == ""
 
 
 PICK = "def pick(n: int) -> int:\n    return max(n, 0)\n\n"
@@ -303,7 +308,8 @@ def test_a_function_on_both_sides_is_visible(tmp_path: Path) -> None:
     note = "Not compared, because both sides use it: domain.clamp"
     output = check(tmp_path, program)
     assert "PROVED" in output and note in output
-    assert note in check(tmp_path, "from domain import clamp as code\n")
+    output = check(tmp_path, "from domain import clamp as code\n")
+    assert output == "c: NOT CHECKED\n  the model uses domain.clamp, so nothing checks it\n"
     assert "Not compared" not in check(tmp_path, f"{PICK.replace('pick', 'code')}")
 
 

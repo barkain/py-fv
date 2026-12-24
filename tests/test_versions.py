@@ -216,7 +216,7 @@ def test_one_case_moves_to_another_project(make: Make, billing: str) -> None:
     repository.add({"app/pyproject.toml": CASE.format("policy")})
     code, output = repository.check(folder="app")
     assert "c: NEW CASE" in output, output
-    expected = "PROJECT REMOVED" if billing == "broken" else "c: REMOVED FROM ANOTHER PROJECT"
+    expected = "PROJECT REMOVED" if billing == "broken" else "c: CHANGED IN ANOTHER PROJECT"
     assert f"billing: {expected}" in output
     assert code == 3
 

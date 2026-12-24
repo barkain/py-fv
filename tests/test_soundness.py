@@ -497,3 +497,54 @@ def test_the_arguments_of_a_rule_must_be_valid(
 ) -> None:
     program = make_module(f"{RULES}\ndef rule({rule}\n")
     assert prove(program.charge, program.charge, program.rule).ok is is_valid
+
+
+ITSELF = {
+    "a field": ("t: 'T'", "return 1"),
+    "a function": ("n: int", "return code(t)"),
+    "an assert": (
+        "n: int\n\n    def __post_init__(self) -> None:\n        assert T(1).n > 0",
+        "return 1",
+    ),
+}
+
+
+@pytest.mark.parametrize(("body", "result"), ITSELF.values(), ids=ITSELF)
+def test_a_program_that_uses_itself(make_module: MakeModule, body: str, result: str) -> None:
+    program = make_module(f"""
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class T:
+    {body}
+
+def code(t: T) -> int:
+    {result}
+""")
+    reason = prove(program.code, program.code).untranslatable
+    assert reason is not None and ("itself" in reason or "recursive" in reason)
+
+
+def test_a_limit_that_has_its_value_later(make_module: MakeModule) -> None:
+    """Python 3.14 accepts this without quotes. Older versions need the quotes."""
+    quote = "" if sys.version_info >= (3, 14) else "'"
+    program = make_module(
+        f"""
+from dataclasses import dataclass
+from typing import Annotated
+from annotated_types import Le
+
+@dataclass(frozen=True)
+class Small:
+    n: {quote}Annotated[int, Le(MAX)]{quote}
+
+def code(small: Small) -> int:
+    return min(small.n, MAXIMUM)
+
+def model(small: Small) -> int:
+    return small.n
+
+MAX = 5
+""".replace("MAXIMUM", "5")
+    )
+    assert prove(program.code, program.model).ok

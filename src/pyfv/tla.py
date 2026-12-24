@@ -26,7 +26,6 @@ from pyfv.config import System
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.solve import Status, solve
 from pyfv.translate import (
-    TEXT,
     Record,
     Translator,
     Value,
@@ -81,6 +80,7 @@ ACTIVE = (
 # The sections of a .cfg file that contain only names, from the class ModelConfig of TLC.
 NAMED = (*ACTIVE, "SYMMETRY", "VIEW")
 KEYWORDS = frozenset([*NAMED, "CONSTANT", "CONSTANTS", "CHECK_DEADLOCK", "TYPE", "TYPE_CONSTRAINT"])
+KEYWORDS |= {"ALIAS", "POSTCONDITION", "_PERIODIC", "_RL_REWARD"}  # only in newer versions of TLC
 
 
 class ToolsError(Exception):
@@ -148,7 +148,7 @@ def operator(name: str, target: Any) -> str:
     for goal in translator.goals:
         if solve(goal, GOAL_TIMEOUT_MS).status is not Status.PROVED:
             raise Untranslatable(f"{target.__name__}: not proved: {goal.name}")
-    head = f"{name}({', '.join(inputs)}) ==\n    "
+    head = f"{name}({', '.join(inputs)}) ==\n    " if inputs else f"{name} ==\n    "
     valid = " /\\ ".join(is_valid(k, types[k], value) for k, value in inputs.items())
     if result is None:
         return head + valid
@@ -156,7 +156,8 @@ def operator(name: str, target: Any) -> str:
         return head + expression(result)
     # The proof is only about valid inputs, so TLC must stop for all others.
     # TLC stops at a function without values, and it shows the argument.
-    error = f'[none \\in {{}} |-> none]["{name}: an input is not valid for its type"]'
+    none = max(inputs, key=len) + "_"  # TLA+ does not accept a second meaning for a name
+    error = f'[{none} \\in {{}} |-> {none}]["{name}: an input is not valid for its type"]'
     return f"{head}IF {valid}\n    THEN {expression(result)}\n    ELSE {error}"
 
 
@@ -178,7 +179,8 @@ def set_of(tp: Any) -> str:
         if not fields:
             raise Untranslatable(f"{tp.__name__} has no fields, so it has no TLA+ form")
         return "[" + ", ".join(fields) + "]"
-    return {z3.IntSort(): "Int", z3.BoolSort(): "BOOLEAN", TEXT: "STRING"}[sort_of(tp)]
+    names = {z3.Z3_INT_SORT: "Int", z3.Z3_BOOL_SORT: "BOOLEAN", z3.Z3_BV_SORT: "STRING"}
+    return names[sort_of(tp).kind()]
 
 
 def generate(module: str, operators: dict[str, Any]) -> str:

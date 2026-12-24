@@ -11,6 +11,7 @@ The tests check each layer without the other one.
 """
 
 import ast
+import ctypes
 import gc
 import sys
 import sysconfig
@@ -24,6 +25,8 @@ from pathlib import Path
 from threading import RLock, get_ident
 from types import CodeType
 from typing import Any
+
+import z3
 
 EVENTS = (
     sys.monitoring.events.PY_START,
@@ -62,6 +65,8 @@ class Proof:
     facts: dict[tuple[str, int], tuple[Any, Any]] = field(default_factory=dict)
     modules: set[str] = field(default_factory=set)  # each module whose text py-fv has read
     makes_class: bool = False  # `dataclass` compiles the methods of a new class
+    # z3 cannot use one state in two threads, so no two proofs share a state.
+    state: z3.Context = field(default_factory=lambda: new_state())
 
 
 PROOF: ContextVar[Proof | None] = ContextVar("PROOF", default=None)
@@ -79,8 +84,28 @@ def one_proof() -> Iterator[Proof]:
         token = PROOF.set(proof)
         try:
             yield proof
+        except (RecursionError, ctypes.ArgumentError) as error:  # z3 can hide the first one
+            if "recursion" not in str(error):
+                raise
+            reason = "a class or a function uses itself, or an expression is too long"
+            raise Untranslatable(reason) from error
         finally:
             PROOF.reset(token)
+
+
+def new_state() -> z3.Context:
+    """Make a z3 state. The garbage collector can free its terms from another thread."""
+    made = z3.Context()
+    z3.Z3_enable_concurrent_dec_ref(made.ref())
+    return made
+
+
+def state() -> z3.Context:
+    """Return the z3 state of the present proof."""
+    proof = PROOF.get()
+    if proof is None:
+        raise RuntimeError("only a proof can make z3 terms")
+    return proof.state
 
 
 def fact[T](function: Callable[[Any], T]) -> Callable[[Any], T]:
@@ -98,6 +123,19 @@ def fact[T](function: Callable[[Any], T]) -> Callable[[Any], T]:
         return result
 
     return remembered
+
+
+def remove_callbacks() -> list[tuple[int, int, Any]]:
+    """Stop the other monitors of this process. Return what is necessary to start them again."""
+    events = {k: v for k, v in vars(sys.monitoring.events).items() if type(v) is int and v}
+    if "BRANCH_LEFT" in events:  # Python 3.14 makes two events from the old one
+        del events["BRANCH"]
+    found = [
+        (number, event, sys.monitoring.register_callback(number, event, None))
+        for number in range(6)
+        for event in events.values()
+    ]
+    return [item for item in found if item[2] is not None]
 
 
 @contextmanager
@@ -122,12 +160,19 @@ def guard(proof: Proof) -> Iterator[None]:
     tool = next((number for number in range(6) if not sys.monitoring.get_tool(number)), None)
     if tool is None:
         raise Untranslatable("other tools use all places of sys.monitoring")
-    trace, profile, collects = sys.gettrace(), sys.getprofile(), gc.isenabled()
+    # Python does not report the functions that other tools call, so stop these tools. Only a
+    # Python function can be set again. The others belong to compiled extensions.
+    trace: Any = sys.gettrace() if callable(sys.gettrace()) else None
+    profile: Any = sys.getprofile() if callable(sys.getprofile()) else None
+    collects = gc.isenabled()
     sys.monitoring.use_tool_id(tool, "pyfv")
+    callbacks = remove_callbacks()
     try:
         gc.disable()  # it could call `__del__` of the project
-        sys.settrace(None)  # Python does not report the functions that a tracer calls
-        sys.setprofile(None)
+        if trace:
+            sys.settrace(None)
+        if profile:
+            sys.setprofile(None)
         for event in EVENTS:
             sys.monitoring.register_callback(tool, event, start)
         sys.monitoring.set_events(tool, sum(EVENTS))
@@ -137,8 +182,12 @@ def guard(proof: Proof) -> Iterator[None]:
         for event in EVENTS:
             sys.monitoring.register_callback(tool, event, None)
         sys.monitoring.free_tool_id(tool)
-        sys.settrace(trace)
-        sys.setprofile(profile)
+        for number, event, callback in callbacks:
+            sys.monitoring.register_callback(number, event, callback)
+        if trace:
+            sys.settrace(trace)
+        if profile:
+            sys.setprofile(profile)
         if collects:
             gc.enable()
     if stopped:

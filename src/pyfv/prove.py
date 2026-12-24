@@ -30,10 +30,12 @@ class Report:
     checks: tuple[Check, ...]
     untranslatable: str | None = None
     shared: tuple[str, ...] = ()  # functions that both sides call, so nothing compares them
+    depends_on_code: str | None = None  # the code, if the model uses it. Then a proof is trivial
 
     @property
     def ok(self) -> bool:
-        return self.untranslatable is None and all(c.status is Status.PROVED for c in self.checks)
+        is_complete = self.untranslatable is None and self.depends_on_code is None
+        return is_complete and all(c.status is Status.PROVED for c in self.checks)
 
     @property
     def failures(self) -> tuple[Check, ...]:
@@ -53,8 +55,6 @@ def prove(
             shared = used_functions(code) & used_functions(model)
     except Untranslatable as error:
         return Report((), str(error))
-    except RecursionError:
-        return Report((), "a class or a function uses itself")
     return Report(tuple(solve(goal, timeout_ms) for goal in goals), shared=tuple(sorted(shared)))
 
 
@@ -140,7 +140,7 @@ def require_rules(t: Translator, rules: Function | None, result: Value, inputs: 
     values = {first: result, **{name: inputs[name] for name in others}}
     where = location(function_node(rules), Module(rules.__module__))
     claim = t.checked_call(rules, values, where, rules.__name__)
-    if isinstance(claim, Record) or claim.sort() != z3.BoolSort():
+    if isinstance(claim, Record) or not z3.is_bool(claim):
         raise Untranslatable(f"{rules.__name__} must return a bool")
     t.require("model rules", rules.__name__, claim)
 

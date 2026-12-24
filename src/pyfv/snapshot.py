@@ -134,11 +134,13 @@ class CopyFinder:
         return found if file.exists() else None
 
 
-def enter(copy: Tree) -> None:
-    """Let this process import the files of a copy. It must not have imported the project yet."""
-    sys.path[:] = copy.search_path
+def enter(tree: Tree) -> None:
+    """Let this process import the files of a version. It must not have imported any yet."""
+    sys.path[:] = tree.search_path
+    if tree.new is None:
+        return
     sys.meta_path[:] = [
-        hook if hook is BuiltinImporter or hook is FrozenImporter else CopyFinder(hook, copy)
+        hook if hook is BuiltinImporter or hook is FrozenImporter else CopyFinder(hook, tree)
         for hook in sys.meta_path
     ]
 
