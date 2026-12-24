@@ -17,6 +17,7 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from functools import cache
+from itertools import takewhile
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
@@ -83,9 +84,14 @@ PURE_MODULES = {"Bags", "FiniteSets", "Integers", "Naturals", "RealTime", "Reals
 PURE_OPERATORS = {":>", "@@", "Assert", "Permutations", "Print", "PrintT", "SortSeq"}
 PURE_OPERATORS |= {"TLCEval", "ToString"}
 
-# The levels of a formula in SANY, and the kinds of a declaration.
-STATE, TEMPORAL = "1", "3"
-CONSTANT, VARIABLE = "2", "3"
+# The first words of messages from SANY and TLC, and the first words after a message.
+WARNINGS = ("Warning:", "!! WARNING:", "*** Warnings:")
+MISTAKES = ("***Parse Error***", "*** Errors:")
+ENDS = ("(Use ", "Computing ", "Finished ", "Parsing ", "Residual ", "Semantic ", "Starting...")
+
+# The levels of a formula in SANY, and the kind of a declared constant.
+FIXED, STATE, TEMPORAL = "0", "1", "3"
+CONSTANT = "2"
 
 
 class ToolsError(Exception):
@@ -291,6 +297,8 @@ def read_settings(text: str) -> Settings:
         raise SettingsError("the .cfg file contains a special character")
     found = re.findall(r'\\\*[^\n]*|"(?:\\.|[^"\\\n])*"|<-|\w+(?:!\w+)*|\S', text)
     words = [word for word in found if not word.startswith("\\*")]
+    if any(word.startswith('"') and "\\" in word for word in words):
+        raise SettingsError(r"a text with \ has another meaning in a .cfg file than in TLA+")
     sections: dict[str, list[str]] = {}
     constants: dict[str, str | None] = {}
     checks_deadlock = True
@@ -382,13 +390,22 @@ class Specification:
             if name in names
         }
         found, new = set[str](), set(start)
+        substitutes: dict[str, set[str]] = {}  # name in the module of an instance -> definitions
         while new:
             found |= new
-            # An instance also refers to its modules. But it does not use all of their names.
-            own = (n for n in new if self.entries[n].tag != "ModuleNode")
-            own = (n for n in own if self.origin(n) not in standard())
-            uses = (replaced.get(n, references(self.entries[n])) for n in own)
-            new = {number for numbers in uses for number in numbers} - found
+            more = set[str]()
+            for number in new:
+                if number in replaced:
+                    more |= replaced[number]
+                elif self.origin(number) not in standard():
+                    entry = self.entries[number]
+                    more |= references(entry)
+                    for target, formula in entry.iter("Subst"):
+                        uses = substitutes.setdefault(target.findtext("UID", ""), set())
+                        uses |= references(formula)
+            for name in substitutes.keys() & (found | more):
+                more |= substitutes[name]
+            new = more - found
         return found
 
     def origin(self, number: str) -> str:
@@ -402,30 +419,6 @@ class Specification:
             if found.tag != "SubstInNode":  # it wraps the original body
                 break
         return found.findtext("location/filename", "")
-
-    def variables(self, module: str) -> set[str]:
-        """Return the numbers of all variables that a module declares or loads."""
-        numbers = self.modules.get(module, {}).values()
-        declared = (n for n in numbers if self.entries[n].tag == "OpDeclNode")
-        return {n for n in declared if self.text(n, "kind") == VARIABLE}
-
-    def free_variables(self, number: str, spec: str) -> set[str]:
-        """Return the names of the variables that the next-state formula of a definition forgets.
-
-        `[][Next]_x` permits each step that does not change `x`. But TLC looks only at the steps
-        of `Next`. The two are the same only if `x` contains all variables.
-        """
-        entry, found = self.entries[number], set[str]()
-        # The definition of an instance has the variables of its own module. TLC itself requires
-        # that they contain all variables of `spec`.
-        is_instance = entry.find("body/SubstInNode") is not None
-        needed = self.variables(self.origin(number) if is_instance else spec)
-        for formula in entry.iter("OpApplNode"):
-            operator = formula.findtext("operator/BuiltInKindRef/UID")
-            if operator and self.text(operator, "uniquename") == "$SquareAct":
-                subscript = references(formula.findall("operands/*")[1])
-                found |= needed - self.used(subscript, {}, spec)
-        return {self.text(variable, "uniquename") for variable in found}
 
 
 def read_specification(folder: Path, spec: str) -> Specification:
@@ -450,10 +443,21 @@ def reason_against(found: Specification, system: System, settings: Settings) -> 
     """Return the reason why a run without errors does not show that the system is correct."""
     spec, module = Path(system.spec).stem, module_of(system)
     names, sections = found.modules[spec], settings.sections
-    for name in settings.constants:
+    for name, other in settings.constants.items():
         # TLC can also replace a definition. This could remove an invariant or some states.
         if name not in names or found.text(names[name], "kind") != CONSTANT:
             return f"the .cfg file replaces {name}, which is not a CONSTANT of {spec}"
+        if other is None:
+            continue
+        if other not in names:
+            return f"{spec} does not contain {other}, which the .cfg file uses"
+        if found.text(names[other], "level") != FIXED:
+            return f"the .cfg file uses {other} as a constant, but its value can change"
+        # TLC also finds the operators of its own modules, although `spec` cannot use this name.
+        same = {n for n, entry in found.entries.items() if entry.tag == "UserDefinedOpKind"}
+        same = {n for n in same if found.text(n, "uniquename") == other} - {names[other]}
+        if hidden := sorted({found.origin(number) for number in same} & standard()):
+            return f"{other} is also an operator of {hidden[0]}, so TLC could use the wrong one"
     for keyword, expected, problem in [
         *((k, STATE, "says nothing about a state") for k in INVARIANTS),
         *((k, TEMPORAL, "is only about the first state or step") for k in PROPERTIES),
@@ -471,12 +475,6 @@ def reason_against(found: Specification, system: System, settings: Settings) -> 
         is_pure = origin == "TLC" and name in PURE_OPERATORS
         if origin in standard() - PURE_MODULES and not is_pure:
             return f"with {name} from {origin}, TLC perhaps does not check all states"
-    formulas = found.used(
-        [names[name] for name in sections.get("SPECIFICATION", [])], settings.constants, spec
-    )
-    if free := set[str]().union(*(found.free_variables(number, spec) for number in formulas)):
-        text = ", ".join(sorted(free))
-        return f"TLC does not check steps that change only {text}. Add it after [Next]_"
     generated = found.modules.get(module, {})
     if unused := [name for name in system.operators if generated.get(name) not in used]:
         names_of_unused = ", ".join(sorted(unused))
@@ -485,8 +483,11 @@ def reason_against(found: Specification, system: System, settings: Settings) -> 
 
 
 def references(element: ElementTree.Element) -> set[str]:
-    """Return the numbers in a definition. A local definition counts only where it is used."""
-    if element.tag == "opDefs":
+    """Return the numbers in a definition.
+
+    A local definition counts only where it is used. For an instance, see `Specification.used`.
+    """
+    if element.tag in ("opDefs", "substs", "instFrom", "instTo"):
         return set()
     own = {element.findtext("UID", "")} if element.tag.endswith("Ref") else set()
     return own.union(*(references(child) for child in element))
@@ -515,8 +516,12 @@ def check_system(project: Path, system: System, operators: Operators) -> Result:
     if shutil.which("java") is None:
         raise ToolsError("Java is not installed")
     files = spec_files(project, system)
-    if hidden := sorted({file.stem for file in files if file.suffix == ".tla"} & standard()):
-        return failed(f"{hidden[0]}.tla has the name of a module of TLC")
+    special = {name.lower() for name in standard()}  # some file systems ignore the letter case
+    for file in files:
+        if file.suffix == ".tla" and file.stem.lower() in special:
+            return failed(f"{file.name} has the name of a module of TLC")
+        if re.search(rb"BEGIN TRANSLATION(?! *\(chksum\(pcal\) = )", file.read_bytes()):
+            return failed(f"translate {file.name} again. PlusCal must write a checksum into it")
 
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         folder = Path(directory)
@@ -558,11 +563,16 @@ def read_output(code: int, output: str, *, checks_deadlock: bool = True) -> Resu
     """Accept only a complete run without errors. Anything else is a failure."""
     states = re.findall(r"([\d,]+) distinct states found, 0 states left on queue", output)
     finished = "Model checking completed. No error has been found." in output
+    if warnings := messages(output, WARNINGS):
+        # For example, TLC does not look at all steps of the specification.
+        return Result(False, "FAILED", ("TLC gives a warning:", *warnings))
     if code == 0 and finished and states:
         if states[-1] == "0":
             return failed("no state was found, so nothing was checked")
         note = "" if checks_deadlock else ", without a deadlock check"
         return Result(True, f"CHECKED (all {states[-1]} states{note})")
+    if mistakes := messages(output, MISTAKES):
+        return Result(False, "FAILED", ("Error: TLC cannot read the specification:", *mistakes))
     text = output[output.find("Error:") :] if "Error:" in output else "no result"
     parts = [
         part.splitlines() for part in re.split(r"^(?=Error:|State \d+:)|\n\n", text, flags=re.M)
@@ -574,6 +584,16 @@ def read_output(code: int, output: str, *, checks_deadlock: bool = True) -> Resu
         for line in part
     ]
     return Result(False, "FAILED", (*(errors or text.splitlines()[:20]), *steps(text)))
+
+
+def messages(output: str, starts: tuple[str, ...]) -> list[str]:
+    """Return the first lines of each message that starts with one of these words."""
+    lines, found = [line for line in output.splitlines() if line.strip()], list[str]()
+    for number, line in enumerate(lines):
+        if line.startswith(starts):
+            rest = takewhile(lambda text: not text.startswith(ENDS), lines[number : number + 6])
+            found += (f"  {text}" for text in rest)
+    return found
 
 
 def steps(output: str) -> list[str]:

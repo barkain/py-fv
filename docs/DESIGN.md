@@ -277,21 +277,25 @@ A run without errors is not enough for the verdict `CHECKED`. py-fv also require
 - The checked formulas use every generated operator. py-fv follows the definitions from the names in the `.cfg` file. It uses the parsed specification from SANY, the parser of TLC. The specification must load the module with `EXTENDS`. py-fv does not prove that TLC reaches each use.
 - TLC looks at all states. The `.cfg` file has no `CONSTRAINT`, `ACTION_CONSTRAINT`, `SYMMETRY` or `VIEW`, because an error can stay in a state that TLC then leaves out. Write a limit in the specification, for example in the next-state action. Then it is a visible part of the system.
 - The `.cfg` file gives values only to a declared `CONSTANT`. TLC can also replace a definition, for example an invariant or `Nat`.
+- In `Name <- Operator`, the specification contains the operator, and its value cannot change between states. No module of TLC has another operator with this name, because TLC would use that one.
+- A text in the `.cfg` file has no `\`. TLC reads such a text in another way than in the specification.
 - Each `INVARIANT` depends on the state, and each `PROPERTY` is a temporal formula. Without this, TLC checks only the first state, or nothing.
-- The subscript of `[][Next]_vars` contains all variables. TLA+ permits steps that change only the other variables, but TLC does not look at them.
+- TLC gives no warning. For example, it warns if the subscript of `[][Next]_vars` does not contain all variables. TLA+ then permits steps that TLC does not look at. It also warns if a PlusCal algorithm changed after its translation.
+- Each translation of PlusCal has a checksum. Without it, TLC cannot see that the algorithm changed.
 - The checked formulas use only operators of TLC that always have the same meaning. For example, `TLCGet`, `TLCSet` and `RandomElement` can stop the search or make it random.
-- No file has the name of a standard module, such as `Integers.tla`, because TLC uses its own program for these names.
+- No file has the name of a standard module, such as `Integers.tla`. TLC uses its own program for these names.
 - TLC finds at least one state.
 
 TLC gets exactly the words that py-fv read from the `.cfg` file, without the comments. So both see the same settings.
 
 With `CHECK_DEADLOCK FALSE`, the output says `without a deadlock check`.
 
-Three gaps stay open:
+Four gaps stay open:
 
 1. TLC examines a fixed size, for example three workers. This is not a proof for all sizes.
 2. Nobody proves that the database and the SQL behave as the specification says.
 3. TLC remembers a state as a number with 64 bits. Two states can have the same number, and TLC then looks at only one of them. This is very improbable for a small system.
+4. If `CHOOSE` or `CASE` has more than one possible value, TLA+ does not say which one it is. TLC always takes the same one, and does not look at the others.
 
 ## 7. What happens to unit tests
 

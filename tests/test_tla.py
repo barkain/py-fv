@@ -231,11 +231,11 @@ def check_rows(folder: Path, make_module: MakeModule, settings: str, rows: str =
         ("INVARIANT\n" + START, "no INVARIANT"),
         ("PROPERTIES INVARIANTS\n" + START, "no INVARIANT"),
         (START.replace('"a"', '"INVARIANT NotTwo"'), "no INVARIANT"),
-        (START.replace('"a"', '"a\\" INVARIANT NotTwo"'), "no INVARIANT"),
-        (START.replace('"a"', '"INVARIANT NotTwo \\\\*"'), "no INVARIANT"),
-        (START.replace('"a"', '"\\\\"') + "\\* INVARIANT NotTwo\n", "no INVARIANT"),
+        (START.replace('"a"', '"a\\" INVARIANT NotTwo"'), "a text with"),
+        (START.replace('"a"', '"INVARIANT NotTwo \\\\*"'), "a text with"),
+        (START.replace('"a"', '"\\\\"') + "\\* INVARIANT NotTwo\n", "a text with"),
         (START.replace('"a"', '"a') + "INVARIANT NotTwo\n", "py-fv reads only"),
-        (START.replace('"a"', '"a\\\\*" Valid <- Any') + "INVARIANT Known\n", "replaces Valid"),
+        (START.replace('"a"', '"a\\\\*" Valid <- Any') + "INVARIANT Known\n", "a text with"),
         (START + "INVARIANT Known\nCONSTANT NotTwo <-[Rows] Any\n", "py-fv reads only"),
         (START + "INVARIANT Known\nCONSTANT Valid <- Any\n", "replaces Valid"),
         (START + "INVARIANT Known\nCONSTANT Valid(1) = TRUE\n", "py-fv reads only"),
@@ -465,9 +465,11 @@ Spec == {spec}
         ("Init /\\ [][Next]_vars /\\ WF_vars(Next)", ""),
         ("Init /\\ [][Next]_<<x, row, y>>", ""),
         ("I!All", ""),
-        ("Init /\\ [][Next]_x", "row, y"),
+        ("Init /\\ [][Next]_x", "row"),
+        ("Init /\\ [][Next]_(<<x, row.n, y>>)", "row"),
+        ("Init /\\ [][Next]_(<<x - y, row>>)", "x"),
         ("Init /\\ [][Next]_<<row, x>>", "y"),
-        ("I!Forgotten", "b, c"),
+        ("I!Forgotten", "row"),
     ],
 )
 def test_a_step_can_change_only_the_variables_of_the_system(
@@ -480,8 +482,104 @@ def test_a_step_can_change_only_the_variables_of_the_system(
     result = check_rows(tmp_path, make_module, settings, rows)
     assert result.ok == (free == ""), result
     if free:
-        expected = f"TLC does not check steps that change only {free}."
-        assert result.details[0].startswith(expected), result
+        assert result.details[0] == "TLC gives a warning:", result
+        assert result.details[2].endswith(f"seem to contain the state variable {free}"), result
+
+
+HELPER = """---- MODULE Helper ----
+LOCAL INSTANCE TLC
+LOCAL INSTANCE FiniteSets
+Show(value) == <<ToString(value), Cardinality({value})>>
+====
+"""
+
+
+@pytest.mark.parametrize(
+    ("definitions", "value", "reason"),
+    [
+        ("", "TLCGet", "Rows does not contain TLCGet, which the .cfg file uses"),
+        ("T == INSTANCE TLC", "TLCGet", "Rows does not contain TLCGet, which the .cfg file uses"),
+        ("TLCGet(n) == 0", "TLCGet", "TLCGet is also an operator of TLC"),
+        ("Cardinality(n) == 5", "Cardinality", "Cardinality is also an operator of FiniteSets"),
+        ("Now(n) == row.n + n", "Now", "the .cfg file uses Now as a constant, but its value can"),
+        ("Later(n) == row'.n + n", "Later", "the .cfg file uses Later as a constant, but its"),
+        ("More(n) == n + 1", "More", ""),
+    ],
+)
+def test_the_value_of_a_constant_operator(
+    tmp_path: Path, make_module: MakeModule, definitions: str, value: str, reason: str
+) -> None:
+    """TLC looks for the name in the specification, and also in all of its own modules."""
+    (tmp_path / "Helper.tla").write_text(HELPER)
+    rows = ROWS.replace("EXTENDS Integers", "EXTENDS Integers, Helper")
+    rows = rows.replace("CONSTANT Text", "CONSTANTS Text, Get(_)")
+    rows = rows.replace("NotTwo ==", f"{definitions}\nNotTwo ==")
+    rows = rows.replace("row.n < 9", "(row.n < 9 \\/ Get(row.n) < 9)")
+    settings = f"{START}CONSTANT Get <- {value}\nINVARIANT Known\n"
+    result = check_rows(tmp_path, make_module, settings, rows)
+    assert result.ok == (not reason), result
+    assert not reason or result.details[0].startswith(reason), result
+
+
+def test_a_generated_operator_behind_a_constant(tmp_path: Path, make_module: MakeModule) -> None:
+    """TLC would use its own `ToString`, and not the one from Python."""
+    (tmp_path / "Helper.tla").write_text(HELPER)
+    rows = COUNTER.replace("Integers, TLC, Counter", "Integers, Helper, Counter")
+    rows = rows[: rows.index("Always ==")] + "====\n"
+    rows = rows.replace("Step(x)", "x + 1").replace("CONSTANT Max", "CONSTANTS Max, Label(_)")
+    rows = rows.replace("Ok == x < 4", 'Ok == Label(x) # "bad"')
+    (tmp_path / "Counter.tla").write_text(rows)
+    (tmp_path / "Counter.cfg").write_text(f"{SPEC}CONSTANT Label <- ToString\nINVARIANT Ok\n")
+    text = "from typing import Literal\n\ndef label(n: int) -> Literal['ok', 'bad']:\n"
+    label = make_module(f"{text}    return 'bad' if n == 4 else 'ok'\n").label
+    system = System("Counter.tla", {"ToString": "target"})
+    result = check_model(tmp_path, system, lambda _: label)
+    assert result.details[0].startswith("ToString is also an operator of TLC"), result
+
+
+def test_an_unused_part_of_an_instance_does_not_count(
+    tmp_path: Path, make_module: MakeModule
+) -> None:
+    limit = "---- MODULE Limit ----\nEXTENDS Integers\nCONSTANT N\n{}====\n"
+    (tmp_path / "Limit.tla").write_text(limit.format("Small(n) == n < N\nFree(n) == n < 9\n"))
+    instance = "L == INSTANCE Limit WITH N <- IF Valid(row) THEN 9 ELSE 9\n"
+    rows = ROWS.replace(": Valid(r)", ": TRUE").replace("NotTwo ==", f"{instance}NotTwo ==")
+    free, small = (rows.replace("row.n < 9", f"L!{name}(row.n)") for name in ("Free", "Small"))
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", free)
+    assert result.details == ("the checked formulas do not use Valid from EXTENDS RowsPython",)
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", small)
+    assert result.ok, result
+
+
+def test_a_warning_of_tlc_is_an_error(tmp_path: Path, make_module: MakeModule) -> None:
+    rows = ROWS.replace("row.n < 9", "[row EXCEPT !.m = 1].n < 9")  # the field is `n`
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", rows)
+    assert result.details[0] == "TLC gives a warning:"
+    assert "The EXCEPT was applied to non-existing fields" in result.details[1]
+
+
+def test_an_old_translation_of_plus_cal(tmp_path: Path, make_module: MakeModule) -> None:
+    """TLC reads only the translation, but a person reads the algorithm."""
+    head = "(* --algorithm rows\nbegin\n  Go: skip;\nend algorithm; *)\n{}\n"
+    for line, reason in [
+        ('\\* BEGIN TRANSLATION (chksum(pcal) = "c1" /\\ chksum(tla) = "46")', "TLC gives a"),
+        ("\\* BEGIN TRANSLATION", "translate Rows.tla again"),
+    ]:
+        text = head.format(f"{line}\n\\* END TRANSLATION")
+        rows = ROWS.replace("VARIABLE row", f"VARIABLE row\n{text}")
+        result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", rows)
+        assert result.details[0].startswith(reason), result
+
+
+def test_the_message_of_the_parser(tmp_path: Path, make_module: MakeModule) -> None:
+    for old, new, message in [
+        ("row.n < 9", "Missing(row)", "Unknown operator: `Missing'."),
+        ("row.n < 9", "row.n <", 'Encountered "Beginning of definition"'),
+    ]:
+        rows = ROWS.replace(old, new)
+        result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", rows)
+        assert result.details[0] == "Error: TLC cannot read the specification:"
+        assert message in "\n".join(result.details), result
 
 
 def test_the_search_must_be_complete(tmp_path: Path, make_module: MakeModule) -> None:
@@ -489,7 +587,7 @@ def test_the_search_must_be_complete(tmp_path: Path, make_module: MakeModule) ->
     assert not check_counter(tmp_path, make_module, settings).ok
 
 
-@pytest.mark.parametrize("name", ["Integers", "TLC", "Sequences"])
+@pytest.mark.parametrize("name", ["Integers", "TLC", "sequences"])
 def test_a_file_does_not_replace_a_module_of_tlc(
     tmp_path: Path, make_module: MakeModule, name: str
 ) -> None:
