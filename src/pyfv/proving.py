@@ -10,8 +10,8 @@ from typing import Any
 import z3
 
 from pyfv.annotations import function_types, item_type, signature
-from pyfv.isolation import Untranslatable, one_proof
-from pyfv.solve import Check, Status, solve
+from pyfv.isolation import Untranslatable, find_generated, one_proof
+from pyfv.solve import Check, Problem, Status, problem_of, solve
 from pyfv.source import Module, find, function_node, location, object_of
 from pyfv.translate import (
     Env,
@@ -21,28 +21,66 @@ from pyfv.translate import (
     Term,
     Translator,
     Value,
+    all_texts,
     fresh,
 )
+
+type Function = Callable[..., Any]
+type Place = tuple[tuple[int, int] | None, str]  # the file and the name of a function
+
+
+@dataclass(frozen=True, slots=True)
+class Translation:
+    """Everything that a verdict needs. It has no object of the project."""
+
+    problems: tuple[Problem, ...] = ()
+    texts: tuple[str, ...] = ()  # the texts that have numbers in the problems
+    untranslatable: str | None = None
+    shared: tuple[str, ...] = ()  # functions that both sides call, so nothing compares them
+    depends_on_code: str | None = None  # why a proof is trivial, if it is
 
 
 @dataclass(frozen=True, slots=True)
 class Report:
     checks: tuple[Check, ...]
     untranslatable: str | None = None
-    shared: tuple[str, ...] = ()  # functions that both sides call, so nothing compares them
-    depends_on_code: str | None = None  # the code, if the model uses it. Then a proof is trivial
+    shared: tuple[str, ...] = ()
+    depends_on_code: str | None = None
 
     @property
     def ok(self) -> bool:
         is_complete = self.untranslatable is None and self.depends_on_code is None
-        return is_complete and all(c.status is Status.PROVED for c in self.checks)
+        # Without any check, nothing was proved.
+        return is_complete and {c.status for c in self.checks} == {Status.PROVED}
 
     @property
     def failures(self) -> tuple[Check, ...]:
         return tuple(c for c in self.checks if c.status is not Status.PROVED)
 
-
-type Function = Callable[..., Any]
+    def lines(self, name: str) -> list[str]:
+        """Describe the verdict about a case for a person."""
+        if self.untranslatable:
+            return [f"{name}: NOT TRANSLATABLE", f"  {self.untranslatable}"]
+        if self.depends_on_code:
+            return [f"{name}: NOT CHECKED", f"  {self.depends_on_code}, so the proof is trivial"]
+        proved = len(self.checks) - len(self.failures)
+        verdict = "PROVED" if self.ok else "FAILED"
+        found = [f"{name}: {verdict} ({proved}/{len(self.checks)} goals)"]
+        if self.shared:
+            found.append(f"  Not compared, because both sides use it: {', '.join(self.shared)}")
+        first = {(check.name, check.where): check for check in reversed(self.failures)}
+        for check in reversed(first.values()):
+            place = f" [{check.where}]" if check.where else ""
+            answers = ", ".join(f"{solver}: {answer}" for solver, answer in check.answers.items())
+            found.append(f"  {check.status}: {check.name}{place} ({answers})")
+            if check.example:
+                found.append("    " + ", ".join(f"{k}={v}" for k, v in check.example.items()))
+        if any(key.startswith("total ") for c in self.failures for key in c.example):
+            found.append(
+                "  Note: `total` values describe an unfinished loop. "
+                "Real inputs may never reach them."
+            )
+        return found
 
 
 def prove(
@@ -50,24 +88,57 @@ def prove(
 ) -> Report:
     """Prove that `code` and `model` agree on every input, and that `rules` hold."""
     try:
-        with one_proof():
-            goals = goals_for(code, model, rules)
-            shared = used_functions(code) & used_functions(model)
+        with one_proof():  # also during the work of the solvers
+            return decide(translation_of(code, model, rules), timeout_ms)
     except Untranslatable as error:
         return Report((), str(error))
-    return Report(tuple(solve(goal, timeout_ms) for goal in goals), shared=tuple(sorted(shared)))
 
 
-def used_functions(function: Function) -> set[str]:
-    """Return the names of the function and of all functions that it can call."""
-    found: set[str] = set()
+def decide(translation: Translation, timeout_ms: int = 20_000) -> Report:
+    """Ask the solvers. This does not need the program."""
+    found = translation
+    is_useful = found.untranslatable is None and found.depends_on_code is None
+    problems = found.problems if is_useful else ()
+    checks = tuple(solve(problem, found.texts, timeout_ms) for problem in problems)
+    return Report(checks, found.untranslatable, found.shared, found.depends_on_code)
+
+
+def translation_of(code: Function, model: Function, rules: Function | None) -> Translation:
+    with one_proof():
+        problems = tuple(problem_of(goal) for goal in goals_for(code, model, rules))
+        by_code, by_model = used_functions(code), used_functions(model)
+        by_rules = used_functions(rules) if rules else {}
+        shared = tuple(sorted(by_code[place] for place in by_code.keys() & by_model.keys()))
+        reasons = [
+            f"{user} {target.__module__}.{target.__name__}"
+            for user, used, target in (
+                ("the model uses", by_model, code),
+                ("a rule uses", by_rules, code),
+                ("the code uses its own model", by_code, model),
+            )
+            if place_of(target) in used
+        ]
+        reason = next(iter(reasons), None)
+        return Translation(problems, all_texts(), shared=shared, depends_on_code=reason)
+
+
+def place_of(function: Function) -> Place:
+    """Return the place of the source. One file can have two names, also in the file system."""
+    path = Module(function.__module__).path
+    file = path.stat() if path else None
+    return (file.st_dev, file.st_ino) if file else None, function.__name__
+
+
+def used_functions(function: Function) -> dict[Place, str]:
+    """Return the function and all functions that it can call, with their names."""
+    found: dict[Place, str] = {}
     new = [function]
     while new:
         current = new.pop()
         module = Module(current.__module__)
-        if (name := f"{module.name}.{current.__name__}") in found:
+        if (place := place_of(current)) in found:
             continue
-        found.add(name)
+        found[place] = f"{module.name}.{current.__name__}"
         for node in ast.walk(function_node(current)):
             if isinstance(node, ast.Call):
                 with suppress(Untranslatable):  # the proof has read each call that can run
@@ -190,3 +261,6 @@ def compare(t: Translator, name: str, code: Value, model: Value) -> None:
         raise Untranslatable(f"{name}: the code and the model have different types")
     else:
         t.require(f"{name} equals the model", "", code == model)
+
+
+find_generated()

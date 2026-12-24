@@ -1,6 +1,6 @@
 # py-fv: proving Python code against a model
 
-Status: draft v0.7. A first prototype exists. Section 10 lists what it covers.
+Status: draft v0.8. A first prototype exists. Section 10 lists what it covers.
 
 ## 1. Idea
 
@@ -135,7 +135,9 @@ A loop must not change the type of a running total, because the proof uses the r
 
 ### 4.5 Two solvers
 
-z3 and cvc5 both solve every goal. They are separate programs from separate teams. z3 gets the goal directly. cvc5 gets it as SMT-LIB text.
+z3 and cvc5 both solve every goal. They are separate programs from separate teams. Both get the same SMT-LIB text.
+
+z3 writes this text, and could make a mistake in it. So py-fv reads each text again, and z3 must prove that the result is equivalent to the goal. If it cannot, the case is not translatable.
 
 | z3 and cvc5 | Verdict | CI |
 | --- | --- | --- |
@@ -174,7 +176,11 @@ py-fv also rejects a line that never runs, for example a line after `return`. Th
 
 A fact about an object is valid only during one proof. The next call of `prove` reads the program again.
 
-These rules protect against errors, not against attacks. py-fv imports the project, so a hostile project could change py-fv itself.
+A type in quotes needs more care. Python keeps its meaning in an object, and `typing` can share this object between two modules. Then the same text has two meanings. py-fv rejects a type if Python has already found another meaning for it than the one in the text.
+
+py-fv reads the names, the namespaces and the annotations of the program only if they have the exact types of Python, such as `dict` and `str`. A subclass can have its own methods, and these could give each reader another answer.
+
+These rules protect against errors, not against attacks. A worker imports the project (section 5.3), so a hostile project could change the translation in this worker.
 
 `int` is unbounded in Python, so it maps exactly to ℤ. z3 division is Euclidean and Python's is floor division. They agree for a positive divisor, which is why other divisors are rejected.
 
@@ -185,11 +191,13 @@ Use integer minor units, such as cents, for money.
 Two layers protect this rule. Each layer has its own tests, which do not use the other one.
 
 1. **py-fv calls nothing.** It does not evaluate annotations, class bodies or `type` statements. It reads them as a small language. Python computes the value of a `type` statement in a function, when something reads the value for the first time. py-fv compares this function with the source, and does not call it.
-2. **A guard stops everything else.** During a proof, `sys.monitoring` reports the start of each Python function. The guard stops each function that does not belong to Python, py-fv or its libraries. Then the case fails, also if a library catches the error. The guard also stops tracers, profilers and other monitors, because Python does not report the functions that they call.
+2. **A guard stops everything else.** During a proof, `sys.monitoring` reports the start of each Python function. The guard stops each function that does not belong to Python, py-fv or its libraries. A name proves nothing here, because a project chooses the names of its modules, files and functions. So the guard compares the code itself with the code of the trusted file. Python makes some functions without a file, for example the methods of a dataclass. The guard accepts the ones that already exist in the trusted modules when py-fv starts, and the ones that py-fv makes itself. If the guard stops a function, the case fails, also if a library catches the error. The guard also stops tracers, profilers and other monitors, because Python does not report the functions that they call.
 
 An independent monitor in the tests checks layer 1 without the guard. Other tests break layer 1 on purpose, and check that the guard stops the code.
 
-Each proof has its own z3 state, and py-fv translates only one program at a time in a process. So proofs in several threads do not change each other. The solvers can run in parallel.
+The Python function `prove` keeps the guard until the solvers finish. In the command `pyfv`, the solvers run in another process (section 5.3).
+
+Each proof has its own z3 state, and a process makes only one proof at a time. So proofs in several threads do not change each other. They also do not become faster.
 
 The guard has four limits:
 
@@ -198,17 +206,28 @@ The guard has four limits:
 - It works during the proof. The import itself must run the code of the project.
 - It looks only at the thread of the proof. A thread that the project starts during the import continues to run.
 
-### 5.3 The checker never imports the project
+### 5.3 The project never decides the verdict
 
-The import of a project can change its complete process: the search path, the environment, the current folder and the exit code. So `pyfv` never imports the project in its own process.
+The import of a project can change its complete process: the search path, the environment, the current folder, the output and the exit code. So the process with the project only translates. Another process, which never imports the project, decides and prints each verdict.
 
-- It starts one new process (a worker) for each version, always with the same folder, environment and search path. So one version cannot change the other one.
-- The worker imports the version, proves the cases and describes the files of the specification. It writes its answer to a file as its last step.
-- `pyfv` accepts only a complete answer. It ignores the exit code of the worker. If the project stops the worker, the exit code of `pyfv` is 2.
+```
+pyfv ─▶ checker ─▶ worker: imports the project, translates it ─▶ goals as SMT-LIB text
+           │                                                              │
+           └─▶ z3, cvc5 and TLC ─▶ verdict ◀──────────────────────────────┘
+```
 
-`tests/test_process.py` tests this rule. One test looks at the loaded modules of the checker after a run. The other tests contain projects that change their process on purpose.
+- **The command `pyfv`** only starts the checker, in the isolated mode of Python (`python -I`). This mode ignores the current folder and `PYTHONPATH`. So a file of the project with the name of a library, such as `tomllib.py`, cannot take the place of this library. The command itself uses only modules that are a part of the interpreter.
+- **The checker** reads the registration and starts the workers. It runs both solvers and TLC, compares the versions, and prints the results.
+- **A worker** imports one version, translates its cases, and describes the files of the specification. Each worker starts with the same folder, environment and search path, so one version cannot change the other one. It writes its answer to a file as its last step.
+- The checker accepts only a complete answer. It ignores the exit code of the worker. If the project stops the worker, the exit code of `pyfv` is 2.
+- The standard output contains only the results of the checker. The output of the project goes to the standard error.
 
-The Python function `prove` has no worker, because its caller has already imported the program.
+`tests/test_process.py` tests these rules. One test looks at the loaded modules of the checker after a run. The other tests contain projects that change their process on purpose.
+
+Two limits stay:
+
+- Python itself can load files before py-fv starts, for example `sitecustomize.py` and the `.pth` files of installed packages. These files belong to the environment.
+- The Python function `prove` has no other process, because its caller has already imported the program. In CI, use the command.
 
 ## 6. When the code changes
 
@@ -223,7 +242,7 @@ There are two situations:
 1. **The specification is the same.** Then the normal check has already proved the new code against the base model.
 2. **The specification is different.** Then a person must approve it, and the exit code is 3. For the reviewer, the checker also checks the new code with the old files of the specification, and shows any difference.
 
-A changed specification always needs approval, even if the new code agrees with the old specification. The reason is that this second proof uses the old types and helpers, so it is not a proof about the exact new code.
+A changed specification always needs approval, even if the new code agrees with the old specification. The reason is that this second proof can use the old types and helpers in the new code. Then it is not a proof about the exact new code, and the message names these files. If the old specification contains the file of the code itself, the checker makes no statement. It would compare the old code.
 
 Section 5.1 explains why this list of files is complete. A program can change where Python searches for a module. So a worker imports each version (section 5.3), and does the same work for both. The base version is a real checkout, made with `git worktree`. So the checker also notices a new file that hides an old one, a link to another folder, a changed submodule, and a change of `sys.path`.
 
@@ -233,7 +252,7 @@ If the base version does not run, its meaning is not known. Then a person must a
 
 The code and the model must be independent:
 
-- A model that uses the production function itself is an error, because the proof is then trivial.
+- An error stops the check if the model or a rule uses the production function, or if the production function uses the model. The proof is then trivial. py-fv compares the files and not only the names of the modules, because one file can have two module names.
 - A model that uses only the file of the production function is reported.
 - The code and the model can call the same helper function. The proof says nothing about this helper, so the output names it.
 
@@ -256,17 +275,23 @@ A run without errors is not enough for the verdict `CHECKED`. py-fv also require
 - py-fv can read the complete `.cfg` file. It accepts sections with names, `Name = value`, `Name <- Operator` and `\*` comments.
 - Each input of a generated operator is valid for its Python type. For any other input, the operator has no value, and TLC stops with an error.
 - The checked formulas use every generated operator. py-fv follows the definitions from the names in the `.cfg` file. It uses the parsed specification from SANY, the parser of TLC. The specification must load the module with `EXTENDS`. py-fv does not prove that TLC reaches each use.
-- The `.cfg` file does not replace a generated operator.
+- TLC looks at all states. The `.cfg` file has no `CONSTRAINT`, `ACTION_CONSTRAINT`, `SYMMETRY` or `VIEW`, because an error can stay in a state that TLC then leaves out. Write a limit in the specification, for example in the next-state action. Then it is a visible part of the system.
+- The `.cfg` file gives values only to a declared `CONSTANT`. TLC can also replace a definition, for example an invariant or `Nat`.
+- Each `INVARIANT` depends on the state, and each `PROPERTY` is a temporal formula. Without this, TLC checks only the first state, or nothing.
+- The subscript of `[][Next]_vars` contains all variables. TLA+ permits steps that change only the other variables, but TLC does not look at them.
+- The checked formulas use only operators of TLC that always have the same meaning. For example, `TLCGet`, `TLCSet` and `RandomElement` can stop the search or make it random.
+- No file has the name of a standard module, such as `Integers.tla`, because TLC uses its own program for these names.
 - TLC finds at least one state.
 
 TLC gets exactly the words that py-fv read from the `.cfg` file, without the comments. So both see the same settings.
 
-If the `.cfg` file limits the states, for example with `CONSTRAINT`, the output shows it.
+With `CHECK_DEADLOCK FALSE`, the output says `without a deadlock check`.
 
-Two gaps stay open:
+Three gaps stay open:
 
 1. TLC examines a fixed size, for example three workers. This is not a proof for all sizes.
 2. Nobody proves that the database and the SQL behave as the specification says.
+3. TLC remembers a state as a number with 64 bits. Two states can have the same number, and TLC then looks at only one of them. This is very improbable for a small system.
 
 ## 7. What happens to unit tests
 
@@ -296,12 +321,13 @@ The checker imports the modules that it checks, so their top-level code runs. Wi
 | D2 | No decorators, `ensure` or `invariant` in production code. | They add repetition and make the code harder to read. |
 | D3 | The model is written in Python. | Reviewers and developers already know it. The same translation reads both files. |
 | D4 | No `float` or `Decimal`. | Both round. Integer cents are exact. |
-| D5 | No separate intermediate representation (IR) yet. | Translating directly to z3 terms is simpler, and cvc5 reads the SMT-LIB export. A prover that is not an SMT solver, such as Lean, will need an IR. |
+| D5 | No separate intermediate representation (IR) yet. | Translating directly to z3 terms is simpler, and both solvers read the SMT-LIB export. A prover that is not an SMT solver, such as Lean, will need an IR. |
 | D6 | Python is not generated from the model. | The production code stays free to differ in structure and speed. |
 | D7 | z3 and cvc5 must both prove each goal. | A solver is a large program and can have errors. Two independent solvers make a wrong proof much less likely. The cost is about 3 seconds instead of 1 for the examples. |
 | D8 | TLA+ operators are generated from the Python models for each run. | A state machine that people write two times can become different. A generated file in the repository can become outdated. |
 | D9 | TLC runs only with `--tla`. | TLC needs Java. Without the option, the output says `NOT CHECKED`. |
 | D10 | py-fv compares the source of each function with the code that Python compiled. | A proof about source text is worthless if Python runs something else. |
+| D11 | The process that imports the project only translates. | Code of the project could otherwise change the verdict or its output. The cost is one more start of Python for each run. |
 
 D1 to D3 replace the design of draft v0.2, which used annotations in the code and specs in the language of each prover.
 

@@ -7,7 +7,7 @@ subset raises `Untranslatable`, so unsupported code can never pass by accident.
 import ast
 import dataclasses
 import typing
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -126,10 +126,15 @@ def text_term(text: str) -> Term:
     return z3.BitVecVal(_texts.index(text), TEXT_BITS, state())
 
 
-def text_of(term: Term) -> str | None:
+def all_texts() -> tuple[str, ...]:
+    """Return the texts in the order of their numbers."""
+    return tuple(_texts)
+
+
+def text_of(term: Term, texts: Sequence[str] = _texts) -> str | None:
     """Return the text that a constant stands for. An unknown number has no text."""
     number = term.as_long()
-    return _texts[number] if number < len(_texts) else None
+    return texts[number] if number < len(texts) else None
 
 
 # --- Types ---------------------------------------------------------------------------------

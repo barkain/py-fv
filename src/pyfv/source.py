@@ -29,11 +29,11 @@ from types import (
     MemberDescriptorType,
     ModuleType,
 )
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal
 
 from annotated_types import Ge, Gt, Le, Lt
 
-from pyfv.isolation import OWN, PROOF, Untranslatable, fact, one_proof
+from pyfv.isolation import OWN, PROOF, Untranslatable, all_code, fact, is_plain, one_proof, plain
 
 SPECIAL = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
 
@@ -59,13 +59,6 @@ class Source:
     tree: ast.Module
     code: frozenset[CodeType]  # all the code that Python makes from the file
     definitions: dict[str, ast.stmt]  # only names with exactly one definition
-
-
-def all_code(code: CodeType) -> Iterator[CodeType]:
-    yield code
-    for constant in code.co_consts:
-        if isinstance(constant, CodeType):
-            yield from all_code(constant)
 
 
 @cache
@@ -157,8 +150,9 @@ class Module:
     @property
     def names(self) -> dict[str, Any]:
         """The global names as they are now."""
-        module = sys.modules.get(self.name)  # another type can give other values for the names
-        return module.__dict__ if type(module) is ModuleType else {}
+        module = plain(sys.modules, dict).get(self.name)
+        # Another type of module can give other values for the names.
+        return plain_names(module) if type(module) is ModuleType else {}
 
     @property
     def path(self) -> Path | None:
@@ -186,6 +180,12 @@ class Module:
         if name not in imports(self.source.tree, package):
             raise Untranslatable(f"{self.name} uses {name} without an import of this module")
         return Module(name)
+
+
+@fact
+def plain_names(module: Any) -> dict[str, Any]:
+    names: dict[str, Any] = plain(module.__dict__, dict)
+    return names
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,7 +279,7 @@ def object_of(found: Any) -> Any:
         name = found.name if isinstance(found, Definition | Module) else str(found)
         raise Untranslatable(f"{name} must be a plain function, or a class without a metaclass")
     owner = value.__module__ if is_function else vars(value).get("__module__")
-    if (owner, value.__name__) != (found.module.name, found.name):
+    if (plain(owner, str), plain(value.__name__, str)) != (found.module.name, found.name):
         raise Untranslatable(f"Python uses another {found.name} than {found.module.name}")
     return value
 
@@ -297,10 +297,10 @@ def load(reference: str) -> Any:
 @fact
 def function_node(function: Any) -> ast.FunctionDef:
     """Return the source of a function, if the source is all there is to it."""
-    if type(function) is not FunctionType or "__wrapped__" in vars(function):
+    if type(function) is not FunctionType or "__wrapped__" in plain(vars(function), dict):
         raise Untranslatable(f"a {type(function).__name__} is not a plain Python function")
-    name, module = function.__name__, Module(function.__module__)
-    if function.__qualname__ != name:
+    name, module = plain(function.__name__, str), Module(plain(function.__module__, str))
+    if plain(function.__qualname__, str) != name:
         raise Untranslatable(f"{function.__qualname__} must be at the top level of a module")
     node = module.source.definitions.get(name)
     if not isinstance(node, ast.FunctionDef) or node.decorator_list or node.type_params:
@@ -326,7 +326,8 @@ def is_from_source(function: Any, name: str, node: ast.stmt, module: Module) -> 
     """
     code = function.__code__
     return (
-        code in module.source.code
+        is_plain(code)
+        and code in module.source.code
         and (code.co_qualname, code.co_firstlineno) == (name, node.lineno)
         and function.__globals__ is module.names
         and function.__builtins__ is vars(builtins)
@@ -373,8 +374,8 @@ def class_node(cls: Any) -> ast.ClassDef:
     """Return the source of a frozen dataclass, if the source is all there is to it."""
     if type(cls) is not type:
         raise Untranslatable("a class must not have a metaclass")
-    name, module = cls.__name__, class_module(cls)
-    if cls.__qualname__ != name:
+    name, module = plain(cls.__name__, str), class_module(cls)
+    if plain(cls.__qualname__, str) != name:
         raise Untranslatable(f"{cls.__qualname__} must be at the top level of a module")
     node = module.source.definitions.get(name)
     if not isinstance(node, ast.ClassDef) or module.names.get(name) is not cls:
@@ -414,9 +415,12 @@ def class_node(cls: Any) -> ast.ClassDef:
 
     names = create_again(node, module, options)
     created = names[name]
-    new, own = vars(created), dict[str, Any](vars(cls))
+    new, own = vars(created), plain(dict[str, Any](vars(cls)), dict)
+    # The class can have its own `mro`.
+    order: tuple[type, ...] = type.__dict__["__mro__"].__get__(cls)
+    has_no_base = len(order) == 2 and order[0] is cls and order[1] is object
     twins = {id(created): cls, id(names): module.names}
-    is_equal = cast(type, cls).mro() == [cls, object] and new.keys() - TEXTS == own.keys() - TEXTS
+    is_equal = has_no_base and new.keys() - TEXTS == own.keys() - TEXTS
     if not is_equal or not all(is_same(own[k], new[k], twins) for k in new.keys() - TEXTS):
         raise Untranslatable(f"{name}: Python uses a different class than its source file")
     if methods:
@@ -463,22 +467,23 @@ def create_again(node: ast.ClassDef, module: Module, options: dict[str, bool]) -
     The annotations are left out, because they can contain any code. So this runs only
     `dataclass`, with the names of the fields.
     """
-    plain = copy.deepcopy(node)
-    for item in plain.body:
+    copied = copy.deepcopy(node)
+    for item in copied.body:
         if isinstance(item, ast.AnnAssign):
             item.annotation = ast.copy_location(ast.Constant(None), item.annotation)
         elif isinstance(item, ast.FunctionDef):
             item.returns = None
-    decorator = plain.decorator_list[0]
-    plain.decorator_list = [ast.copy_location(ast.Name("dataclass", ast.Load()), decorator)]
+    decorator = copied.decorator_list[0]
+    copied.decorator_list = [ast.copy_location(ast.Name("dataclass", ast.Load()), decorator)]
     future = [
         statement
         for statement in module.source.tree.body
         if isinstance(statement, ast.ImportFrom) and statement.module == "__future__"
     ]
-    code = compile(ast.Module([*future, plain], []), OWN, "exec", dont_inherit=True)
+    code = compile(ast.Module([*future, copied], []), OWN, "exec", dont_inherit=True)
     names: dict[str, Any] = {"__name__": module.name, "dataclass": dataclass(**options)}
     with one_proof() as proof:
+        proof.compiled += all_code(code)
         proof.makes_class = True
         try:
             exec(code, names)
@@ -514,13 +519,17 @@ def is_same(value: Any, expected: Any, twins: dict[int, Any]) -> bool:
             # With slots, Python 3.12 keeps the first version of the class in `__setattr__`. The
             # subset has no assignment to a field, so nothing runs this method.
             return same("__module__", "__qualname__")
-        case str() | int() | CodeType() | set():
+        case CodeType():
+            return is_plain(value) and value == expected
+        case str() | int():
             return bool(value == expected)
+        case set() | frozenset():
+            return all(type(item) is str for item in value) and value == expected
         case tuple():
             pairs = zip(value, expected, strict=False)
             return len(value) == len(expected) and all(is_same(a, b, twins) for a, b in pairs)
         case dict():
-            return list(value) == list(expected) and all(
+            return list(plain(value, dict)) == list(expected) and all(
                 is_same(value[key], expected[key], twins) for key in expected
             )
     # The options and the fields of a dataclass. `field_types` compares the type of a field.

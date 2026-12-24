@@ -108,7 +108,7 @@ If py-fv cannot do the check, the exit code is 2:
 | --- | --- |
 | `the package X is installed as a copy` | Install the package as editable. With uv, use a workspace, or add `editable = true` to the source. |
 | `X is not in this git repository` | Move the file into the repository. If it is a package, you can also install it from a lock file. |
-| `A model must not use the function that it checks` | Write the model independently of the code. Otherwise the proof is trivial. |
+| `The code and the model must be independent` | The model or a rule uses the production function, or this function uses the model. Write both independently. Otherwise the proof is trivial. |
 | `the program stops its process` | The import of the project ends Python, for example with `os._exit`. Remove this from the import. |
 | `Python imports X from Y, and not from Z` | Another package has the same name as a folder of your project. Rename the folder, or add `__init__.py` to it. |
 | `py-fv cannot read X` | The model or one of its types is outside the supported subset. For example, a limit comes from a data file or from an environment variable. Write the limit in the Python file. |
@@ -121,7 +121,14 @@ py-fv does not compare installed packages. The lock file protects their versions
 
 To compare the versions, py-fv imports both of them, each in a process of its own. So the top-level code of the base version runs too.
 
-For a changed model, py-fv also checks the new code with the old files of the specification. If they do not agree, the message shows values that cause a difference.
+For a changed model, py-fv also checks the new code with the old files of the specification:
+
+| Message | Meaning |
+| --- | --- |
+| `The new code agrees with the old specification` | The change of the model did not change the results. |
+| `The new code agrees with the old specification, if it uses the old version of X` | The code also uses the file X, and this file changed. This is not a proof about the exact new code. |
+| `The new code does not agree with the old specification` | The message shows values that cause a difference. |
+| `The old specification contains X, the file of the code` | This check is not possible, because it would use the old code. |
 
 ## Exit codes
 

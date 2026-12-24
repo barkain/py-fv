@@ -1,7 +1,7 @@
 """Code outside the subset must be rejected. It must never pass."""
 
 import pytest
-from conftest import MakeModule
+from conftest import MakeModule, prove_alone
 
 from pyfv import Status, prove
 
@@ -51,7 +51,7 @@ class Box:
 )
 def test_unsupported_function_is_rejected(make_module: MakeModule, source: str) -> None:
     function = make_module(HEADER + source).f
-    report = prove(function, function)
+    report = prove_alone(function)
     assert not report.ok
     assert report.untranslatable
 
@@ -81,7 +81,7 @@ def f(items: tuple[Nat, ...]) -> int:
 )
 def test_unsupported_loop_is_rejected(make_module: MakeModule, body: str, after: str) -> None:
     function = make_module(HEADER + LOOP.format(body=body, after=after)).f
-    assert prove(function, function).untranslatable
+    assert prove_alone(function).untranslatable
 
 
 def test_loop_totals_must_match(make_module: MakeModule) -> None:
@@ -110,7 +110,7 @@ def test_signatures_must_match(make_module: MakeModule, parameters: str) -> None
     model = make_module("def f(a: int, b: int) -> int:\n    return a").f
     assert "signatures" in (prove(code, model).untranslatable or "")
     assert "signatures" in (prove(model, code).untranslatable or "")
-    assert prove(code, code).ok
+    assert prove_alone(code).ok
 
 
 @pytest.mark.parametrize(
@@ -123,7 +123,7 @@ def test_signatures_must_match(make_module: MakeModule, parameters: str) -> None
 )
 def test_types_are_proved_not_assumed(make_module: MakeModule, source: str) -> None:
     function = make_module(HEADER + source).f
-    assert Status.REFUTED in {c.status for c in prove(function, function).failures}
+    assert Status.REFUTED in {c.status for c in prove_alone(function).failures}
 
 
 def test_dataclass_asserts_are_proved(make_module: MakeModule) -> None:
@@ -145,5 +145,5 @@ def bad(a: Range) -> Range:
     return Range(a.low + 1, a.high)
 """
     module = make_module(source)
-    assert prove(module.good, module.good).ok
-    assert not prove(module.bad, module.bad).ok
+    assert prove_alone(module.good).ok
+    assert not prove_alone(module.bad).ok

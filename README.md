@@ -238,7 +238,8 @@ If the model, its rules or its types are different, the exit code is 3. Then a p
 | `open` | A solver did not give an answer in time. | Make the function simpler. |
 | `conflict` | The two solvers do not agree. | Do not trust the result. One solver has an error. |
 | `CHECKED` | TLC examined all states of a TLA+ system and found no error. | Continue. |
-| `NOT CHECKED` | You did not use `--tla`. | Use `--tla` in CI. |
+| `NOT CHECKED` (system) | You did not use `--tla`. | Use `--tla` in CI. |
+| `NOT CHECKED` (case) | The model uses the code, or the code uses the model. So the proof is trivial. | Write both independently. |
 | `NOT TRANSLATABLE` | The function uses Python that py-fv does not support. | Change the line in the message. |
 
 If the code and the model call the same function, the result names it. The proof does not compare this function.
@@ -250,6 +251,7 @@ Exit code 0 means that all cases are `PROVED`. With `--tla`, all systems must al
 - **Two solvers.** [z3](https://github.com/Z3Prover/z3) and [cvc5](https://cvc5.github.io/) are different programs. py-fv accepts a goal only if both prove it.
 - **Protected model.** The option `--base` finds each change to the model, its rules and its types.
 - **No silent skip.** py-fv stops if it finds Python that it does not support.
+- **Separate verdict.** Your project runs in a process of its own, which only translates. Another process runs the solvers and prints the results.
 - **Tested translation.** The tests compare the translation with real Python on random inputs.
 
 ## What a proof does not include

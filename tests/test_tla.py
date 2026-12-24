@@ -16,12 +16,16 @@ from models.job import step
 
 from pyfv.config import System, read_systems
 from pyfv.isolation import Untranslatable
-from pyfv.tla import Result, check_system, generate, read_output, tlc
+from pyfv.tla import Result, check_system, generate, operators_of, read_output, tlc
 
 
 def load(reference: str) -> Any:
     module, _, name = reference.partition(":")
     return getattr(importlib.import_module(module), name)
+
+
+def check_model(folder: Path, system: System, load: Callable[[str], Any]) -> Result:
+    return check_system(folder, system, operators_of(system, load))
 
 
 def literal(value: Any) -> str:
@@ -46,7 +50,7 @@ def assumptions(folder: Path, name: str, function: Callable[..., Any], cases: li
         f"ASSUME {name}({', '.join(map(literal, case))}) = {literal(function(*case))}"
         for case in cases
     ]
-    (folder / "Generated.tla").write_text(generate("Generated", {name: function}))
+    (folder / "Generated.tla").write_text(generate("Generated", {name: function}).text)
     (folder / "Test.tla").write_text(
         "---- MODULE Test ----\nEXTENDS Integers, Generated\n" + "\n".join(lines) + "\n====\n"
     )
@@ -149,7 +153,7 @@ def run_example(tmp_path: Path, make_module: MakeModule, file: str, old: str, ne
     if not file.endswith(".py"):
         path.write_text(changed)
     operators = {"models.job:step": model.step, "jobs.domain:Job": Job}
-    return check_system(tmp_path, read_systems(EXAMPLES)["job_queue"], operators.__getitem__)
+    return check_model(tmp_path, read_systems(EXAMPLES)["job_queue"], operators.__getitem__)
 
 
 CFG, SPEC, MODEL = "specs/JobQueue.cfg", "specs/JobQueue.tla", "models/job.py"
@@ -213,7 +217,7 @@ def check_rows(folder: Path, make_module: MakeModule, settings: str, rows: str =
     (folder / "Rows.tla").write_text(rows)
     (folder / "Rows.cfg").write_bytes(settings.encode())
     row = make_module(ROW).Row
-    return check_system(folder, System("Rows.tla", {"Valid": "target"}), lambda _: row)
+    return check_model(folder, System("Rows.tla", {"Valid": "target"}), lambda _: row)
 
 
 @pytest.mark.parametrize(
@@ -298,15 +302,207 @@ def test_the_checked_formulas_must_use_the_python_model(
     result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n" + settings, rows)
     assert result.ok == is_used, result
     if not is_used:
-        assert "do not use Valid" in result.details[0]
+        expected = "replaces IsValid" if "IsValid <-" in settings else "do not use Valid"
+        assert expected in result.details[0]
 
 
-def test_a_limit_is_a_part_of_the_result(tmp_path: Path, make_module: MakeModule) -> None:
+def test_comments_in_the_settings(tmp_path: Path, make_module: MakeModule) -> None:
     settings = START + "INVARIANT \\* first\r\n  Known \\* second\r\n"
     result = check_rows(tmp_path, make_module, settings)
     assert result == Result(True, "CHECKED (all 3 states)")
-    result = check_rows(tmp_path, make_module, settings + "CONSTRAINT Known\n")
-    assert result == Result(True, "CHECKED (3 states, limited by CONSTRAINT)")
+
+
+COUNTER = r"""---- MODULE Counter ----
+EXTENDS Integers, TLC, CounterPython
+CONSTANT Max
+VARIABLE x
+Init == x = 0
+Next == (x < 5 /\ x' = Step(x)) \/ (x = 5 /\ x' = 0)
+Spec == Init /\ [][Next]_x
+Ok == x < 4  \* a run reaches 5, so this is wrong
+Always == TRUE
+AlwaysOk == []Ok
+Small == x < 3
+SmallStep == x' < 3
+Rest == x % 2
+Few == 0..2
+SomeNumber == x \in Nat /\ x < 6 /\ Step(x) > 0
+Stay == x < 0 /\ x' = x
+Early == TLCGet("level") < 3 /\ x' = Step(x)
+Lucky == x' = RandomElement({Step(0), Step(0)})
+Tools == INSTANCE TLC
+Renamed == LET Level == Tools!TLCGet("level") IN Level < 3 /\ x' = Step(x)
+Depth == RandomElement({3})
+Limited == x < Max /\ x' = Step(x)
+Sets == INSTANCE Randomization
+Sample == x' \in Sets!RandomSubset(1, {Step(0)})
+Final == (IF x = 2 THEN TLCSet("exit", TRUE) ELSE TRUE) /\ x < 5 /\ x' = Step(x)
+====
+"""
+SPEC = "SPECIFICATION Spec\nCONSTANT Max = 1\n"
+WRONG_RUNS = {
+    "a constraint": (f"{SPEC}INVARIANT Ok\nCONSTRAINT Small", "with CONSTRAINT, TLC does not"),
+    "constraints": (f"{SPEC}INVARIANT Ok\nCONSTRAINTS Small", "with CONSTRAINTS, TLC does not"),
+    "a constraint for steps": (
+        f"{SPEC}INVARIANT Ok\nACTION_CONSTRAINT SmallStep",
+        "with ACTION_CONSTRAINT, TLC does not",
+    ),
+    "a view": (f"{SPEC}INVARIANT Ok\nVIEW Rest", "with VIEW, TLC does not"),
+    "a symmetry": (f"{SPEC}INVARIANT Ok\nSYMMETRY Few", "with SYMMETRY, TLC does not"),
+    "another invariant": (f"{SPEC}INVARIANT Ok\nCONSTANT Ok <- Always", "replaces Ok"),
+    "a value for an invariant": (f"{SPEC}INVARIANT Ok\nCONSTANT Ok = TRUE", "replaces Ok"),
+    "another formula in a property": (
+        f"{SPEC}PROPERTY AlwaysOk\nCONSTANT Ok <- Always",
+        "replaces Ok",
+    ),
+    "fewer numbers": (
+        "INIT SomeNumber\nNEXT Stay\nCONSTANT Max = 1\nINVARIANT Ok\nCONSTANT Nat <- Few\n"
+        "CHECK_DEADLOCK FALSE",
+        "replaces Nat",
+    ),
+    "a property without []": (f"{SPEC}PROPERTY Ok", "PROPERTY Ok is only about the first state"),
+    "an invariant without a state": (f"{SPEC}INVARIANT Always", "Always says nothing about a"),
+    "the depth of the search": (
+        "INIT Init\nNEXT Early\nCONSTANT Max = 1\nINVARIANT Ok\nCHECK_DEADLOCK FALSE",
+        "with TLCGet from TLC, TLC perhaps does not check all states",
+    ),
+    "a random step": (
+        "INIT Init\nNEXT Lucky\nCONSTANT Max = 1\nINVARIANT Ok",
+        "with RandomElement from TLC, TLC perhaps does not",
+    ),
+    "a renamed operator": (
+        "INIT Init\nNEXT Renamed\nCONSTANT Max = 1\nINVARIANT Ok\nCHECK_DEADLOCK FALSE",
+        "with TLCGet from TLC",
+    ),
+    "an operator behind a constant": (
+        "INIT Init\nNEXT Limited\nCONSTANT Max <- Depth\nINVARIANT Ok\nCHECK_DEADLOCK FALSE",
+        "with RandomElement from TLC",
+    ),
+    "a random set": (
+        "INIT Init\nNEXT Sample\nCONSTANT Max = 1\nINVARIANT Ok",
+        "with RandomSubset from Randomization",
+    ),
+    "two systems": (f"{SPEC}SPECIFICATION Early\nINVARIANT Ok", "exactly one name"),
+}
+
+
+def check_counter(folder: Path, make_module: MakeModule, settings: str) -> Result:
+    (folder / "Counter.tla").write_text(COUNTER)
+    (folder / "Counter.cfg").write_text(settings)
+    step = make_module("def step(n: int) -> int:\n    return n + 1\n").step
+    return check_model(folder, System("Counter.tla", {"Step": "target"}), lambda _: step)
+
+
+def test_an_instance_does_not_use_everything(tmp_path: Path, make_module: MakeModule) -> None:
+    """The export of an instance refers to the complete modules."""
+    limit = "---- MODULE Limit ----\nEXTENDS Integers\nCONSTANT N\nSmall(n) == n < N\n===="
+    (tmp_path / "Limit.tla").write_text(limit)
+    rows = ROWS.replace(": Valid(r)", ": TRUE").replace(
+        "NotTwo ==", "L(k) == INSTANCE Limit WITH N <- k\nNotTwo =="
+    )
+    unused = rows.replace("row.n < 9", "L(9)!Small(row.n)")
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", unused)
+    assert result.details == ("the checked formulas do not use Valid from EXTENDS RowsPython",)
+    used = rows.replace("row.n < 9", "L(IF Valid(row) THEN 9 ELSE 9)!Small(row.n)")
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", used)
+    assert result.ok, result
+
+
+def test_the_counter_is_wrong(tmp_path: Path, make_module: MakeModule) -> None:
+    for name in ("INVARIANT Ok", "PROPERTY AlwaysOk"):
+        result = check_counter(tmp_path, make_module, f"{SPEC}{name}")
+        assert result.details[0].startswith("Error: "), result
+
+
+@pytest.mark.parametrize(("settings", "reason"), WRONG_RUNS.values(), ids=WRONG_RUNS)
+def test_the_settings_do_not_hide_an_error(
+    tmp_path: Path, make_module: MakeModule, settings: str, reason: str
+) -> None:
+    """TLC finds no error in these runs, because it does not check the complete system."""
+    result = check_counter(tmp_path, make_module, settings)
+    assert not result.ok, result
+    assert reason in result.details[0], result
+
+
+def test_other_operators_of_tlc_are_allowed(tmp_path: Path, make_module: MakeModule) -> None:
+    rows = ROWS.replace("EXTENDS ", "EXTENDS TLC, FiniteSets, Sequences, Bags, ")
+    rows = rows.replace("Any(value) == TRUE\n", "")
+    more = """Known ==
+        /\\ Assert(row.n < 9, "wrong") /\\ PrintT(ToString(row))
+        /\\ Cardinality(Permutations({1, 2})) = 2 /\\ (1 :> 2 @@ 3 :> 4)[3] = 4
+        /\\ SortSeq(<<2, 1>>, LAMBDA a, b : a < b) = <<1, 2>> /\\ BagIn(1, SetToBag({1})) /\\"""
+    rows = rows.replace("Known ==", more)
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", rows)
+    assert result == Result(True, "CHECKED (all 3 states)")
+
+
+INNER = """---- MODULE Inner ----
+EXTENDS Integers
+VARIABLES a, b, c
+Start == a = 0 /\\ b = 0 /\\ c = [n |-> 1]
+Go == a < 5 /\\ a' = a + 1 /\\ UNCHANGED <<b, c>>
+All == Start /\\ [][Go]_<<a, b, c>>
+Forgotten == Start /\\ [][Go]_a
+====
+"""
+OUTER = """---- MODULE Rows ----
+EXTENDS Integers, RowsPython
+CONSTANT Text
+VARIABLES row, x, y
+vars == <<row, x, y>>
+I == INSTANCE Inner WITH a <- x, b <- y, c <- row
+Init == row = [n |-> 1] /\\ x = 0 /\\ y = 0
+Next == x < 5 /\\ x' = x + 1 /\\ UNCHANGED <<y, row>>
+Known == Valid(row) /\\ y = 0
+Spec == {spec}
+====
+"""
+
+
+@pytest.mark.parametrize(
+    ("spec", "free"),
+    [
+        ("Init /\\ [][Next]_vars /\\ WF_vars(Next)", ""),
+        ("Init /\\ [][Next]_<<x, row, y>>", ""),
+        ("I!All", ""),
+        ("Init /\\ [][Next]_x", "row, y"),
+        ("Init /\\ [][Next]_<<row, x>>", "y"),
+        ("I!Forgotten", "b, c"),
+    ],
+)
+def test_a_step_can_change_only_the_variables_of_the_system(
+    tmp_path: Path, make_module: MakeModule, spec: str, free: str
+) -> None:
+    """The formula permits a step that changes only `y`. TLC does not look at this step."""
+    (tmp_path / "Inner.tla").write_text(INNER)
+    rows = OUTER.format(spec=spec)
+    settings = 'SPECIFICATION Spec\nCONSTANT Text = "a"\nINVARIANT Known\nCHECK_DEADLOCK FALSE\n'
+    result = check_rows(tmp_path, make_module, settings, rows)
+    assert result.ok == (free == ""), result
+    if free:
+        expected = f"TLC does not check steps that change only {free}."
+        assert result.details[0].startswith(expected), result
+
+
+def test_the_search_must_be_complete(tmp_path: Path, make_module: MakeModule) -> None:
+    settings = "INIT Init\nNEXT Final\nCONSTANT Max = 1\nINVARIANT Ok\nCHECK_DEADLOCK FALSE"
+    assert not check_counter(tmp_path, make_module, settings).ok
+
+
+@pytest.mark.parametrize("name", ["Integers", "TLC", "Sequences"])
+def test_a_file_does_not_replace_a_module_of_tlc(
+    tmp_path: Path, make_module: MakeModule, name: str
+) -> None:
+    (tmp_path / f"{name}.tla").write_text(f"---- MODULE {name} ----\n====\n")
+    result = check_counter(tmp_path, make_module, f"{SPEC}INVARIANT Ok")
+    assert result.details == (f"{name}.tla has the name of a module of TLC",)
+
+
+def test_an_assumption_can_also_stop_the_search(tmp_path: Path, make_module: MakeModule) -> None:
+    rows = ROWS.replace("EXTENDS ", "EXTENDS TLC, ")
+    rows = rows.replace("Any(value) == TRUE", "ASSUME TLCSet(1, 2)")
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", rows)
+    assert result.details[0].startswith("with TLCSet from TLC"), result
 
 
 def test_the_values_of_constants(tmp_path: Path, make_module: MakeModule) -> None:
@@ -315,7 +511,7 @@ def test_the_values_of_constants(tmp_path: Path, make_module: MakeModule) -> Non
     rows = rows.replace("Known ==", "Known == A = 3 /\\ {} \\in B /\\ C /\\")
     settings = START + constants + "INVARIANT Known\n"
     result = check_rows(tmp_path, make_module, settings, rows)
-    assert result == Result(True, "CHECKED (all 3 states)")
+    assert result == Result(True, "CHECKED (all 3 states, without a deadlock check)")
 
 
 def test_the_error_of_tlc_is_shown(tmp_path: Path, make_module: MakeModule) -> None:
@@ -375,7 +571,7 @@ def check_states(folder: Path, target: type, states: str, invariant: str) -> Res
         f"Next == UNCHANGED row\nAlways == {invariant}\n====\n"
     )
     (folder / "Rows.cfg").write_text("INIT Init\nNEXT Next\nINVARIANT Always\n")
-    return check_system(folder, System("Rows.tla", {"Valid": "target"}), lambda _: target)
+    return check_model(folder, System("Rows.tla", {"Valid": "target"}), lambda _: target)
 
 
 def test_a_wrong_annotation_does_not_hide_a_state(tmp_path: Path, make_module: MakeModule) -> None:
@@ -470,7 +666,7 @@ def test_an_operator_accepts_only_valid_inputs(
     (tmp_path / "Rows.tla").write_text(ACCOUNTS.replace("VALUES", values))
     (tmp_path / "Rows.cfg").write_text("INIT Init\nNEXT Next\nINVARIANT Limit\n")
     add = make_module(ACCOUNT).add
-    result = check_system(tmp_path, System("Rows.tla", {"Add": "target"}), lambda _: add)
+    result = check_model(tmp_path, System("Rows.tla", {"Add": "target"}), lambda _: add)
     assert result.ok == is_valid, result
     if values == "-1, 1":
         assert "Add: an input is not valid for its type" in "\n".join(result.details)
@@ -528,7 +724,7 @@ Good == {check}
     (tmp_path / "Rows.cfg").write_text("INIT Init\nNEXT Next\nINVARIANT Good\n")
     program = make_module(ORDER)
     system = System("Rows.tla", {"Python": "program:target"})
-    result = check_system(tmp_path, system, lambda _: getattr(program, target))
+    result = check_model(tmp_path, system, lambda _: getattr(program, target))
     assert result.ok is is_valid, result
 
 
@@ -542,13 +738,13 @@ def test_an_operator_without_parameters(tmp_path: Path, make_module: MakeModule)
     (tmp_path / "Rows.tla").write_text(rows)
     (tmp_path / "Rows.cfg").write_text(START + "INVARIANT Known\n")
     limit = make_module("def limit() -> int:\n    return 4\n").limit
-    result = check_system(tmp_path, System("Rows.tla", {"Valid": "target"}), lambda _: limit)
+    result = check_model(tmp_path, System("Rows.tla", {"Valid": "target"}), lambda _: limit)
     assert result == Result(True, "CHECKED (all 4 states)")
 
 
 def test_a_parameter_with_the_name_none(make_module: MakeModule) -> None:
     program = make_module("def same(none: int, none_: int) -> int:\n    return none\n")
-    assert "[none__ \\in {} |-> none__]" in generate("M", {"Same": program.same})
+    assert "[none__ \\in {} |-> none__]" in generate("M", {"Same": program.same}).text
 
 
 @pytest.mark.parametrize("keyword", ["ALIAS", "POSTCONDITION"])

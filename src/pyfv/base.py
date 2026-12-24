@@ -18,6 +18,7 @@ from pathlib import Path
 
 from pyfv.config import Case, ProgramError, System, read_cases, read_systems
 from pyfv.git import checkout, files, git, link_other_files
+from pyfv.proving import decide
 from pyfv.snapshot import MISSING, Snapshot, Tree, fingerprint
 from pyfv.tla import spec_files
 from pyfv.worker import Cases, Described, Specification, Systems, run
@@ -61,7 +62,7 @@ def compare_with_base(tree: Tree, ref: str, after: Described) -> tuple[str, list
             if missing:
                 before = f"these submodules are not available: {', '.join(missing)}"
             elif any(old):
-                before = run(base, {}, {}, tla=False, compare=True).described
+                before = run(base, {}, {}, compare=True).described
         except ProgramError as error:  # a pull request must be able to correct this
             before = str(error)
         comparisons = [
@@ -211,7 +212,7 @@ def compare_case(
     elif any(digest == MISSING for _, digest in earlier.files.values()):
         changes.append("The old model needs files that are not in the base version.")
     elif old.code == new.code:
-        changes += check_old_model(name, earlier.files, after.files, base, tree)
+        changes += check_old_model(name, earlier.files, after, base, tree)
     return Comparison(name, "MODEL CHANGED", tuple(changes), needs_approval=True)
 
 
@@ -227,7 +228,7 @@ def changed_files(before: Snapshot, after: Snapshot) -> list[str]:
 
 
 def check_old_model(
-    name: str, before: Snapshot, after: Snapshot, base: Tree, new: Tree
+    name: str, before: Snapshot, after: Specification, base: Tree, new: Tree
 ) -> list[str]:
     """Tell the reviewer if the new code still agrees with the old specification.
 
@@ -241,13 +242,13 @@ def check_old_model(
             if is_real and (source.is_symlink() or source.is_file()):
                 put(copy, Path(file), source)
         link_other_files(new.root, copy.root)
-        for module, (path, _) in after.items():
+        for module, (path, _) in after.files.items():
             if module in before and before[module][0] != path:  # it can hide the old file
                 put(copy, place(new, path), None)
         for path in ("pyproject.toml", *(path for path, _ in before.values())):
             put(copy, place(base, path), base.root / place(base, path))
         try:
-            answer = run(copy, {name: read_cases(copy.project)[name]}, {}, tla=False, compare=True)
+            answer = run(copy, {name: read_cases(copy.project)[name]}, {}, compare=True)
         except ProgramError as error:
             return [f"The new code does not run with the old specification: {error}"]
     # The program can choose its files, so look at the ones that it really uses.
@@ -256,9 +257,18 @@ def check_old_model(
         return [f"The new code does not run with the old specification: {used}"]
     if used[f"case {name}"].files != before:
         return ["The new code does not use the files of the old specification."]
-    if answer.passed:
-        return ["The new code agrees with the old specification."]
-    return ["The new code does not agree with the old specification:", *answer.output]
+    # The code can use a file of the old specification too, for example a type. If this is the
+    # file of the code itself, then the check would use the old code.
+    replaced = changed_files(after.files_of_code, used[f"case {name}"].files_of_code)
+    if after.code in replaced or used[f"case {name}"].code != after.code:
+        reason = f"The old specification contains {after.code}, the file of the code"
+        return [f"{reason}. So it cannot check the new code."]
+    condition = f", if it uses the old version of {', '.join(replaced)}" if replaced else ""
+    report = decide(answer.cases[name])
+    if report.ok:
+        return [f"The new code agrees with the old specification{condition}."]
+    text = f"The new code does not agree with the old specification{condition}:"
+    return [text, *report.lines(name)]
 
 
 def place(tree: Tree, path: str) -> Path:

@@ -43,7 +43,7 @@ def check(folder: Path, program: str, policy: str = MODEL, domain: str = DOMAIN)
     result = subprocess.run(command, cwd=folder, capture_output=True, text=True, check=False)
     assert "Traceback" not in result.stderr, result.stderr
     assert (result.returncode == 0) == ("PROVED" in result.stdout)
-    return result.stdout
+    return result.stdout + result.stderr
 
 
 def test_the_control_case(tmp_path: Path) -> None:
@@ -68,7 +68,7 @@ def test_the_code_cannot_replace_the_model(tmp_path: Path, change: str) -> None:
 def test_another_module_in_the_place_of_the_model(tmp_path: Path) -> None:
     """The check cannot run, so there is only an error message."""
     change = "import sys\nsys.modules['policy'] = sys.modules[__name__]\nmodel = code\n"
-    assert check(tmp_path, CODE + change) == ""
+    assert check(tmp_path, CODE + change).startswith("Python imports policy from ")
 
 
 PICK = "def pick(n: int) -> int:\n    return max(n, 0)\n\n"
@@ -309,7 +309,7 @@ def test_a_function_on_both_sides_is_visible(tmp_path: Path) -> None:
     output = check(tmp_path, program)
     assert "PROVED" in output and note in output
     output = check(tmp_path, "from domain import clamp as code\n")
-    assert output == "c: NOT CHECKED\n  the model uses domain.clamp, so nothing checks it\n"
+    assert "c: NOT CHECKED\n  the model uses domain.clamp, so the proof is trivial\n" in output
     assert "Not compared" not in check(tmp_path, f"{PICK.replace('pick', 'code')}")
 
 

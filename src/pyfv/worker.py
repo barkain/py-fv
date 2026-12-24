@@ -1,9 +1,9 @@
-"""Import a version of the project in a process of its own, and check or describe it there.
+"""Import a version of the project in a process of its own, and translate it there.
 
 The code of a project can change everything in its process: the search path, the environment, the
-current folder, and even the exit code. So the process that compares two versions and prints the
+current folder, the output, and even the exit code. So the process that decides and prints the
 verdict never imports the project. It starts a new process for each version, always in the same
-state, and it accepts only a complete answer.
+state, and it accepts only a complete answer. The answer contains the goals as text.
 """
 
 import json
@@ -12,18 +12,21 @@ import pickle
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, replace
+from contextlib import suppress
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from pyfv.annotations import is_record
+from pyfv.cli import program
 from pyfv.config import Case, ProgramError, System, import_program, read_cases, read_systems
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
-from pyfv.prove import Report, goals_for, prove
+from pyfv.proving import Translation, goals_for, translation_of
 from pyfv.snapshot import Snapshot, Tree, enter, file_of, shown, take
+from pyfv.solve import Problem
 from pyfv.source import load
-from pyfv.tla import ToolsError, check_system
+from pyfv.tla import Operators, operators_of
 from pyfv.translate import fresh, rules_of
 
 type Cases = dict[str, Case]
@@ -40,6 +43,7 @@ class Specification:
     files: Snapshot
     problem: str | None = None  # why py-fv cannot read the model
     code: str | None = None  # the file of the production function
+    files_of_code: Snapshot = field(default_factory=dict)  # also its types and helpers
 
 
 type Described = dict[str, Specification]
@@ -47,36 +51,35 @@ type Described = dict[str, Specification]
 
 @dataclass(frozen=True, slots=True)
 class Answer:
-    passed: bool
+    cases: dict[str, Translation]
+    systems: dict[str, Operators]
     described: Described | str  # a text says why py-fv cannot compare this version
-    output: list[str]
 
 
-def run(
-    tree: Tree, cases: Cases, systems: Systems, *, tla: bool, compare: bool, show: bool = False
-) -> Answer:
-    """Check cases and systems of a version. Show the output, or return it.
+def run(tree: Tree, cases: Cases, systems: Systems, *, compare: bool, show: bool = False) -> Answer:
+    """Translate cases and systems of a version. Show the output of the project, or hide it.
 
     `compare` also describes all cases and systems that the version registers.
     """
     tree.folder.mkdir(parents=True, exist_ok=True)
-    options = subprocess._args_from_interpreter_flags()  # type: ignore[attr-defined]
-    # Import py-fv first, because it can be a part of the checked version.
-    code = f"import sys; sys.path[:] = {sys.path!r}; from pyfv.worker import work; work()"
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         request, answer, output = (Path(directory, name) for name in ("ask", "answer", "output"))
-        request.write_bytes(pickle.dumps((tree, cases, systems, tla, compare)))
-        command = [sys.executable, *options, "-P", "-B", "-c", code, str(request), str(answer)]
+        request.write_bytes(pickle.dumps((tree, cases, systems, compare)))
+        # The worker loads py-fv from the clean path of this process, and then uses the one of
+        # the project.
+        code = program("worker", str(request), str(answer), path=sys.path)
+        command = [sys.executable, *tree.options, "-P", "-B", "-c", code]
         sys.stdout.flush()
         # A pipe would stay open if the project starts a program that continues to run.
         with output.open("wb") as file:
+            streams = sys.__stderr__ if show else file  # only py-fv writes to the standard output
             result = subprocess.run(
                 command,
                 cwd=tree.folder,
                 env=environment(),
                 stdin=None if show else subprocess.DEVNULL,
-                stdout=None if show else file,
-                stderr=None if show else file,
+                stdout=streams,
+                stderr=streams,
                 check=False,
             )
         lines = output.read_text(errors="replace").splitlines()
@@ -88,106 +91,69 @@ def run(
         content = json.loads(answer.read_text())
     if "error" in content:
         raise ProgramError(content["error"])
+    if content["cases"].keys() != cases.keys() or content["systems"].keys() != systems.keys():
+        raise ProgramError("the worker did not translate all cases and systems")
     described = content["described"]
     if not isinstance(described, str):
         described = {name: read_specification(item) for name, item in described.items()}
-    return Answer(content["passed"], described, lines)
+    return Answer(
+        {name: Translation(**with_problems(item)) for name, item in content["cases"].items()},
+        {name: Operators(**with_problems(item)) for name, item in content["systems"].items()},
+        described,
+    )
+
+
+def with_problems(content: dict[str, Any]) -> dict[str, Any]:
+    return {**content, "problems": tuple(Problem(**item) for item in content["problems"])}
 
 
 def read_specification(content: dict[str, Any]) -> Specification:
-    files = {name: (path, digest) for name, (path, digest) in content["files"].items()}
-    return Specification(files, content["problem"], content["code"])
+    files, of_code = (
+        {name: (path, digest) for name, (path, digest) in content[key].items()}
+        for key in ("files", "files_of_code")
+    )
+    return Specification(files, content["problem"], content["code"], files_of_code=of_code)
 
 
 # --- The process of the project --------------------------------------------------------------
 
 
-def work() -> None:
+def main(request: str, answer: str) -> None:
     """Do the work for `run`. The answer comes last, so it is always complete."""
-    request, answer = (Path(argument) for argument in sys.argv[1:])
     sys.argv[:] = ["pyfv"]
-    tree, cases, systems, tla, compare = pickle.loads(request.read_bytes())
+    tree, cases, systems, compare = pickle.loads(Path(request).read_bytes())
     enter(tree)
     try:
-        content = check(tree, cases, systems, tla, compare)
+        content = answer_for(tree, cases, systems, compare)
     except ProgramError as error:
         content = {"error": str(error)}
-    sys.stdout.flush()
-    part = answer.with_suffix(".part")
+    part = Path(answer).with_suffix(".part")
     part.write_text(json.dumps(content))
     part.replace(answer)
 
 
-def check(tree: Tree, cases: Cases, systems: Systems, tla: bool, compare: bool) -> dict[str, Any]:
+def answer_for(tree: Tree, cases: Cases, systems: Systems, compare: bool) -> dict[str, Any]:
     registered = read_cases(tree.project), read_systems(tree.project)
     process = os.getpid()
     import_program(tree.project, *(registered if compare else (cases, systems)))
     if os.getpid() != process:  # `os.fork` made a second process, and nobody reads its answer
         os._exit(1)
-    passed, without_value = True, list[str]()
-    for name, case in cases.items():
-        report = check_case(case)
-        show_report(name, report)
-        passed &= report.ok
-        without_value += [name] if report.depends_on_code else []
-    for name, system in systems.items():
-        if not tla:
-            print(f"{name}: NOT CHECKED (use --tla)")
-            continue
-        try:
-            result = check_system(tree.project, system, load)
-        except ToolsError as error:
-            raise ProgramError(f"Cannot check {name}: {error}") from error
-        print(f"{name}: {result.summary}")
-        for line in result.details:
-            print(f"  {line}")
-        passed &= result.ok
-    if without_value:
-        names = ", ".join(without_value)
-        raise ProgramError(f"A model must not use the function that it checks: {names}")
+    translations = {name: asdict(translate_case(case)) for name, case in cases.items()}
+    operators = {name: asdict(operators_of(system, load)) for name, system in systems.items()}
     described: dict[str, Any] | str = {}
     try:
         described = describe(tree, *registered) if compare else {}
     except RuntimeError as error:
         described = str(error)
-    return {"passed": passed, "described": described}
+    return {"cases": translations, "systems": operators, "described": described}
 
 
-def check_case(case: Case) -> Report:
+def translate_case(case: Case) -> Translation:
     try:
-        code, model = load(case.code), load(case.model)
-        report = prove(code, model, None if case.rules is None else load(case.rules))
+        rules = None if case.rules is None else load(case.rules)
+        return translation_of(load(case.code), load(case.model), rules)
     except Untranslatable as error:
-        return Report((), str(error))
-    name = f"{code.__module__}.{code.__name__}"
-    return replace(report, depends_on_code=name) if name in report.shared else report
-
-
-def show_report(name: str, report: Report) -> None:
-    if report.untranslatable:
-        print(f"{name}: NOT TRANSLATABLE\n  {report.untranslatable}")
-        return
-    if name_of_code := report.depends_on_code:
-        print(f"{name}: NOT CHECKED\n  the model uses {name_of_code}, so nothing checks it")
-        return
-    proved = len(report.checks) - len(report.failures)
-    print(f"{name}: {'PROVED' if report.ok else 'FAILED'} ({proved}/{len(report.checks)} goals)")
-    if report.shared:
-        print(f"  Not compared, because both sides use it: {', '.join(report.shared)}")
-    seen: set[tuple[str, str]] = set()
-    for item in report.failures:
-        if (item.name, item.where) in seen:
-            continue
-        seen.add((item.name, item.where))
-        place = f" [{item.where}]" if item.where else ""
-        answers = ", ".join(f"{solver}: {answer}" for solver, answer in item.answers.items())
-        print(f"  {item.status}: {item.name}{place} ({answers})")
-        if item.example:
-            print("    " + ", ".join(f"{k}={v}" for k, v in item.example.items()))
-    if any(key.startswith("total ") for c in report.failures for key in c.example):
-        print(
-            "  Note: `total` values describe an unfinished loop. Real inputs may never reach them."
-        )
+        return Translation(untranslatable=str(error))
 
 
 def describe(tree: Tree, cases: Cases, systems: Systems) -> dict[str, Any]:
@@ -203,12 +169,25 @@ def describe(tree: Tree, cases: Cases, systems: Systems) -> dict[str, Any]:
         with one_proof() as proof:
             problem = next(filter(None, map(problem_of, references)), None)
         file = file_of(tree, code_module(codes[name])) if name in codes else None
+        with one_proof() as proof_of_code:
+            if name in codes:
+                problem_of(codes[name])
         described[name] = {
+            "files_of_code": files_of_code(tree, proof_of_code.modules),
             "files": take(tree, proof.modules),
             "problem": problem,
             "code": shown(tree, file) if file else None,
         }
     return described
+
+
+def files_of_code(tree: Tree, modules: set[str]) -> Snapshot:
+    """Return the files that the proof reads for the code. The code can use any other file."""
+    found: Snapshot = {}
+    for name in modules:
+        with suppress(RuntimeError):
+            found |= take(tree, [name])
+    return found
 
 
 def problem_of(reference: str) -> str | None:

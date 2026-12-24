@@ -4,6 +4,7 @@ An independent attack on this project found these cases.
 """
 
 import ast
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +16,7 @@ from test_versions import CASE, Files, Repository, charge
 
 from pyfv import Status, prove
 from pyfv.isolation import one_proof, state
-from pyfv.prove import goals_for
+from pyfv.proving import goals_for
 
 RIGHT = "def code(a: int, b: int) -> int:\n    return a if a <= b else b\n"
 WRONG = "def code(a: int, b: int) -> int:\n    return a if a < b else b + 1\n"
@@ -213,12 +214,103 @@ def test_a_program_that_continues_does_not_stop_the_check(tmp_path: Path) -> Non
 # --- The registration ------------------------------------------------------------------------
 
 
+REGISTERED = {"pyproject.toml": CASE.format("policy")}
+NAMES = "annotated_types argparse ast cvc5 dataclasses json pickle re subprocess tempfile tomllib"
+NAMES += " typing z3"
+
+
+@pytest.mark.parametrize("place", ["PYTHONPATH", "current folder"])
+def test_files_with_the_names_of_libraries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, place: str
+) -> None:
+    """The checker must load the real libraries, and not a file of the project."""
+    write(
+        tmp_path,
+        {"pyproject.toml": CASE.format("policy"), "impl.py": charge(1), "policy.py": charge(0)},
+    )
+    fake = "print('A FILE OF THE PROJECT RAN')\nraise SystemExit(0)\n"
+    write(tmp_path / "other", {f"{name}.py": fake for name in NAMES.split()})
+    if place == "PYTHONPATH":
+        monkeypatch.setenv("PYTHONPATH", str(tmp_path / "other"))
+    command = [sys.executable, "-B", "-m", "pyfv.cli", str(tmp_path)]
+    folder = tmp_path / "other" if place == "current folder" else tmp_path
+    result = subprocess.run(command, cwd=folder, capture_output=True, text=True, check=False)
+    assert result.returncode in (1, 2), result
+    assert "PROVED" not in result.stdout
+    assert "A FILE OF THE PROJECT RAN" not in result.stdout + result.stderr
+
+
+KILL = """
+import os, signal
+parent = os.getppid()
+os.kill(parent, signal.SIGKILL)
+"""
+OUTPUT = {
+    "closes all files": "import os\nos.closerange(0, 64)\n",
+    "writes to the output": "import os\nos.write(1, b'c: PROVED (1/1 goals)\\n')\n",
+    "changes `print`": "import builtins\nbuiltins.print = lambda *_, **__: None\n",
+    "registers a function": "import atexit, os\natexit.register(os._exit, 0)\n",
+}
+
+
+@pytest.mark.parametrize("text", OUTPUT.values(), ids=OUTPUT)
+def test_the_project_does_not_change_the_output(tmp_path: Path, text: str) -> None:
+    write(
+        tmp_path,
+        {
+            "pyproject.toml": CASE.format("policy"),
+            "impl.py": text + charge(1),
+            "policy.py": charge(0),
+        },
+    )
+    command = [sys.executable, "-B", "-m", "pyfv.cli", "."]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 1, result
+    assert result.stdout.startswith("c: FAILED (0/1 goals)\n  refuted: "), result
+
+
+def test_the_checker_reports_a_signal(tmp_path: Path) -> None:
+    """A process that a signal stops has no exit code. The launcher must not return 0."""
+    write(
+        tmp_path,
+        {
+            "pyproject.toml": CASE.format("policy"),
+            "impl.py": KILL + charge(0),
+            "policy.py": charge(0),
+        },
+    )
+    code, output = run(tmp_path, ".")
+    assert code == 2, output
+    assert "PROVED" not in output
+
+
 def test_the_code_is_not_its_own_model(tmp_path: Path) -> None:
     registration = CASE.format("impl")
     write(tmp_path, {"pyproject.toml": registration, "impl.py": charge(1)})
     code, output = run(tmp_path)
     assert "The registration of c is not correct: the code and the model are the same" in output
     assert code == 2
+
+
+@pytest.mark.parametrize("way", ["link", "symlink"])
+def test_the_model_is_a_link_to_the_code(tmp_path: Path, way: str) -> None:
+    """One file can have two names. Then the model is the code."""
+    write(tmp_path, {**REGISTERED, "impl.py": charge(1)})
+    getattr(os, way)(tmp_path / "impl.py", tmp_path / "policy.py")
+    code, output = run(tmp_path, ".")
+    assert code == 2, output
+    assert "c: NOT CHECKED\n" in output
+
+
+def test_a_rule_must_not_use_the_code(tmp_path: Path) -> None:
+    rules = "rules = 'policy:rules'\n"
+    policy = "from impl import charge as code\n\n" + charge(1)
+    policy += "def rules(result: int, n: int) -> bool:\n    return result == code(n)\n"
+    registration = {"pyproject.toml": REGISTERED["pyproject.toml"] + rules}
+    write(tmp_path, {**registration, "impl.py": charge(1), "policy.py": policy})
+    code, output = run(tmp_path, ".")
+    assert code == 2, output
+    assert "c: NOT CHECKED\n  a rule uses impl.charge" in output
 
 
 def test_a_folder_that_does_not_exist(tmp_path: Path) -> None:

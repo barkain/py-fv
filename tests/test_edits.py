@@ -1,7 +1,7 @@
 """Edit the checkout code as a developer would, and check the verdict."""
 
 import pytest
-from conftest import EXAMPLES, MakeModule
+from conftest import EXAMPLES, MakeModule, prove_alone
 from models.checkout import bill, rules
 from shop.checkout import checkout
 from shop.domain import Coupon, Customer, Line
@@ -89,5 +89,5 @@ def test_model_rules_are_checked(make_module: MakeModule) -> None:
     changed = source.replace("return min(points, net // 2) if", "return net // 2 if")
     assert changed != source
     model = make_module(changed)
-    report = prove(model.bill, model.bill, model.rules)
+    report = prove_alone(model.bill, model.rules)
     assert "model rules" in {c.name for c in report.failures}

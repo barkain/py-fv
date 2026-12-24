@@ -47,6 +47,7 @@ class Tree:
     tracked: frozenset[str]  # the files in git
     search_path: tuple[str, ...]  # before the program runs, because it can change `sys.path`
     folder: Path  # the current directory
+    options: tuple[str, ...] = ()  # the options of Python, for example `-O`
     new: "Tree | None" = None  # the checked version, if this is a copy with other files
 
     def moved_to(self, root: Path, tracked: frozenset[str]) -> "Tree":

@@ -16,7 +16,7 @@ from typing import Annotated, Any, ForwardRef, Literal, TypeAliasType
 
 from annotated_types import Ge, Gt, Le, Lt
 
-from pyfv.isolation import Untranslatable, fact
+from pyfv.isolation import Untranslatable, fact, plain
 from pyfv.source import (
     Definition,
     Module,
@@ -113,19 +113,14 @@ def stored_annotations(
     """
     compute = getattr(function, "__annotate__", None)
     if compute is None:
-        annotations: dict[str, Any] = function.__annotations__
-        return annotations
-    is_own = (
-        type(compute) is FunctionType
-        and compute.__qualname__ == f"{node.name}.__annotate__"
-        and is_from_source(compute, "__annotate__", node, module)
-    )
+        return plain(function.__annotations__, dict)
+    is_own = type(compute) is FunctionType and is_from_source(compute, "__annotate__", node, module)
     if not is_own:
         raise Untranslatable(f"{node.name}: Python uses other types than the source file")
     known = [vars(function), function.__globals__, function.__builtins__, function.__kwdefaults__]
     for part in gc.get_referents(function):
-        if type(part) is dict and not any(part is other for other in known):
-            return part
+        if isinstance(part, dict) and not any(part is other for other in known):
+            return plain(part, dict)
     return None
 
 
@@ -172,10 +167,13 @@ def as_text(live: Any, module: Module) -> Any:
     kind = type(live)
     if live is int or live is bool:
         return live
-    if kind is str or kind is ForwardRef:
-        return read_type(parse(live if kind is str else live.__forward_arg__), module)
+    if kind is str:
+        return read_type(parse(live), module)
+    if kind is ForwardRef:
+        return reference_as_text(live, module)
     if kind is TypeAliasType:
-        found = member(Module(live.__module__), live.__name__, Module(live.__module__))
+        owner = Module(plain(live.__module__, str))
+        found = member(owner, plain(live.__name__, str), owner)
         if isinstance(found, Definition) and found.value is live:
             return defined_type(found)
     if kind is type:
@@ -185,19 +183,35 @@ def as_text(live: Any, module: Module) -> Any:
         item, *rest = live.__args__ or (None,)
         if len(rest) == 1 and rest[0] is ...:
             return GenericAlias(tuple, (as_text(item, module), ...))
-    if kind is type(Literal[""]) and all(type(text) is str for text in live.__args__):
+    if kind is type(Literal[""]) and all(type(t) is str for t in plain(live.__args__, tuple)):
         return live
     if kind is type(Annotated[int, 0]):
-        limits = [limit_as_text(limit, module) for limit in live.__metadata__]
+        limits = [limit_as_text(limit, module) for limit in plain(live.__metadata__, tuple)]
         return Annotated[as_text(live.__origin__, module), *limits]
     raise Untranslatable("Python stores a type that is different from the source file")
+
+
+def reference_as_text(live: Any, module: Module) -> Any:
+    """Read a text inside of another type.
+
+    `typing` can use one object for the same text in two modules. Before Python 3.14, this object
+    keeps its first meaning. So the meaning in this module is not enough.
+    """
+    text = plain(live.__forward_arg__, str)
+    tp = read_type(parse(text), module)
+    is_own = live.__forward_module__ is None
+    if getattr(live, "__forward_evaluated__", False):
+        is_own &= as_text(live.__forward_value__, module) == tp
+    if not is_own:
+        raise Untranslatable(f"Python uses {text!r} with its meaning in another module")
+    return tp
 
 
 def limit_as_text(live: Any, module: Module) -> Any:
     name = next((name for kind, name in LIMITS.items() if kind is type(live)), None)
     number = getattr(live, name) if name else None
     if type(number) is ForwardRef:  # Python 3.14: the name had no value at that time
-        number = read_number(parse(number.__forward_arg__), module)
+        number = read_number(parse(plain(number.__forward_arg__, str)), module)
     if type(number) is not int:
         raise Untranslatable(f"a limit of type {type(live).__name__} is not supported")
     return type(live)(number)

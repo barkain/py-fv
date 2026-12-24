@@ -142,6 +142,37 @@ def test_equivalent_model_change_tells_the_reviewer(project: Project) -> None:
     assert "The new code agrees with the old specification." in output
 
 
+def test_the_old_model_does_not_check_the_old_code(project: Project) -> None:
+    """The old model used the file of the code. So a copy with the old files has the old code."""
+    project.add(
+        "shop/billing.py",
+        "from typing import Annotated\nfrom annotated_types import Ge\n"
+        "type Cents = Annotated[int, Ge(0)]\n\n"
+        "def charge(price: Cents, paid: Cents) -> Cents:\n    return max(price - paid, 0)\n",
+    )
+    project.edit("models/billing.py", "from shop.domain", "from shop.billing")
+    project.git("add", "-A")
+    project.git("commit", "-qm", "one file")
+    project.edit("shop/billing.py", "max(price - paid, 0)", "max(price - paid, 0) // 2")
+    project.edit("models/billing.py", "max(price - paid, 0)", "max(price - paid, 0) // 2")
+    project.edit("models/billing.py", "from shop.billing", "from shop.domain")
+    code, output = project.check(base="HEAD")
+    assert code == 3, output
+    assert "agrees" not in output
+    reason = "The old specification contains shop/billing.py, the file of the code."
+    assert f"{reason} So it cannot check the new code." in output
+
+
+def test_the_old_model_uses_an_old_helper(project: Project) -> None:
+    """The code also uses `discount`, and the old version of this function returned 0."""
+    project.edit("shop/domain.py", "    return 0", "    return price // 2")
+    project.edit("models/billing.py", "max(price - paid, 0)", "max(price - price // 2 - paid, 0)")
+    code, output = project.check()
+    assert code == 3, output
+    condition = "if it uses the old version of shop/domain.py"
+    assert f"The new code agrees with the old specification, {condition}." in output
+
+
 def test_comment_in_the_model_passes(project: Project) -> None:
     project.edit("models/billing.py", "    return max(", "    # never negative\n    return max(")
     assert project.check()[0] == 0
@@ -298,7 +329,8 @@ def test_shared_code_outside_the_project(
     code, output = project.check(base="HEAD")
     assert code == 3, output
     assert "billing: PROVED" in output  # the code and the model use the same wrong rule
-    assert "The new code agrees with the old specification." in output
+    condition = ", if it uses the old version of ../common/prices.py."
+    assert f"The new code agrees with the old specification{condition}" in output
 
 
 def test_shared_code_outside_the_repository(
@@ -437,7 +469,8 @@ def test_a_deleted_file_that_was_first(project: Project, monkeypatch: pytest.Mon
     assert (root / "common/prices.py").exists()
     assert code == 3, output
     assert "billing: MODEL CHANGED\n  ../common/prices.py\n  common/prices.py" in output
-    assert "The new code agrees with the old specification." in output
+    condition = "if it uses the old version of ../common/prices.py, common/prices.py"
+    assert f"The new code agrees with the old specification, {condition}." in output
 
 
 CHOOSE = {
@@ -540,7 +573,8 @@ def test_an_import_hook_of_a_package_manager(
     code, output = project.check(base="HEAD")
     assert code == 3, output
     assert "billing: MODEL CHANGED\n  ../common/prices.py" in output
-    assert "The new code agrees with the old specification." in output
+    condition = "if it uses the old version of ../common/prices.py"
+    assert f"The new code agrees with the old specification, {condition}." in output
 
 
 def test_files_that_are_not_in_git(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -587,8 +621,8 @@ def test_model_that_uses_the_code_with_another_name(
         "def rules(result: Cents, price: Cents) -> bool:\n    return result <= price\n",
     )
     code, output = project.check()
-    assert "MODEL DEPENDS ON THE CODE" in output
-    assert code == 3
+    assert "billing: NOT CHECKED\n  the model uses shop.billing.charge" in output
+    assert code == 2
 
 
 def test_new_case_is_reported(project: Project) -> None:

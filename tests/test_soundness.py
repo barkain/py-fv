@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import MakeModule
+from conftest import MakeModule, prove_alone
 
 from pyfv import Status, prove
 
@@ -55,7 +55,7 @@ def f(xs: tuple[int, ...], NAME: int) -> int:
     report = prove(code, model)
 
     assert [c.status for c in report.failures] == [Status.REFUTED]
-    assert prove(model, model).ok
+    assert prove_alone(model).ok
 
 
 def test_a_constructor_inside_an_assert_is_checked(make_module: MakeModule) -> None:
@@ -63,7 +63,7 @@ def test_a_constructor_inside_an_assert_is_checked(make_module: MakeModule) -> N
     with pytest.raises(AssertionError):
         make(-1)
 
-    report = prove(make, make)
+    report = prove_alone(make)
 
     assert [c.name for c in report.failures] == ["Outer is valid: Inner is valid: self.n >= 0"]
     assert report.failures[0].status is Status.REFUTED
@@ -80,7 +80,7 @@ def test_a_valid_constructor_inside_an_assert_is_proved(
     make_module: MakeModule, source: str
 ) -> None:
     f = make_module(HEADER + INNER + source).f
-    report = prove(f, f)
+    report = prove_alone(f)
     assert report.ok, report
 
 
@@ -122,7 +122,7 @@ def test_code_with_another_meaning_is_rejected(
     make_module: MakeModule, source: str, reason: str
 ) -> None:
     f = make_module(HEADER + source).f
-    report = prove(f, f)
+    report = prove_alone(f)
     assert reason in (report.untranslatable or ""), report
 
 
@@ -199,7 +199,7 @@ def f(xs: tuple[int, ...]) -> int:
     return 1
 """
     f = make_module(HEADER + INNER + source).f
-    assert "changes the type of t" in (prove(f, f).untranslatable or "")
+    assert "changes the type of t" in (prove_alone(f).untranslatable or "")
 
 
 @pytest.mark.parametrize(
@@ -276,7 +276,7 @@ def test_python_must_run_the_code_that_is_proved(
     make_module: MakeModule, source: str, reason: str
 ) -> None:
     f = make_module(HEADER + source).f
-    report = prove(f, f)
+    report = prove_alone(f)
     assert reason in (report.untranslatable or ""), report
 
 
@@ -287,7 +287,7 @@ def test_a_plain_message_is_allowed(make_module: MakeModule, message: str) -> No
         f"    def __post_init__(self) -> None:\n        assert self.n >= 0, {message}\n"
         "def f(a: A) -> int:\n    return max(a.n, 0)\n"
     ).f
-    assert prove(f, f).ok
+    assert prove_alone(f).ok
 
 
 @pytest.mark.parametrize(("option", "proved"), [("-B", True), ("-O", False), ("-OO", False)])
@@ -326,7 +326,7 @@ def test_a_field_name_that_python_uses_is_rejected(
         HEADER + f"@dataclass(frozen=True)\nclass A:\n    {name}: int\n"
         f"def f(n: int) -> int:\n    return {call}.{name}\n"
     ).f
-    assert f"already uses the field name {name}" in (prove(f, f).untranslatable or "")
+    assert f"already uses the field name {name}" in (prove_alone(f).untranslatable or "")
 
 
 @pytest.mark.parametrize("kind", ["InitVar", "ClassVar", "KW_ONLY"])
@@ -344,7 +344,7 @@ def test_a_name_that_is_not_a_field_is_rejected(
     ).f
     with pytest.raises((AttributeError, TypeError)):
         f(1)
-    assert prove(f, f).untranslatable
+    assert prove_alone(f).untranslatable
 
 
 PLAIN = (
@@ -383,7 +383,7 @@ def test_a_normal_field_name_is_allowed(make_module: MakeModule, name: str) -> N
         f"def f(n: int) -> int:\n    return A(n).{name}\n"
     ).f
     assert f(3) == 3
-    assert prove(f, f).ok
+    assert prove_alone(f).ok
 
 
 def test_two_classes_with_one_name_use_the_right_source(make_module: MakeModule) -> None:
@@ -396,7 +396,7 @@ def test_two_classes_with_one_name_use_the_right_source(make_module: MakeModule)
         module = make_module(
             HEADER + source.replace("CHOICE", choice) + "def f(n: int) -> A:\n    return A(n)"
         )
-        accepted = prove(module.f, module.f).ok
+        accepted = prove_alone(module.f).ok
         assert not (accepted and choice == "True")
 
 
@@ -424,7 +424,7 @@ def test_equality_must_compare_the_fields(make_module: MakeModule) -> None:
     source = "@dataclass(frozen=True, eq=False)\nclass A:\n    n: int\n\n"
     module = make_module(f"{HEADER}{source}def f(n: int) -> A:\n    return A(n)\n")
     assert module.f(1) != module.f(1)
-    assert "eq=False" in (prove(module.f, module.f).untranslatable or "")
+    assert "eq=False" in (prove_alone(module.f).untranslatable or "")
 
 
 WORDS = "store select concat ite xor is_int to_int bag tuple par abs mod div match exists let _"
@@ -451,14 +451,14 @@ def test_z3_must_find_a_value_for_the_types(make_module: MakeModule) -> None:
         "        assert self.a * self.a * self.a + self.b * self.b * self.b "
         "== self.c * self.c * self.c\n\ndef f(x: A) -> int:\n    return 1\n"
     )
-    assert "cannot find a value" in (prove(module.f, module.f).untranslatable or "")
+    assert "cannot find a value" in (prove_alone(module.f).untranslatable or "")
 
 
 def test_a_rule_needs_a_parameter(make_module: MakeModule) -> None:
     module = make_module(
         "def f(n: int) -> int:\n    return n\n\ndef r() -> bool:\n    return 1 < 2\n"
     )
-    assert "needs a parameter" in (prove(module.f, module.f, module.r).untranslatable or "")
+    assert "needs a parameter" in (prove_alone(module.f, module.r).untranslatable or "")
 
 
 RULES = """
@@ -496,7 +496,7 @@ def test_the_arguments_of_a_rule_must_be_valid(
     make_module: MakeModule, rule: str, is_valid: bool
 ) -> None:
     program = make_module(f"{RULES}\ndef rule({rule}\n")
-    assert prove(program.charge, program.charge, program.rule).ok is is_valid
+    assert prove_alone(program.charge, program.rule).ok is is_valid
 
 
 ITSELF = {
@@ -521,7 +521,7 @@ class T:
 def code(t: T) -> int:
     {result}
 """)
-    reason = prove(program.code, program.code).untranslatable
+    reason = prove_alone(program.code).untranslatable
     assert reason is not None and ("itself" in reason or "recursive" in reason)
 
 

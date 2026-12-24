@@ -11,6 +11,7 @@ import gc
 import subprocess
 import sys
 from contextlib import nullcontext
+from types import FunctionType
 from typing import Any
 
 import pytest
@@ -118,6 +119,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from pyfv import config, isolation, source, tla, worker
+from pyfv.proving import decide
 
 isolation.guard = nullcontext
 project = Path(sys.argv[1])
@@ -134,10 +136,10 @@ def start(code, *_):
 sys.monitoring.use_tool_id(4, "monitor")
 sys.monitoring.register_callback(4, events.PY_START, start)
 sys.monitoring.set_events(4, events.PY_START)
-print(all(worker.check_case(case).ok for case in cases.values()))
+print(all(decide(worker.translate_case(case)).ok for case in cases.values()))
 for system in systems.values():
     operators = {name: source.load(text) for name, text in system.operators.items()}
-    print(len(tla.generate("M", operators)) > 0)
+    print(len(tla.generate("M", operators).text) > 0)
 sys.monitoring.set_events(4, 0)
 print(set(sys.modules) - modules)
 """
@@ -189,7 +191,9 @@ def test_the_guard_is_necessary_for_a_mistake_in_py_fv(
     program.Nat = program.Unused  # type: ignore[attr-defined]
     mistake = "def computed(found): return [found.value.__value__]"
     names: dict[str, Any] = {}
-    exec(compile(mistake, isolation.OWN, "exec"), names)
+    exec(mistake, names)
+    code = names["computed"].__code__
+    monkeypatch.setitem(isolation.GENERATED, id(code), code)  # so the guard trusts the mistake
     monkeypatch.setattr(annotations, "computed", names["computed"])
     report = prove(program.code, program.model)
     assert report.untranslatable is not None
@@ -237,6 +241,9 @@ def test_a_proof_needs_a_place_for_its_monitor() -> None:
         (isolation.__file__, True),
         (ast.__file__, True),
         ("<frozen importlib._bootstrap>", True),
+        ("<frozen os>", True),
+        ("<frozen program>", False),
+        (isolation.OWN, False),
         ("<string>", False),
         ("program.py", False),
         (pytest.__file__, False),
@@ -244,14 +251,61 @@ def test_a_proof_needs_a_place_for_its_monitor() -> None:
     ],
 )
 def test_only_python_and_py_fv_are_trusted(file: str, trusted: bool) -> None:
-    assert isolation.is_trusted(file) is trusted
+    assert bool(isolation.code_of(file)) is trusted
+
+
+class Evil(str):
+    """A text with methods of the project."""
+
+    def __eq__(self, other: object) -> bool:
+        print("PROJECT CODE RAN")
+        return True
+
+    __hash__ = str.__hash__
+
+
+NAMES = [ast.__file__, isolation.__file__, "<frozen os>", isolation.OWN, "<string>"]
+
+
+@pytest.mark.parametrize("file", NAMES)
+@pytest.mark.parametrize("name", ["namedtuple_Pair", "dataclasses", "pyfv.isolation"])
+def test_a_name_does_not_make_code_trusted(
+    capsys: pytest.CaptureFixture[str], file: str, name: str
+) -> None:
+    """The project can choose the names of its files, functions and modules."""
+    source = "def __create_fn__() -> None:\n    print('PROJECT CODE RAN')\n"
+    names: dict[str, Any] = {"__name__": name, "__file__": isolation.__file__}
+    exec(compile(source, file, "exec"), names)
+    with pytest.raises(Untranslatable, match="the proof would run __create_fn__"), one_proof():
+        names["__create_fn__"]()
+    assert "PROJECT CODE RAN" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("part", ["co_filename", "co_name", "co_qualname", "co_consts"])
+def test_the_guard_does_not_compare_an_unknown_type(
+    capsys: pytest.CaptureFixture[str], part: str
+) -> None:
+    """A comparison of two code objects also compares their parts."""
+
+    def program() -> str:
+        return "text"
+
+    code = program.__code__
+    value = Evil(getattr(code, part)) if part != "co_consts" else (Evil("text"),)
+    changes: dict[str, Any] = {part: value}
+    changed = FunctionType(code.replace(**changes), globals())
+    with pytest.raises(Untranslatable, match="the proof would run"), one_proof():
+        changed()
+    assert "PROJECT CODE RAN" not in capsys.readouterr().out
 
 
 def test_the_guard_does_not_confuse_code_objects() -> None:
     """The guard remembers trusted code by its number, so it must keep each object alive."""
-    with one_proof():
+    with one_proof() as proof:
         for number in range(200):
-            exec(compile(f"x = {number}", isolation.OWN, "exec"), {})
+            proof.compiled = [compile(f"x = {number}", isolation.OWN, "exec")]
+            exec(proof.compiled[0], {})
+            proof.compiled.clear()
         others = [compile(f"x = {number}", "program.py", "exec") for number in range(200)]
     for other in others:
         with pytest.raises(Untranslatable), one_proof():

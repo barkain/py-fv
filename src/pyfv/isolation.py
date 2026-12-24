@@ -5,13 +5,14 @@ layers protect this rule:
 
 - No part of py-fv calls such code. For example, it never evaluates a lazy type alias.
 - `one_proof` enforces it. Python reports the start of each function to `sys.monitoring`, and
-  py-fv stops each one that does not belong to itself, to its libraries or to Python.
+  py-fv stops each one that does not come from itself, from its libraries or from Python.
 
 The tests check each layer without the other one.
 """
 
 import ast
 import ctypes
+import dataclasses
 import gc
 import sys
 import sysconfig
@@ -20,10 +21,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cache, wraps
+from importlib.machinery import FrozenImporter, SourceFileLoader
 from importlib.util import find_spec
 from pathlib import Path
 from threading import RLock, get_ident
-from types import CodeType
+from types import CodeType, EllipsisType, FrameType, FunctionType, ModuleType
 from typing import Any
 
 import z3
@@ -44,6 +46,11 @@ LIBRARY_FILES = {
     if place
 }
 PACKAGES = {"site-packages", "dist-packages"}
+FROZEN = {  # the name in the file of the code -> the name of the module
+    "importlib._bootstrap": "_frozen_importlib",
+    "importlib._bootstrap_external": "_frozen_importlib_external",
+}
+GENERATED: dict[int, CodeType] = {}  # see `find_generated`
 
 # An import during a proof would run the import hooks of other packages, so load the module that
 # `ast` needs since Python 3.14 now.
@@ -64,6 +71,7 @@ class Proof:
     # function, id of the object -> object, result
     facts: dict[tuple[str, int], tuple[Any, Any]] = field(default_factory=dict)
     modules: set[str] = field(default_factory=set)  # each module whose text py-fv has read
+    compiled: list[CodeType] = field(default_factory=list)  # code that py-fv makes itself
     makes_class: bool = False  # `dataclass` compiles the methods of a new class
     # z3 cannot use one state in two threads, so no two proofs share a state.
     state: z3.Context = field(default_factory=lambda: new_state())
@@ -108,6 +116,17 @@ def state() -> z3.Context:
     return proof.state
 
 
+def plain[T](value: Any, kind: type[T]) -> T:
+    """Return a value of exactly this type. A type of the project can have its own methods."""
+    if type(value) is not kind:
+        raise Untranslatable(
+            f"Python uses a {type(value).__name__} in the place of a {kind.__name__}"
+        )
+    if isinstance(value, dict) and not all(type(key) is str for key in value):
+        raise Untranslatable("Python uses a name that is not a plain text")
+    return value
+
+
 def fact[T](function: Callable[[Any], T]) -> Callable[[Any], T]:
     """Compute the result only one time in each proof. This does not call `hash` of the object."""
 
@@ -150,12 +169,13 @@ def guard(proof: Proof) -> Iterator[None]:
     def start(code: CodeType, *_: object) -> None:
         if id(code) in known or get_ident() != thread:
             return
-        if is_trusted(code.co_filename):
+        if is_known(code, sys._getframe(1), proof):
             known[id(code)] = code
-        elif not is_generated(code, sys._getframe(1).f_globals, proof):
-            place = f"{code.co_filename}:{code.co_firstlineno}"
-            stopped.append(Untranslatable(f"the proof would run {code.co_qualname} from {place}"))
-            raise stopped[-1]
+            return
+        names = (code.co_qualname, code.co_filename)
+        name, file = (text if type(text) is str else "?" for text in names)
+        stopped.append(Untranslatable(f"the proof would run {name} from {file}"))
+        raise stopped[-1]
 
     tool = next((number for number in range(6) if not sys.monitoring.get_tool(number)), None)
     if tool is None:
@@ -194,11 +214,63 @@ def guard(proof: Proof) -> Iterator[None]:
         raise stopped[0]
 
 
+def is_known(code: CodeType, frame: FrameType, proof: Proof) -> bool:
+    """Return True for code of Python, py-fv and its libraries.
+
+    A name proves nothing, because the project chooses the names of its files and modules. So look
+    for the code itself: in the trusted file, or in a class that Python made for such a file.
+    """
+    if any(code is own for own in proof.compiled):
+        return True
+    if not is_plain(code):
+        return False
+    file = code.co_filename
+    if file != "<string>":
+        return code in code_of(file)
+    caller = frame.f_back
+    if proof.makes_class and caller and caller.f_code in code_of(dataclasses.__file__):
+        return True  # `dataclass` compiles the methods of the class that py-fv makes again
+    return id(code) in GENERATED
+
+
+def is_plain(code: CodeType) -> bool:
+    """Return True if a comparison of this code runs no code of the project."""
+    names = (code.co_filename, code.co_name, code.co_qualname)
+    return all(type(name) is str for name in names) and all(map(is_constant, code.co_consts))
+
+
+def is_constant(value: Any) -> bool:
+    if type(value) is CodeType:
+        return is_plain(value)
+    if type(value) in (tuple, frozenset, slice):
+        parts = (value.start, value.stop, value.step) if type(value) is slice else value
+        return all(map(is_constant, parts))
+    return value is None or type(value) in (bool, int, float, complex, str, bytes, EllipsisType)
+
+
+def all_code(code: CodeType) -> Iterator[CodeType]:
+    yield code
+    for constant in code.co_consts:
+        if type(constant) is CodeType:
+            yield from all_code(constant)
+
+
+@cache
+def code_of(file: str) -> frozenset[CodeType]:
+    """Return all the code of a trusted file. All other files have no such code."""
+    found: Any = None
+    if file.startswith("<frozen ") and file.endswith(">"):
+        name = file.removeprefix("<frozen ").removesuffix(">")
+        name = FROZEN.get(name, name)
+        found = FrozenImporter.get_code(name) if FrozenImporter.find_spec(name) else None
+    elif is_trusted(file) and Path(file).is_file():
+        found = SourceFileLoader("<py-fv>", file).get_code("<py-fv>")
+    return frozenset(all_code(found) if found else ())
+
+
 @cache
 def is_trusted(file: str) -> bool:
     """Return True for the files of Python, py-fv and its libraries."""
-    if file.startswith("<"):
-        return file.startswith("<frozen ") or file == OWN
     path = Path(file).resolve()
     if any(path.is_relative_to(folder) for folder in LIBRARY_FILES):
         return True
@@ -208,13 +280,19 @@ def is_trusted(file: str) -> bool:
     )
 
 
-def is_generated(code: CodeType, names: dict[str, Any], proof: Proof) -> bool:
-    """Return True for code without a file that Python makes for a trusted module."""
-    if code.co_filename != "<string>":
-        return False
-    file, name = names.get("__file__"), names.get("__name__")
-    if type(file) is str and is_trusted(file):
-        return True  # for example `__init__` of a dataclass in py-fv
-    if type(name) is str and name.startswith("namedtuple_"):
-        return True
-    return proof.makes_class and code.co_name in ("<module>", "__create_fn__")
+def find_generated() -> None:
+    """Remember the methods without a file in the classes of trusted modules.
+
+    For example, `dataclass` and `namedtuple` make them. py-fv calls this during its own import,
+    because a program can later put its classes into these modules.
+    """
+    for module in [m for m in sys.modules.values() if type(m) is ModuleType]:
+        file = module.__dict__.get("__file__")
+        if type(file) is not str or not is_trusted(file):
+            continue
+        for cls in [value for value in module.__dict__.values() if type(value) is type]:
+            for part in vars(cls).values():
+                method = part.__func__ if type(part) is staticmethod else part  # `__new__`
+                method = getattr(method, "__wrapped__", method)  # `__repr__` of a dataclass
+                if type(method) is FunctionType and method.__code__.co_filename == "<string>":
+                    GENERATED[id(method.__code__)] = method.__code__

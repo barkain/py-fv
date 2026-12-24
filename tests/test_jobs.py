@@ -1,7 +1,7 @@
 """Edit the job state machine as a developer would, and check the verdict."""
 
 import pytest
-from conftest import EXAMPLES, MakeModule
+from conftest import EXAMPLES, MakeModule, prove_alone
 from jobs.domain import Event, Job
 from jobs.machine import step
 from models import job as model
@@ -55,7 +55,7 @@ def test_wrong_edit_is_refuted(make_module: MakeModule, old: str, new: str, clai
 )
 def test_rules_find_a_wrong_model(make_module: MakeModule, old: str, new: str) -> None:
     wrong = make_module(edit(MODEL, old, new))
-    report = prove(wrong.step, wrong.step, wrong.rules)
+    report = prove_alone(wrong.step, wrong.rules)
     assert [c.name for c in report.failures] == ["model rules"]
 
 
