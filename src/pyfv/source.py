@@ -146,6 +146,8 @@ def class_asserts(cls: type) -> tuple[ast.expr, ...]:
         word = part.id if isinstance(part, ast.Name) else getattr(part, "attr", "")
         if word.startswith("__"):
             raise reject(part, cls, "Python renames a private name inside a class")
+    if len(methods) > 1:
+        raise reject(methods[0], cls, "Python uses only the last definition of __post_init__")
     if contents(cls) != contents(create_again(node, tree, names)):
         raise Untranslatable(f"{name}: Python uses a different class than its source file")
     for method in methods:

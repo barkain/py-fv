@@ -220,14 +220,19 @@ def check_rows(folder: Path, make_module: MakeModule, settings: str, rows: str =
     ("settings", "reason"),
     [
         (START + "\\* INVARIANT NotTwo\n", "no INVARIANT"),
-        (START + "(* INVARIANT NotTwo *)\n", "plain text"),
-        (START + "(* (* a *) INVARIANT NotTwo *)\n", "plain text"),
-        (START + "\\* a\x0cINVARIANT NotTwo\n", "plain text"),
-        (START + "\\* a\rINVARIANT NotTwo\n", "plain text"),
+        (START + "(* INVARIANT NotTwo *)\n", "names, values"),
+        (START + "(* (* a *) INVARIANT NotTwo *)\n", "names, values"),
+        (START + "\\* a\x0cINVARIANT NotTwo\n", "names, values"),
+        (START + "\\* a\rINVARIANT NotTwo\n", "names, values"),
         ("INVARIANT\n" + START, "no INVARIANT"),
         ("PROPERTIES INVARIANTS\n" + START, "no INVARIANT"),
         (START.replace('"a"', '"INVARIANT NotTwo"'), "no INVARIANT"),
         (START.replace('"a"', '"a\\" INVARIANT NotTwo"'), "no INVARIANT"),
+        (START.replace('"a"', '"INVARIANT NotTwo \\\\*"'), "no INVARIANT"),
+        (START.replace('"a"', '"\\\\"') + "\\* INVARIANT NotTwo\n", "no INVARIANT"),
+        (START.replace('"a"', '"a') + "INVARIANT NotTwo\n", "names, values"),
+        (START.replace('"a"', '"a\\\\*" Valid <- Any') + "INVARIANT Known\n", "replaces Valid"),
+        (START + "INVARIANT Known\nCONSTANT NotTwo <-[Rows] Any\n", "names, values"),
         (START + "INVARIANT Known\nCONSTANT Valid <- Any\n", "replaces Valid"),
         (START + "INVARIANT Known\nCONSTANTS Valid<-Any\n", "replaces Valid"),
     ],
@@ -243,7 +248,52 @@ def test_a_run_that_checks_nothing_fails(
 def test_a_specification_must_use_the_python_model(tmp_path: Path, make_module: MakeModule) -> None:
     alone = ROWS.replace(", RowsPython", "").replace("Valid(r)", "r.n = 1")
     result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", alone)
-    assert result.details == ("the specification does not use the module RowsPython",)
+    assert not result.ok
+    assert result.details == ("the checked formulas do not use Valid from EXTENDS RowsPython",)
+
+
+@pytest.mark.parametrize(
+    ("changes", "settings", "is_used"),
+    [
+        ({"Known == row.n < 9": "Known == LET ok == Valid(row) IN ok"}, "", True),
+        ({"Known == row.n < 9": "Known == LET ok == Valid(row) IN row.n < 9"}, "", False),
+        ({"Any(": "ASSUME Valid([n |-> 1])\nAny("}, "", False),
+        ({"Any(": "Unused == Valid(row)\nAny("}, "", False),
+        ({"Any(": "Always == [](Valid(row))\nAny("}, "PROPERTY Always\n", True),
+        ({"Any(": "IsValid(r) == Valid(r)\nStart == {r \\in {row} : IsValid(r)}\nAny("}, "", False),
+        ({"Known ==": "IsValid(r) == Valid(r)\nKnown == IsValid(row) /\\"}, "", True),
+        (
+            {"Known ==": "IsValid(r) == Valid(r)\nKnown == IsValid(row) /\\"},
+            "CONSTANT IsValid <- Any\n",
+            False,
+        ),
+        (
+            {"CONSTANT Text": "CONSTANTS Text, Rule(_)", "Known ==": "Known == Rule(row) /\\"},
+            "CONSTANT Rule <- Valid\n",
+            True,
+        ),
+        (
+            {"CONSTANT Text": "CONSTANTS Text, Rule(_)", "Known ==": "Known == Rule(row) /\\"},
+            "CONSTANT Rule <- Any\n",
+            False,
+        ),
+    ],
+)
+def test_the_checked_formulas_must_use_the_python_model(
+    tmp_path: Path,
+    make_module: MakeModule,
+    changes: dict[str, str],
+    settings: str,
+    is_used: bool,
+) -> None:
+    rows = ROWS.replace("[n: 0..3] : Valid(r)", "[n: 1..3] : TRUE")
+    for old, new in changes.items():
+        assert rows.count(old) == 1
+        rows = rows.replace(old, new)
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n" + settings, rows)
+    assert result.ok == is_used, result
+    if not is_used:
+        assert "do not use Valid" in result.details[0]
 
 
 def test_a_limit_is_a_part_of_the_result(tmp_path: Path, make_module: MakeModule) -> None:

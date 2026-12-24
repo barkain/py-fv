@@ -357,6 +357,90 @@ def test_data_that_a_type_reads(project: Project) -> None:
     assert "billing: MODEL CHANGED\n  limits.json" in output
 
 
+HEAD = """
+import mmap
+import os
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Annotated
+from annotated_types import Ge
+
+FILE = Path(__file__).parents[1] / "data" / "0"
+"""
+
+READ = {
+    "flags": "FD = os.open(FILE, os.O_RDWR)\nLIMIT = int(os.read(FD, 9))\n",
+    "thread": "with ThreadPoolExecutor(1) as pool:\n"
+    "    LIMIT = int(pool.submit(FILE.read_text).result())\n",
+    "names": "LIMIT = int(next(FILE.parent.iterdir()).name)\n",
+    "program": "LIMIT = int(subprocess.check_output(['cat', FILE]))\n",
+}
+
+
+def use_data(project: Project, source: str) -> None:
+    """Read the limit of a type from a file."""
+    project.add("data/0", "0")
+    project.add("shop/limits.py", source)
+    for name in ("shop", "models"):
+        project.add(
+            f"{name}/billing.py",
+            "from shop.limits import Types\n\n"
+            "def charge(price: Types.Cents) -> int:\n    return price\n",
+        )
+    case = FILES["pyproject.toml"].partition("[tool.pyfv.systems")[0]
+    project.add("pyproject.toml", case.replace('rules = "models.billing:rules"\n', ""))
+    project.git("add", "-A")
+    project.git("commit", "-qm", "data")
+
+
+ALIAS = "class Types:\n    type Cents = Annotated[int, Ge(LIMIT)]\n"
+
+
+@pytest.mark.parametrize("way", ["flags", "thread", "names"])
+def test_other_ways_to_read_data(project: Project, way: str) -> None:
+    use_data(project, HEAD + READ[way] + ALIAS)
+    assert project.check(base="HEAD")[0] == 0
+    (project.path / "data/0").rename(project.path / "data/7")
+    if way != "names":
+        project.add("data/0", "7")
+    code, output = project.check(base="HEAD")
+    assert code == 3, output
+    assert "billing: MODEL CHANGED\n  data" in output
+
+
+def test_data_that_a_type_in_a_class_reads(project: Project) -> None:
+    use_data(project, HEAD + ALIAS.replace("LIMIT", "int(FILE.read_text())"))
+    assert project.check(base="HEAD")[0] == 0
+    project.add("data/0", "7")
+    code, output = project.check(base="HEAD")
+    assert code == 3, output
+    assert "billing: MODEL CHANGED\n  data/0" in output
+
+
+def test_a_model_that_starts_a_program(project: Project) -> None:
+    use_data(project, HEAD + READ["program"] + ALIAS)
+    code, output = project.check(base="HEAD")
+    assert code == 2, output
+    assert "a model uses subprocess.Popen" in output
+
+
+def test_data_outside_the_repository(project: Project, tmp_path: Path) -> None:
+    outside = tmp_path / "limit"
+    outside.write_text("0")
+    source = HEAD + READ["flags"] + ALIAS
+    file = 'Path(__file__).parents[1] / "data" / "0"'
+    use_data(project, source.replace(file, f"Path({str(outside)!r})"))
+    code, output = project.check(base="HEAD")
+    assert code == 2, output
+    assert f"is not in this git repository: {outside}" in output
+    # A pull request can correct this, but a person must approve it.
+    project.add("shop/limits.py", source)
+    code, output = project.check(base="HEAD")
+    assert code == 3, output
+    assert "MODEL CHANGED" in output
+
+
 def test_model_that_uses_the_code_with_another_name(
     project: Project, monkeypatch: pytest.MonkeyPatch
 ) -> None:

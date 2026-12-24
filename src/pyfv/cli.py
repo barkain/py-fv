@@ -1,13 +1,11 @@
 """Command line: check every case and system that `pyproject.toml` registers."""
 
 import argparse
-import importlib
 import sys
 from pathlib import Path
-from typing import Any
 
 from pyfv.base import BaseError, compare_with_base
-from pyfv.config import read_cases, read_systems, unknown_tables
+from pyfv.config import load, read_cases, read_systems, unknown_tables
 from pyfv.prove import Report, prove
 from pyfv.tla import ToolsError, check_system
 
@@ -25,11 +23,6 @@ def hidden_modules(project: Path) -> list[str]:
     names = {name.partition(".")[0] for name in sys.modules}
     files = [f"{name}{end}" for name in names for end in (".py", "/__init__.py")]
     return sorted(file for file in files if (project / file).exists())
-
-
-def load(reference: str) -> Any:
-    module, _, name = reference.partition(":")
-    return getattr(importlib.import_module(module), name)
 
 
 def show(name: str, report: Report) -> None:

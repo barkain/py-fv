@@ -15,9 +15,9 @@ import tempfile
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from itertools import pairwise
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 import z3
 
@@ -82,6 +82,21 @@ KEYWORDS = frozenset(
         "TYPE_CONSTRAINT",
         "VIEW",
     ]
+)
+
+
+CHECKS = ("INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES")
+
+# The sections whose formulas TLC evaluates for the states of a system.
+ACTIVE = (
+    *CHECKS,
+    "SPECIFICATION",
+    "INIT",
+    "NEXT",
+    "CONSTRAINT",
+    "CONSTRAINTS",
+    "ACTION_CONSTRAINT",
+    "ACTION_CONSTRAINTS",
 )
 
 
@@ -198,36 +213,87 @@ def tlc(module: str, folder: Path) -> list[str]:
     TLC writes its standard modules to the temporary folder of Java. With a shared folder, two
     TLC processes can disturb each other.
     """
+    return [*java(folder), "tlc2.TLC", module]
+
+
+def java(folder: Path) -> list[str]:
     options = ["-XX:+UseParallelGC", f"-Djava.io.tmpdir={folder}"]
-    return ["java", *options, "-cp", str(tools()), "tlc2.TLC", module]
+    return ["java", *options, "-cp", str(tools())]
 
 
-def sections(settings: str) -> dict[str, list[str]]:
-    """Return the words in each section of a .cfg file, without the comments."""
+def read_words(settings: str) -> list[str]:
+    """Return the words of a .cfg file, without the comments. A text in quotes is one word."""
+    words = re.findall(r'\\\*[^\n]*|\(\*|"(?:\\.|[^"\\\n])*"|<-|\w+|\S', settings)
+    return [word for word in words if not word.startswith("\\*")]
+
+
+def sections(words: list[str]) -> dict[str, list[str]]:
     found: dict[str, list[str]] = {}
-    words: list[str] = []
-    for line in settings.split("\n"):
-        for word in re.findall(r'"(?:\\.|[^"\\])*"|<-|\w+|\S', line.split("\\*")[0]):
-            if word in KEYWORDS:
-                words = found.setdefault(word, [])
-            else:
-                words.append(word)
+    section: list[str] = []
+    for word in words:
+        if word in KEYWORDS:
+            section = found.setdefault(word, [])
+        else:
+            section.append(word)
     return found
+
+
+def replacements(words: list[str]) -> dict[str, str | None]:
+    """Return the names that a .cfg file replaces by an operator, or by a value (None)."""
+    signs = [i for i, word in enumerate(words) if word in ("<-", "=") and 0 < i < len(words) - 1]
+    return {words[i - 1]: words[i + 1] if words[i] == "<-" else None for i in signs}
 
 
 def settings_error(settings: str, operators: Iterable[str]) -> str | None:
     """Return the reason why a run with this .cfg file would not check the Python model."""
-    if "(*" in settings or not all(c in "\n\t" or c.isprintable() for c in settings):
-        return r"the .cfg file can contain only plain text and `\*` comments"
-    found = sections(settings)
-    checks = ("INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES")
-    if not any(found.get(keyword) for keyword in checks):
+    words = read_words(settings)
+    is_plain = all(c in "\n\t" or c.isprintable() for c in settings)
+    if not is_plain or not {"(*", '"', "["}.isdisjoint(words):
+        return r"the .cfg file can contain only names, values and `\*` comments"
+    if not any(sections(words).get(keyword) for keyword in CHECKS):
         return "the .cfg file has no INVARIANT and no PROPERTY"
-    for keyword in ("CONSTANT", "CONSTANTS"):
-        for name, sign in pairwise(found.get(keyword, [])):
-            if name in operators and sign in ("<-", "="):
-                return f"the .cfg file replaces {name}, which comes from the Python model"
+    if replaced := sorted(replacements(words).keys() & set(operators)):
+        return f"the .cfg file replaces {replaced[0]}, which comes from the Python model"
     return None
+
+
+def used_names(folder: Path, spec: str, words: list[str], module: str) -> set[str]:
+    """Return the operators of a module that the checked formulas use.
+
+    Follow the definitions from the names in the .cfg file. SANY, the parser of TLC, exports the
+    parsed specification, where each definition has a number.
+    """
+    command = [*java(folder), "tla2sany.xml.XMLExporter", "-o", f"{spec}.tla"]
+    run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=TIMEOUT_S)
+    numbers: dict[str, set[str]] = {}
+    uses: dict[str, set[str]] = {}
+    generated: dict[str, str] = {}
+    for entry in ElementTree.fromstring(run.stdout).iterfind("context/entry"):
+        number, definition = entry.findtext("UID", ""), entry[1]
+        name = definition.findtext("uniquename", "")
+        numbers.setdefault(name, set()).add(number)
+        uses[number] = references(definition)
+        if definition.findtext("location/filename") == module:
+            generated[number] = name
+
+    for name, other in replacements(words).items():
+        for number in numbers.get(name, ()):
+            uses[number] = numbers.get(other, set()) if other else set()
+    found: set[str] = set()
+    active = [name for keyword in ACTIVE for name in sections(words).get(keyword, [])]
+    new = {number for name in active for number in numbers.get(name, ())}
+    while new:
+        found |= new
+        new = {other for number in new for other in uses.get(number, ())} - found
+    return {generated[number] for number in found & generated.keys()}
+
+
+def references(element: ElementTree.Element) -> set[str]:
+    """Return the numbers in a definition. A local definition counts only where it is used."""
+    if element.tag == "opDefs":
+        return set()
+    own = {element.findtext("UID", "")} if element.tag.endswith("Ref") else set()
+    return own.union(*(references(child) for child in element))
 
 
 def check_system(project: Path, system: System, load: Callable[[str], Any]) -> Result:
@@ -253,6 +319,9 @@ def check_system(project: Path, system: System, load: Callable[[str], Any]) -> R
         for file in spec_files(project, system):
             shutil.copy(file, directory)
         Path(directory, f"{module}.tla").write_text(text)
+        # Give TLC exactly the words that py-fv read, so both see the same settings.
+        words = read_words(settings)
+        Path(directory, f"{spec.stem}.cfg").write_text("\n".join(words))
         try:
             run = subprocess.run(
                 tlc(spec.stem, Path(directory)),
@@ -263,10 +332,13 @@ def check_system(project: Path, system: System, load: Callable[[str], Any]) -> R
             )
         except subprocess.TimeoutExpired:
             return Result(False, "OPEN", (f"TLC did not finish in {TIMEOUT_S} seconds",))
-    limits = [k for k in sections(settings) if "CONSTRAINT" in k or k in ("SYMMETRY", "VIEW")]
-    result = read_output(run.returncode, run.stdout, limits)
-    if result.ok and not re.search(rf"^Parsing file .*\b{module}\.tla$", run.stdout, re.MULTILINE):
-        return Result(False, "FAILED", (f"the specification does not use the module {module}",))
+        limits = [k for k in sections(words) if "CONSTRAINT" in k or k in ("SYMMETRY", "VIEW")]
+        result = read_output(run.returncode, run.stdout, limits)
+        if result.ok:
+            used = used_names(Path(directory), spec.stem, words, module)
+            if unused := ", ".join(sorted(system.operators.keys() - used)):
+                reason = f"the checked formulas do not use {unused} from EXTENDS {module}"
+                return Result(False, "FAILED", (reason,))
     return result
 
 

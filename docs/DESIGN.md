@@ -176,7 +176,7 @@ There are two situations:
 
 A changed specification always needs approval, even if the new code agrees with the old model. The reason is that this second proof uses the old types and helpers, so it is not a proof about the exact new code.
 
-The checker finds the files by importing the modules in a separate process. It therefore also notices a new file that hides an old one. A model that imports the production code is reported, because the two are then not independent.
+The checker finds the files in a separate process, which loads and translates the model as the proof does. It records every file that Python opens. It therefore also notices a new file that hides an old one. A model that imports the production code is reported, because the two are then not independent.
 
 ### 6.1 Concurrency
 
@@ -192,8 +192,11 @@ So the production code equals the model, and TLC examines the same model in the 
 A run without errors is not enough for the verdict `CHECKED`. py-fv also requires all of these:
 
 - The `.cfg` file has an invariant or a property. It can contain only `\*` comments.
-- The specification uses the generated module, and the `.cfg` file does not replace a generated operator.
+- The checked formulas use every generated operator. py-fv follows the definitions from the names in the `.cfg` file. It uses the parsed specification from SANY, the parser of TLC. The specification must load the module with `EXTENDS`.
+- The `.cfg` file does not replace a generated operator.
 - TLC finds at least one state.
+
+TLC gets exactly the words that py-fv read from the `.cfg` file, without the comments. So both see the same settings.
 
 If the `.cfg` file limits the states, for example with `CONSTRAINT`, the output shows it.
 

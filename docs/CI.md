@@ -78,7 +78,7 @@ The **specification** of a case has these parts:
 - The registration in `pyproject.toml`.
 - The files of the model and the rules.
 - All files of the git repository that these files import. This includes the shared types, because a proof assumes them.
-- All files of the git repository that these files read during the import, for example a JSON file with limits.
+- All files of the git repository that the model or its types read, for example a JSON file with limits.
 
 Comments and formatting are not a change.
 
@@ -101,9 +101,15 @@ If py-fv cannot compare a file, the exit code is 2:
 | Message | Correction |
 | --- | --- |
 | `the package X is installed as a copy` | Install the package as editable. With uv, use a workspace, or add `editable = true` to the source. |
-| `X is not in this git repository` | Install the package from a lock file, or move it into the repository. |
+| `X is not in this git repository` | Move the file into the repository. If it is a package, you can also install it from a lock file. |
+| `a model uses X, so py-fv cannot compare its result` | The model starts a program, or opens a connection or a database. Use a file in the repository instead. |
 
-If the folder of the shared code moves, py-fv reports `MODEL CHANGED`. py-fv does not compare installed packages. The lock file protects their versions.
+If the folder of the shared code moves, py-fv reports `MODEL CHANGED`.
+
+py-fv does not compare these parts:
+
+- Installed packages. The lock file protects their versions.
+- Environment variables and the time. Do not use them in a model.
 
 ### The old model
 

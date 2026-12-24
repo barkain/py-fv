@@ -1,5 +1,6 @@
 """Read the registered cases and systems from `pyproject.toml`."""
 
+import importlib
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,10 +22,6 @@ class Case:
     def code_module(self) -> str:
         return self.code.partition(":")[0]
 
-    @property
-    def spec_modules(self) -> list[str]:
-        return sorted({ref.partition(":")[0] for ref in (self.model, self.rules) if ref})
-
 
 @dataclass(frozen=True, slots=True)
 class System:
@@ -33,9 +30,10 @@ class System:
     spec: str
     operators: dict[str, str]
 
-    @property
-    def modules(self) -> list[str]:
-        return sorted({ref.partition(":")[0] for ref in self.operators.values()})
+
+def load(reference: str) -> Any:
+    module, _, name = reference.partition(":")
+    return getattr(importlib.import_module(module), name)
 
 
 def read_settings(project: Path, kind: str) -> dict[str, Any]:

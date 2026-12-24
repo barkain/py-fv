@@ -47,8 +47,11 @@ def compare_with_base(project: Path, ref: str) -> tuple[str, list[Comparison]]:
     new_tree = Tree(root, project, tracked, tuple(sys.path), Path.cwd(), root)
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         archive = git(root, "archive", "--format=tar", commit)
-        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-            tar.extractall(directory, filter="data")
+        try:
+            with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+                tar.extractall(directory, filter="data")
+        except tarfile.TarError as error:
+            raise BaseError(f"cannot copy the base version: {error}") from error
         tracked = names(git(root, "ls-tree", "-r", "-z", "--name-only", commit))
         base = base_tree(new_tree, Path(directory).resolve(), tracked)
         old, new = read_cases(base.project), read_cases(project)
@@ -98,11 +101,12 @@ def system_files(tree: Tree, system: System) -> Snapshot:
         str(file.relative_to(tree.project, walk_up=True)): fingerprint(file)
         for file in spec_files(tree.project, system)
     }
-    return take(tree, system.modules) | {name: (name, digest) for name, digest in files.items()}
+    operators = take(tree, [(reference, None) for reference in system.operators.values()])
+    return operators | {name: (name, digest) for name, digest in files.items()}
 
 
 def compare_case(name: str, old: Case | None, new: Case, base: Tree, tree: Tree) -> Comparison:
-    after, code = take(tree, new.spec_modules), take(tree, [new.code_module])
+    after, code = take(tree, [(new.model, new.rules)]), take(tree, [(new.code, None)])
     # Compare the paths too, because one file can have two module names.
     paths = {path for path, _ in after.values()}
     if new.code_module in after or code.get(new.code_module, ("",))[0] in paths:
@@ -111,7 +115,7 @@ def compare_case(name: str, old: Case | None, new: Case, base: Tree, tree: Tree)
     if old is None:
         return Comparison(name, "NEW CASE", ("review the model and its types",))
 
-    before = take(base, old.spec_modules)
+    before = take(base, [(old.model, old.rules)])
     changes = [f"registration: {k}" for k in ("code", "model", "rules") if old[k] != new[k]]
     changes += changed_files(before, after)
     if not changes:
