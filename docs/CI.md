@@ -92,6 +92,7 @@ Comments and formatting are not a change. An `import` that the model does not us
 | `CHANGED IN ANOTHER PROJECT` | Your project has a new case or system. At the same time, another project removed one, or registered it in a different way. Compare the old and the new models. | Yes |
 | `PROJECT NOT COMPARED` | The base registration of another project is not correct, and this registration changed. So its old cases are not known. | Yes |
 | `MODEL NOT COMPARED` | The base version does not run here, for example because the change removes a package or a git submodule. So its meaning is not known. | Yes |
+| `MODEL NOT COMPARED`, with the path of an installed package | Python uses the model or the rules from this package, and not from the repository. So git does not show a change of them. | Yes. Put the model into the repository, or install it as editable. |
 | `MODEL DEPENDS ON THE CODE` | The model uses the file of the production function. So a change of the code can also change the model. | Yes. Correct the model. |
 
 ### Shared code in a monorepo
@@ -115,7 +116,7 @@ If py-fv cannot do the check, the exit code is 2:
 
 If the folder of the shared code moves, py-fv reports `MODEL CHANGED`.
 
-py-fv does not compare installed packages. The lock file protects their versions.
+py-fv does not compare the types and functions of installed packages. The lock file protects their versions. But the model and the rules themselves must be files of the repository.
 
 ### The old model
 

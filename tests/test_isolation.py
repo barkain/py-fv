@@ -11,6 +11,7 @@ import gc
 import subprocess
 import sys
 from contextlib import nullcontext
+from pathlib import Path
 from types import FunctionType
 from typing import Any
 
@@ -150,6 +151,28 @@ def test_the_examples_run_no_code_and_import_nothing() -> None:
     command = [sys.executable, "-B", "-c", MONITOR, str(EXAMPLES)]
     run = subprocess.run(command, capture_output=True, text=True)
     assert run.stdout == "True\nTrue\nset()\n", run.stdout + run.stderr
+
+
+IMPORTS = """
+import sys
+from pyfv import prove
+import program
+
+modules = set(sys.modules)
+print(prove(program.code, program.model).untranslatable)
+print(set(sys.modules) - modules)
+"""
+
+
+@pytest.mark.parametrize("line", ['print(f"{n}\\n")', "print('\\N{SNOWMAN}')", "n @= 1"])
+def test_an_error_message_imports_nothing(tmp_path: Path, line: str) -> None:
+    """The message contains a line of the program. Python loads a codec for a text in it."""
+    text = "def {}(n: int) -> int:\n    {}\n    return n\n"
+    (tmp_path / "program.py").write_text(text.format("code", line) + text.format("model", "pass"))
+    command = [sys.executable, "-B", "-c", IMPORTS]
+    run = subprocess.run(command, capture_output=True, text=True, cwd=tmp_path)
+    assert run.stdout.startswith("program.py:2: `"), run.stdout + run.stderr
+    assert run.stdout.endswith("\nset()\n"), run.stdout
 
 
 WAYS = {

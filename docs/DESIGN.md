@@ -124,8 +124,12 @@ Every rule of a type is a goal for the code that creates a value. For a value th
 | Origin | Example | For an existing value |
 | --- | --- | --- |
 | Type annotation of the value | `paid: Cents` | Assumed. The callers must respect it (section 8). |
-| `assert` that Python runs | `assert self.discount <= self.subtotal` | Assumed. If it is false, the value does not exist (section 8). |
+| `assert` that Python runs | `assert self.discount <= self.subtotal` | Assumed. If it is false, Python does not create the value (section 8). |
 | Type annotation used inside an `assert` | The return type of a helper function | Never assumed. It stays a goal, because nobody checks it. |
+
+An object of a subclass is also a valid value for Python. But the subclass can have its own `__post_init__`, so the `assert` of the first class does not run. py-fv rejects a dataclass if the program has a subclass of it.
+
+An `assert` of a type can call a function that the code calls too. Then the type promises the result of this function, and nothing compares it with the model. In this case, the output contains `Not compared, because both sides use it` with the name of the function.
 
 The same rules apply to the TLA+ operator of a dataclass, such as `ValidJob`. First it compares the value with a set of records, so the value must have exactly the fields of the class, with the correct types. After that, it contains only what is true for every existing value, because a specification can use it to select states. The other goals must be proved first.
 
@@ -146,6 +150,8 @@ z3 writes this text, and could make a mistake in it. So py-fv reads each text ag
 | At least one refutes it, none proves it | Refuted, with values that break the claim | fail |
 | Anything else, such as a timeout | Open | fail |
 
+cvc5 runs in a process of its own, because it can continue to work after its time limit. The checker then stops this process, and the goal stays open.
+
 There is no option to accept only one solver. Code outside the subset never reaches the solvers. Its verdict is "not translatable", and CI fails.
 
 A refuted goal inside a loop needs care. Its example starts from arbitrary totals, and real inputs might never reach them. Then the model needs one more `assert` about its totals.
@@ -159,8 +165,10 @@ A refuted goal inside a loop needs care. Its example starts from arbitrary total
 | Expressions | `+ - *`, comparisons, `and or not`, conditional expressions, `min` and `max` of two values, field access | Attribute assignment, comprehensions, lambdas |
 | Division | `//` and `%` by a positive constant | `/`, and division by a variable |
 | Calls | Plain, typed, non-recursive functions without decorators, and dataclass constructors | Methods, generators, all other library calls, a function with the name of a local variable |
-| Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro`, `InitVar`, `ClassVar`, a class that the program changes later, `eq=False` |
+| Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro`, `InitVar`, `ClassVar`, base classes and subclasses, a class that the program changes later, `eq=False` |
 | Limits of a type | A number, a name for a number, and `+ - * **` | All other calls and values, for example a limit from a data file |
+
+**Limit:** each `if` can double the number of paths through the rest of a function, and the proof reads all of them. With about 10 independent `if` statements in one function, the solvers can run out of time. The goal then stays open. Split such a function, or use conditional expressions.
 
 ### 5.1 Text and program
 
@@ -176,7 +184,7 @@ py-fv also rejects a line that never runs, for example a line after `return`. Th
 
 A fact about an object is valid only during one proof. The next call of `prove` reads the program again.
 
-A type in quotes needs more care. Python keeps its meaning in an object, and `typing` can share this object between two modules. Then the same text has two meanings. py-fv rejects a type if Python has already found another meaning for it than the one in the text.
+A type in quotes needs more care. Python looks for its names in the module that uses the type. For the value of an alias, this can be another module than the one that contains the text. `typing` can also share one text between two modules. So py-fv accepts quotes only around the complete type of a parameter, a result or a field: `n: "tuple[Cents, ...]"`, but not `n: tuple["Cents", ...]`.
 
 py-fv reads the names, the namespaces and the annotations of the program only if they have the exact types of Python, such as `dict` and `str`. A subclass can have its own methods, and these could give each reader another answer.
 
@@ -220,6 +228,7 @@ pyfv ─▶ checker ─▶ worker: imports the project, translates it ─▶ goa
 - **The checker** reads the registration and starts the workers. It runs both solvers and TLC, compares the versions, and prints the results.
 - **A worker** imports one version, translates its cases, and describes the files of the specification. Each worker starts with the same folder, environment and search path, so one version cannot change the other one. It writes its answer to a file as its last step.
 - The checker accepts only a complete answer. It ignores the exit code of the worker. If the project stops the worker, the exit code of `pyfv` is 2.
+- An error in one case does not change the verdicts of the other cases.
 - The standard output contains only the results of the checker. The output of the project goes to the standard error.
 
 `tests/test_process.py` tests these rules. One test looks at the loaded modules of the checker after a run. The other tests contain projects that change their process on purpose.
@@ -311,7 +320,7 @@ A proof makes example tests of the same calculation unnecessary. These tests sta
 2. **The translation** from Python to z3 is correct. It is tested, not proved. The test suite runs the translated function and the real function on random inputs and compares the results. It also writes 500 random programs, and checks that each program with the verdict "proved" gives the same result as its model in Python. Version 0.1.0 accepted some incorrect programs. `tests/test_soundness.py` contains each known case.
 3. **The solvers** do not both make the same mistake. A single wrong "proved" from z3 or cvc5 cannot pass a goal. The two solvers do share the translation in point 2, so they cannot find a mistake there. This is the largest risk.
 4. **The interpreter** follows the Python language reference for the subset. Production does not need CPython, but py-fv itself needs it, because it compares the source with the bytecode. Numba and C-typed Cython are not covered, because their integers can overflow.
-5. **Callers respect the types.** Python does not check `Annotated` limits at run time. Validate data at the system boundary, for example with Pydantic.
+5. **Callers respect the types.** Python does not check `Annotated` limits at run time. Validate data at the system boundary, for example with Pydantic. Each value must have exactly the type of its annotation, and not a subclass of it. For example, a subclass of `int` can have its own `+`. py-fv finds a subclass of a dataclass only if the program loads its module.
 6. **Python runs the `assert` lines.** The options `-O` and `-OO` remove them. py-fv rejects a dataclass with an `assert` if it runs with such an option itself. It cannot see how production runs. If production uses `-O`, validate the same rules in the callers, also if CI runs without it.
 7. **Nothing replaces functions at run time**, such as monkeypatching.
 

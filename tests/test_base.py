@@ -271,6 +271,40 @@ def test_model_that_uses_the_code(project: Project) -> None:
     assert code == 2
 
 
+def test_a_type_that_uses_a_function_of_the_code(project: Project) -> None:
+    """Then the type promises the result, and nothing compares the calculation."""
+    project.add(
+        "shop/domain.py",
+        """
+from dataclasses import dataclass
+from typing import Annotated
+from annotated_types import Ge
+from shop.fees import fee_for
+
+type Cents = Annotated[int, Ge(0)]
+
+@dataclass(frozen=True, slots=True)
+class Order:
+    price: Cents
+    fee: Cents
+
+    def __post_init__(self) -> None:
+        assert self.fee == fee_for(self.price)
+""",
+    )
+    fee = "def fee_for(price: int) -> int:\n    return price * 50 // 100\n"
+    project.add("shop/fees.py", fee)
+    head = "from shop.domain import Cents, Order\nfrom shop.fees import fee_for\n\n"
+    start = "def charge(order: Order) -> Cents:\n    return"
+    project.add("shop/billing.py", f"{head}{start} fee_for(order.price)\n")
+    project.add("models/billing.py", f"{head}{start} order.fee\n")
+    text = (project.path / "pyproject.toml").read_text()
+    project.add("pyproject.toml", text.replace('rules = "models.billing:rules"\n', ""))
+    _, output = project.check()
+    assert "billing: PROVED" in output
+    assert "  Not compared, because both sides use it: shop.fees.fee_for" in output
+
+
 def test_model_in_the_file_of_the_code(project: Project) -> None:
     """The two functions are different, but a change of the code is a change of the model."""
     model = "\n\ndef policy(price: Cents, paid: Cents) -> Cents:\n    return max(price - paid, 0)\n"
@@ -361,6 +395,28 @@ def test_shared_code_that_is_a_copy(
     code, output = project.check(base="HEAD")
     assert code == 2, output
     assert "the package common is installed as a copy" in output
+
+
+@pytest.mark.parametrize("name", ["models", "shop"])
+def test_an_installed_specification_is_not_compared(
+    project: Project, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    """Git does not contain the installed version, so nobody sees a change of it."""
+    site = tmp_path / "site-packages"
+    shutil.copytree(project.path / name, site / name)
+    shutil.rmtree(project.path / name)
+    project.git("add", "-A")
+    project.git("commit", "-qm", "install")
+    monkeypatch.setenv("PYTHONPATH", str(site))
+    code, output = project.check(base="HEAD")
+    assert "billing: PROVED" in output
+    if name == "shop":  # only the code and a type
+        assert (code, "billing: MODEL UNCHANGED" in output) == (0, True), output
+        return
+    assert code == 3, output
+    assert "billing: MODEL NOT COMPARED" in output
+    assert "queue: SPECIFICATION NOT COMPARED" in output
+    assert f"  models.billing:rules in {site}/models/billing.py" in output
 
 
 def test_a_new_path_to_shared_code(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:

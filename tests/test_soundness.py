@@ -548,3 +548,35 @@ MAX = 5
 """.replace("MAXIMUM", "5")
     )
     assert prove(program.code, program.model).ok
+
+
+@pytest.mark.parametrize("is_known", [True, False])
+def test_a_subclass_can_break_the_rules_of_its_class(
+    make_module: MakeModule, is_known: bool
+) -> None:
+    """Its objects are valid values for the type, but they do not run the `assert`."""
+    subclass = """
+@dataclass(frozen=True, slots=True)
+class Special(Inner):
+    fee: int
+
+    def __post_init__(self) -> None:
+        assert self.fee >= 0
+"""
+    program = make_module(
+        HEADER
+        + INNER
+        + (subclass if is_known else "")
+        + """
+def model(a: Inner) -> int:
+    return max(a.n, 0)
+
+def code(a: Inner) -> int:
+    return a.n
+"""
+    )
+    report = prove(program.code, program.model)
+    assert report.ok == (not is_known)
+    if is_known:
+        assert program.code(program.Special(-1, 5)) != program.model(program.Special(-1, 5))
+        assert report.untranslatable == "Inner has the subclass Special, which can break its rules"

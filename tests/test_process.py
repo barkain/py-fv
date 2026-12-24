@@ -5,8 +5,10 @@ An independent attack on this project found these cases.
 
 import ast
 import os
+import signal
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -14,6 +16,7 @@ import pytest
 from conftest import MakeModule
 from test_versions import CASE, Files, Repository, charge
 
+import pyfv
 from pyfv import Status, prove
 from pyfv.isolation import one_proof, state
 from pyfv.proving import goals_for
@@ -211,12 +214,106 @@ def test_a_program_that_continues_does_not_stop_the_check(tmp_path: Path) -> Non
     assert result.returncode == 0
 
 
+def test_a_thread_that_continues_does_not_stop_the_check(tmp_path: Path) -> None:
+    thread = "import threading, time\nthreading.Thread(target=time.sleep, args=[60]).start()\n"
+    files = {"pyproject.toml": CASE.format("policy"), "policy.py": thread + charge(1)}
+    write(tmp_path, {**files, "impl.py": charge(1)})
+    command = [sys.executable, "-B", "-m", "pyfv.cli", "."]
+    assert subprocess.run(command, cwd=tmp_path, timeout=30).returncode == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses signals")
+def test_a_signal_stops_the_complete_check(tmp_path: Path) -> None:
+    """For example, `timeout 60 pyfv .` must not leave a process that continues to work."""
+    wait = "import os, time\nopen('started', 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+    files = {"pyproject.toml": CASE.format("policy"), "policy.py": charge(1)}
+    write(tmp_path, {**files, "impl.py": wait + charge(1)})
+    command = [sys.executable, "-B", "-m", "pyfv.cli", "."]
+    with subprocess.Popen(command, cwd=tmp_path) as check:
+        started = tmp_path / "started"
+        while not (started.exists() and started.read_text()):
+            time.sleep(0.05)
+        check.terminate()
+        assert check.wait(timeout=10) == 128 + signal.SIGTERM
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(started.read_text()), 0)
+
+
+HOOK = """
+import builtins
+python_import = builtins.__import__
+builtins.__import__ = lambda *args, **kinds: python_import(*args, **kinds)
+"""
+
+
+@pytest.mark.parametrize("base", [False, True], ids=["alone", "with base"])
+@pytest.mark.parametrize("hook", ["", HOOK], ids=["", "with a hook"])
+def test_an_error_in_one_case_keeps_the_other_verdicts(
+    tmp_path: Path, hook: str, base: bool
+) -> None:
+    """The guard stops the hook in each case. Without it, only one case has an error."""
+    repository = Repository(tmp_path / "repository")
+    good = CASE.format("policy")
+    bad = (
+        good.replace("cases.c", "cases.bad")
+        .replace("impl:", "bad:")
+        .replace("policy:charge", "worse:model")
+    )
+    head = "from typing import Annotated\nfrom annotated_types import Le\n"
+    text = "def {}(n: Annotated[int, Le(10**5000)]) -> int:\n    return n + 1\n"
+    files = {"pyproject.toml": good + bad}
+    files |= {
+        "impl.py": hook + charge(1),
+        "policy.py": charge(1),
+        "bad.py": head + text.format("charge"),
+    }
+    files["worse.py"] = head + text.format("model")
+    repository.commit(files)
+    command = [sys.executable, "-B", "-m", "pyfv.cli", ".", *(["--base", "HEAD"] if base else [])]
+    result = subprocess.run(command, cwd=repository.root, capture_output=True, text=True)
+    if hook:
+        assert result.stdout.count("the proof would run <lambda> from") == 2, result
+    else:
+        assert "c: PROVED" in result.stdout, result
+        assert "py-fv stops with an unexpected ValueError" in result.stdout, result
+    assert "bad: NOT TRANSLATABLE" in result.stdout, result
+    assert result.returncode == (2 if base else 1), result
+    assert not base or "Cannot compare with HEAD: " in result.stderr, result
+
+
 # --- The registration ------------------------------------------------------------------------
 
 
 REGISTERED = {"pyproject.toml": CASE.format("policy")}
 NAMES = "annotated_types argparse ast cvc5 dataclasses json pickle re subprocess tempfile tomllib"
 NAMES += " typing z3"
+
+
+def test_libraries_in_the_search_path(tmp_path: Path) -> None:
+    """Some build systems use PYTHONPATH for each library, and install nothing."""
+    names = ["z3", "cvc5", "annotated_types"]
+    code = f"import {', '.join(names)}\nprint([m.__path__[0] for m in ({', '.join(names)})])"
+    found = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    for name, place in zip(names, ast.literal_eval(found.stdout), strict=True):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / name).symlink_to(place)
+    folders = [str(Path(pyfv.__path__[0]).parent), *(str(tmp_path / name) for name in names)]
+    write(tmp_path / "app", {**REGISTERED, "impl.py": charge(1), "policy.py": charge(1)})
+    # Without the `site` module, Python has no installed packages.
+    hide = 'cli.START = \'import sys\\nsys.path[:] = [p for p in sys.path if "-packages" '
+    hide += "not in p]' + cli.START"
+    start = f"import sys; sys.path[:0] = {folders!r}; from pyfv import cli; {hide}; cli.main()"
+    command = [sys.executable, "-S", "-B", "-c", start, "."]
+    result = subprocess.run(command, cwd=tmp_path / "app", capture_output=True, text=True)
+    assert (result.returncode, result.stdout) == (0, "c: PROVED (1/1 goals)\n"), result
+
+
+def test_an_error_of_the_checker_is_not_a_verdict(tmp_path: Path) -> None:
+    """The exit code 1 means that a goal is not proved."""
+    code = "from pyfv import cli\nprint(cli.program('checker'))"
+    program = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    result = subprocess.run([sys.executable, "-c", program.stdout], cwd=tmp_path)
+    assert result.returncode == 2
 
 
 @pytest.mark.parametrize("place", ["PYTHONPATH", "current folder"])
@@ -280,7 +377,7 @@ def test_the_checker_reports_a_signal(tmp_path: Path) -> None:
         },
     )
     code, output = run(tmp_path, ".")
-    assert code == 2, output
+    assert code == -signal.SIGKILL, output
     assert "PROVED" not in output
 
 

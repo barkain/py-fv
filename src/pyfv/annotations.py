@@ -39,11 +39,24 @@ ARITHMETIC: dict[type[ast.operator], Callable[[int, int], Any]] = {
 }
 
 
+def read_annotation(node: ast.expr, module: Module) -> Any:
+    """Read the type of a parameter, a result or a field. The complete type can be a text."""
+    if isinstance(node, ast.Constant) and type(node.value) is str:
+        node = parse(node.value)
+    return read_type(node, module)
+
+
 def read_type(node: ast.expr, module: Module) -> Any:
-    """Return a type without other names in it, for example `Annotated[int, Ge(0)]`."""
+    """Return a type without other names in it, for example `Annotated[int, Ge(0)]`.
+
+    A part of a type, or the value of an alias, cannot be a text. Python looks for the names of
+    such a text in the module that uses the alias, and not in the module that contains the text.
+    Before Python 3.14, the text can also keep the meaning that it had in another module.
+    """
     match node:
-        case ast.Constant(value=str() as text):
-            return read_type(parse(text), module)
+        case ast.Constant(value=str()):
+            reason = "a part of a type, or the value of an alias, cannot be a text"
+            raise reject(node, module, reason)
         case ast.Name() | ast.Attribute():
             found = find(node, module)
             if found is int or found is bool:
@@ -54,7 +67,7 @@ def read_type(node: ast.expr, module: Module) -> Any:
             parts = part.elts if isinstance(part, ast.Tuple) else [part]
             found = find(value, module)
             texts = [p.value for p in parts if isinstance(p, ast.Constant)]
-            if found is tuple and len(parts) == 2 and texts == [...]:
+            if found is tuple and len(parts) == 2 and texts[-1:] == [...]:
                 return GenericAlias(tuple, (read_type(parts[0], module), ...))
             is_text = len(texts) == len(parts) and all(type(text) is str for text in texts)
             if found is Literal and is_text:
@@ -168,7 +181,7 @@ def as_text(live: Any, module: Module) -> Any:
     if live is int or live is bool:
         return live
     if kind is str:
-        return read_type(parse(live), module)
+        return read_annotation(parse(live), module)
     if kind is ForwardRef:
         return reference_as_text(live, module)
     if kind is TypeAliasType:
@@ -192,19 +205,14 @@ def as_text(live: Any, module: Module) -> Any:
 
 
 def reference_as_text(live: Any, module: Module) -> Any:
-    """Read a text inside of another type.
+    """Read the type of a field that had no value when Python 3.14 made the class.
 
-    `typing` can use one object for the same text in two modules. Before Python 3.14, this object
-    keeps its first meaning. So the meaning in this module is not enough.
+    Before Python 3.14, this object comes from a text inside of another type (`read_type`).
     """
     text = plain(live.__forward_arg__, str)
-    tp = read_type(parse(text), module)
-    is_own = live.__forward_module__ is None
-    if getattr(live, "__forward_evaluated__", False):
-        is_own &= as_text(live.__forward_value__, module) == tp
-    if not is_own:
-        raise Untranslatable(f"Python uses {text!r} with its meaning in another module")
-    return tp
+    if live.__forward_module__ is not None or hasattr(live, "__forward_evaluated__"):
+        raise Untranslatable(f"Python can use {text!r} with its meaning in another module")
+    return read_type(parse(text), module)
 
 
 def limit_as_text(live: Any, module: Module) -> Any:
@@ -224,7 +232,7 @@ def read_all(
 
     `stored` is None if Python did not compute them yet.
     """
-    types = {name: read_type(node, module) for name, node in texts.items()}
+    types = {name: read_annotation(node, module) for name, node in texts.items()}
     if stored is None:
         return types
     for name, tp in types.items():

@@ -147,6 +147,8 @@ def compare_system(
     if old is None:
         return Comparison(name, "NEW SYSTEM", ("review the specification and its .cfg file",))
     current = readable(after[f"system {name}"])
+    if current.installed:
+        return installed(name, "SPECIFICATION", current)
     if isinstance(before, str):
         return not_compared(name, "SPECIFICATION", before)
     earlier = before[f"system {name}"]
@@ -177,6 +179,12 @@ def readable(specification: Specification) -> Specification:
     return specification
 
 
+def installed(name: str, what: str, found: Specification) -> Comparison:
+    """Git does not contain this version, so a change could stay unnoticed."""
+    details = ("Python uses an installed package, and not a file of this repository:",)
+    return Comparison(name, f"{what} NOT COMPARED", details + found.installed, needs_approval=True)
+
+
 def not_compared(name: str, what: str, reason: str) -> Comparison:
     """The old specification can have another meaning, so a person must look at it."""
     details = (f"The base version does not run here: {reason}",)
@@ -197,6 +205,8 @@ def compare_case(
         details = (f"the model uses {after.code}, so the model is not independent",)
         return Comparison(name, "MODEL DEPENDS ON THE CODE", details, needs_approval=True)
     readable(after)
+    if after.installed:
+        return installed(name, "MODEL", after)
     if old is None:
         return Comparison(name, "NEW CASE", ("review the model and its types",))
     if isinstance(before, str):

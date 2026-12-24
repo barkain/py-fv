@@ -29,7 +29,7 @@ from types import (
     MemberDescriptorType,
     ModuleType,
 )
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 from annotated_types import Ge, Gt, Le, Lt
 
@@ -137,8 +137,13 @@ def imported_module(statement: ast.ImportFrom, package: str) -> str:
     return resolve_name("." * statement.level + (statement.module or ""), package)
 
 
-def package_of(name: str, path: Path) -> str:
-    return name if path.stem == "__init__" else name.rpartition(".")[0]
+def package_of(module: "Module") -> str:
+    """Return the package for a relative import."""
+    if module.name == "__main__":  # `python -m shop.main`
+        package = module.names.get("__package__")
+        return package if type(package) is str else ""
+    is_package = module.path is not None and module.path.stem == "__init__"
+    return module.name if is_package else module.name.rpartition(".")[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,8 +181,7 @@ class Module:
 
         Without this rule, `shop.domain` could work only because another file imports it.
         """
-        package = package_of(self.name, self.path) if self.path else ""
-        if name not in imports(self.source.tree, package):
+        if name not in imports(self.source.tree, package_of(self)):
             raise Untranslatable(f"{self.name} uses {name} without an import of this module")
         return Module(name)
 
@@ -255,8 +259,7 @@ def read_member(module: Module, name: str, user: Module) -> Any:
             return module.imported(alias.name if alias.asname else name)
         case ast.ImportFrom(names=aliases) as statement:
             original = next(a.name for a in aliases if name == (a.asname or a.name))
-            package = package_of(module.name, module.path) if module.path else ""
-            source = module.imported(imported_module(statement, package))
+            source = module.imported(imported_module(statement, package_of(module)))
             return member(source, original, module)
         case ast.Assign(value=ast.Name() | ast.Attribute() as value):  # another name for it
             return find(value, module)
@@ -382,6 +385,11 @@ def class_node(cls: Any) -> ast.ClassDef:
         raise Untranslatable(f"{name} must have one definition, at the top level of its module")
     if node.bases or node.keywords or node.type_params:
         raise Untranslatable(f"{name} must not have base classes or other class arguments")
+    subclasses: list[type] = type.__subclasses__(cast("type", cls))
+    if subclasses:
+        # Its objects are also valid values. They can skip `__post_init__`, or replace a field.
+        other = plain(subclasses[0].__name__, str)
+        raise Untranslatable(f"{name} has the subclass {other}, which can break its rules")
     options = dataclass_options(node, module)
     if not options.get("frozen") or not options.get("init", True) or not options.get("eq", True):
         raise Untranslatable(f"{name} must be frozen, and must not use init=False or eq=False")

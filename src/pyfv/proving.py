@@ -4,15 +4,16 @@ import ast
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from itertools import zip_longest
 from types import FunctionType
 from typing import Any
 
 import z3
 
-from pyfv.annotations import function_types, item_type, signature
+from pyfv.annotations import field_types, function_types, is_record, item_type, signature
 from pyfv.isolation import Untranslatable, find_generated, one_proof
-from pyfv.solve import Check, Problem, Status, problem_of, solve
-from pyfv.source import Module, find, function_node, location, object_of
+from pyfv.solve import Check, Problem, Status, problem_of, solve_all
+from pyfv.source import Module, class_node, find, function_node, location, object_of
 from pyfv.translate import (
     Env,
     Goal,
@@ -99,8 +100,8 @@ def decide(translation: Translation, timeout_ms: int = 20_000) -> Report:
     found = translation
     is_useful = found.untranslatable is None and found.depends_on_code is None
     problems = found.problems if is_useful else ()
-    checks = tuple(solve(problem, found.texts, timeout_ms) for problem in problems)
-    return Report(checks, found.untranslatable, found.shared, found.depends_on_code)
+    checks = solve_all(problems, found.texts, timeout_ms)
+    return Report(tuple(checks), found.untranslatable, found.shared, found.depends_on_code)
 
 
 def translation_of(code: Function, model: Function, rules: Function | None) -> Translation:
@@ -130,20 +131,29 @@ def place_of(function: Function) -> Place:
 
 
 def used_functions(function: Function) -> dict[Place, str]:
-    """Return the function and all functions that it can call, with their names."""
+    """Return the function and all functions that it can call, with their names.
+
+    The `assert` of a dataclass can call a function too. So look also at the types.
+    """
     found: dict[Place, str] = {}
-    new = [function]
+    seen, new = set[Place](), [function]
     while new:
         current = new.pop()
         module = Module(current.__module__)
-        if (place := place_of(current)) in found:
+        if (place := place_of(current)) in seen:
             continue
-        found[place] = f"{module.name}.{current.__name__}"
-        for node in ast.walk(function_node(current)):
-            if isinstance(node, ast.Call):
-                with suppress(Untranslatable):  # the proof has read each call that can run
-                    target = object_of(find(node.func, module))
-                    new += [target] if type(target) is FunctionType else []
+        seen.add(place)
+        node: ast.AST
+        if is_record(current):
+            node, types = class_node(current), field_types(current)
+        else:
+            node, types = function_node(current), function_types(current)
+            found[place] = f"{module.name}.{current.__name__}"
+        new += [tp for tp in (item_type(tp) or tp for tp in types.values()) if is_record(tp)]
+        for call in (part for part in ast.walk(node) if isinstance(part, ast.Call)):
+            with suppress(Untranslatable):  # the proof has read each call that can run
+                target = object_of(find(call.func, module))
+                new += [target] if type(target) is FunctionType or is_record(target) else []
     return found
 
 
@@ -154,9 +164,14 @@ def goals_for(code: Function, model: Function, rules: Function | None) -> list[G
 
 def translate(code: Function, model: Function, rules: Function | None) -> list[Goal]:
     types = function_types(model)
-    same_types = list(types.items()) == list(function_types(code).items())
-    if not same_types or kinds(code) != kinds(model):
-        raise Untranslatable(f"{code.__name__} and {model.__name__} have different signatures")
+    for ours, theirs in zip_longest(parameters(code), parameters(model)):
+        if ours != theirs:
+            found = " and ".join(p[0] if p else "nothing" for p in (ours, theirs))
+            reason = f"the first difference is {found}"
+            if ours and theirs and ours[0] == theirs[0]:
+                reason = f"{ours[0]} has another type or another kind"
+            names = f"{code.__name__} and {model.__name__}"
+            raise Untranslatable(f"{names} have different signatures: {reason}")
     translator = Translator()
     inputs = {n: fresh(t, n) for n, t in types.items() if n != "return" and not item_type(t)}
     with translator.given("the inputs", *[(n, types[n], value) for n, value in inputs.items()]):
@@ -172,9 +187,14 @@ def translate(code: Function, model: Function, rules: Function | None) -> list[G
     return translator.goals
 
 
-def kinds(function: Function) -> list[Any]:
-    """Return how a caller can pass each parameter: by position, by name, or both."""
-    return [parameter.kind for parameter in signature(function).parameters.values()]
+def parameters(function: Function) -> list[tuple[str, Any, Any]]:
+    """Return the name and the type of each parameter, and how a caller can pass it.
+
+    A caller can use the position, the name, or both. The last item is the result.
+    """
+    kinds = signature(function).parameters
+    types = function_types(function).items()
+    return [(name, tp, kinds[name].kind if name in kinds else None) for name, tp in types]
 
 
 def lockstep(t: Translator, code: Loop, model: Loop, rules: Function | None, inputs: Env) -> None:

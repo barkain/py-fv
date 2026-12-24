@@ -52,9 +52,9 @@ FROZEN = {  # the name in the file of the code -> the name of the module
 }
 GENERATED: dict[int, CodeType] = {}  # see `find_generated`
 
-# An import during a proof would run the import hooks of other packages, so load the module that
-# `ast` needs since Python 3.14 now.
-ast.unparse(ast.Constant(None))
+# An import during a proof would run the import hooks of other packages. So load the modules now
+# that `ast.unparse` needs: the one of Python 3.14, and the codec for a new line in an f-string.
+ast.unparse(ast.parse(r'f"\n{x}"'))
 
 # The name of the file for code that py-fv compiles itself.
 OWN = "<py-fv>"

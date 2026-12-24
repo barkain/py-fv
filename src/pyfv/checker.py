@@ -5,6 +5,7 @@ the folders of the project, and a worker translates the project.
 """
 
 import argparse
+import signal
 import sys
 from pathlib import Path
 
@@ -60,6 +61,8 @@ def show_comparison(tree: Tree, ref: str, described: Described | str) -> bool:
 
 
 def main(argv: list[str], search_path: list[str], options_of_python: list[str]) -> int:
+    # As an exception, the signal also stops the programs that this process waits for.
+    signal.signal(signal.SIGTERM, lambda number, _: sys.exit(128 + number))
     text = "Prove that Python code gives the same result as a reviewed model."
     parser = argparse.ArgumentParser(prog="pyfv", description=text, epilog=EXIT_CODES)
     parser.add_argument("project", nargs="?", type=Path, default=Path("."))

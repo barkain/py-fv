@@ -12,6 +12,7 @@ import pickle
 import subprocess
 import sys
 import tempfile
+import traceback
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -25,7 +26,7 @@ from pyfv.isolation import Untranslatable, one_proof
 from pyfv.proving import Translation, goals_for, translation_of
 from pyfv.snapshot import Snapshot, Tree, enter, file_of, shown, take
 from pyfv.solve import Problem
-from pyfv.source import load
+from pyfv.source import Module, load
 from pyfv.tla import Operators, operators_of
 from pyfv.translate import fresh, rules_of
 
@@ -44,6 +45,7 @@ class Specification:
     problem: str | None = None  # why py-fv cannot read the model
     code: str | None = None  # the file of the production function
     files_of_code: Snapshot = field(default_factory=dict)  # also its types and helpers
+    installed: tuple[str, ...] = ()  # models and rules that are not files of the repository
 
 
 type Described = dict[str, Specification]
@@ -112,7 +114,9 @@ def read_specification(content: dict[str, Any]) -> Specification:
         {name: (path, digest) for name, (path, digest) in content[key].items()}
         for key in ("files", "files_of_code")
     )
-    return Specification(files, content["problem"], content["code"], files_of_code=of_code)
+    return Specification(
+        files, content["problem"], content["code"], of_code, tuple(content["installed"])
+    )
 
 
 # --- The process of the project --------------------------------------------------------------
@@ -130,6 +134,10 @@ def main(request: str, answer: str) -> None:
     part = Path(answer).with_suffix(".part")
     part.write_text(json.dumps(content))
     part.replace(answer)
+    for stream in (sys.stdout, sys.stderr):
+        with suppress(Exception):  # the project can replace or close it
+            stream.flush()
+    os._exit(0)  # do not wait for the threads of the project
 
 
 def answer_for(tree: Tree, cases: Cases, systems: Systems, compare: bool) -> dict[str, Any]:
@@ -152,8 +160,16 @@ def translate_case(case: Case) -> Translation:
     try:
         rules = None if case.rules is None else load(case.rules)
         return translation_of(load(case.code), load(case.model), rules)
-    except Untranslatable as error:
-        return Translation(untranslatable=str(error))
+    except Exception as error:
+        return Translation(untranslatable=reason_for(error))
+
+
+def reason_for(error: Exception) -> str:
+    """Describe an error in one case, because the other cases must keep their verdicts."""
+    if isinstance(error, Untranslatable):
+        return str(error)
+    traceback.print_exception(error)
+    return f"py-fv stops with an unexpected {type(error).__name__}: {error}"
 
 
 def describe(tree: Tree, cases: Cases, systems: Systems) -> dict[str, Any]:
@@ -164,21 +180,33 @@ def describe(tree: Tree, cases: Cases, systems: Systems) -> dict[str, Any]:
     }
     used |= {f"system {name}": [*system.operators.values()] for name, system in systems.items()}
     codes = {f"case {name}": case.code for name, case in cases.items()}
-    described = {}
-    for name, references in used.items():
+    return {
+        name: asdict(description_of(tree, references, codes.get(name)))
+        for name, references in used.items()
+    }
+
+
+def description_of(tree: Tree, references: list[str], code: str | None) -> Specification:
+    problem, modules, modules_of_code = None, set[str](), set[str]()
+    try:
         with one_proof() as proof:
+            modules = proof.modules
             problem = next(filter(None, map(problem_of, references)), None)
-        file = file_of(tree, code_module(codes[name])) if name in codes else None
-        with one_proof() as proof_of_code:
-            if name in codes:
-                problem_of(codes[name])
-        described[name] = {
-            "files_of_code": files_of_code(tree, proof_of_code.modules),
-            "files": take(tree, proof.modules),
-            "problem": problem,
-            "code": shown(tree, file) if file else None,
-        }
-    return described
+    except Untranslatable as error:  # the guard stopped a function of the project
+        problem = str(error)
+    if code:  # its problem is a part of the verdict
+        with suppress(Untranslatable), one_proof() as proof:
+            modules_of_code = proof.modules
+            problem_of(code)
+    file = file_of(tree, module_of(code)) if code else None
+    outside = [name for name in references if not file_of(tree, module_of(name))]
+    return Specification(
+        take(tree, modules),
+        problem=problem,
+        code=shown(tree, file) if file else None,
+        files_of_code=files_of_code(tree, modules_of_code),
+        installed=tuple(f"{name} in {Module(module_of(name)).path}" for name in outside),
+    )
 
 
 def files_of_code(tree: Tree, modules: set[str]) -> Snapshot:
@@ -194,8 +222,8 @@ def problem_of(reference: str) -> str | None:
     """The comparison is about text. So the text must be the complete meaning of the model."""
     try:
         read_everything(load(reference))
-    except Untranslatable as error:
-        return f"py-fv cannot read {reference}: {error}"
+    except Exception as error:
+        return f"py-fv cannot read {reference}: {reason_for(error)}"
     return None
 
 
@@ -208,7 +236,7 @@ def read_everything(target: Any) -> None:
         goals_for(target, target, None)
 
 
-def code_module(reference: str) -> str:
+def module_of(reference: str) -> str:
     """Return the module that really contains the function. The registration can use another one."""
     try:
         return str(load(reference).__module__)

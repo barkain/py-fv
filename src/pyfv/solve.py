@@ -8,9 +8,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-import cvc5
 import z3
 
+from pyfv import second
 from pyfv.isolation import Untranslatable, new_state, state
 from pyfv.translate import Goal, Term, shown_name, text_of
 
@@ -66,7 +66,19 @@ def problem_of(goal: Goal) -> Problem:
     return Problem(goal.name, goal.where, text)
 
 
-def solve(problem: Problem, texts: Sequence[str], timeout_ms: int) -> Check:
+def solve_all(problems: Sequence[Problem], texts: Sequence[str], timeout_ms: int) -> list[Check]:
+    # cvc5 starts with the next problem while z3 works on this one.
+    others = second.ask([problem.text for problem in problems], timeout_ms)
+    return [
+        solve(problem, texts, timeout_ms, ANSWERS.get(text, Answer.UNKNOWN))
+        for problem, text in zip(problems, others, strict=True)
+    ]
+
+
+def solve(
+    problem: Problem, texts: Sequence[str], timeout_ms: int, other: Answer | None = None
+) -> Check:
+    """Solve one problem. `other` is the answer of cvc5, if it is already known."""
     # Each goal gets its own z3 state. Otherwise earlier goals change the search order, and the
     # same goal can sometimes run out of time.
     solver = z3.Solver(ctx=new_state())
@@ -77,9 +89,9 @@ def solve(problem: Problem, texts: Sequence[str], timeout_ms: int) -> Check:
     if first is Answer.REFUTED:
         found = solver.model()
         example = {shown_name(d): show(found[d], texts) for d in sorted(found.decls(), key=str)}
-    second = ask_cvc5(problem.text, timeout_ms)
-    answers = {"z3": first, "cvc5": second}
-    return Check(problem.name, problem.where, combine(first, second), answers, example)
+    other = other or ask_cvc5(problem.text, timeout_ms)
+    answers = {"z3": first, "cvc5": other}
+    return Check(problem.name, problem.where, combine(first, other), answers, example)
 
 
 def show(value: Term, texts: Sequence[str]) -> str:
@@ -97,17 +109,5 @@ def combine(first: Answer, second: Answer) -> Status:
 
 def ask_cvc5(problem: str, timeout_ms: int) -> Answer:
     """Solve one SMT-LIB problem. Anything except one clear answer counts as no answer."""
-    solver = cvc5.Solver(cvc5.TermManager())
-    solver.setLogic("ALL")
-    solver.setOption("tlimit-per", str(timeout_ms))
-    parser = cvc5.InputParser(solver)
-    parser.setStringInput(cvc5.InputLanguage.SMT_LIB_2_6, problem, "goal")
-    symbols = parser.getSymbolManager()
-    output: list[str] = []
-    try:
-        while not (command := parser.nextCommand()).isNull():
-            if text := str(command.invoke(solver, symbols)).strip():
-                output.append(text)
-    except RuntimeError:  # cvc5 could not read the problem
-        return Answer.UNKNOWN
-    return ANSWERS.get(output[0], Answer.UNKNOWN) if len(output) == 1 else Answer.UNKNOWN
+    [text] = second.ask([problem], timeout_ms)
+    return ANSWERS.get(text, Answer.UNKNOWN)

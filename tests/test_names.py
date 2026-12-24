@@ -162,10 +162,53 @@ def test_a_type_has_one_meaning(tmp_path: Path, change: str) -> None:
 @pytest.mark.parametrize("future", ["", "from __future__ import annotations\n"])
 def test_types_that_are_text(tmp_path: Path, annotation: str, future: str) -> None:
     head = f"{future}from domain import LIMIT, Annotated, Ge, Nat\nimport domain\n"
-    head += "type Lazy = 'domain.Nat'\nAlias = Lazy\n\n"
+    head += "type Lazy = domain.Nat\nAlias = Lazy\n\n"
     program = f"{head}def code(n: {annotation}) -> int:\n    return n\n"
     policy = f"{head}def model(n: {annotation}) -> int:\n    return max(n, 0)\n"
     assert "PROVED" in check(tmp_path, program, policy)
+
+
+QUOTED = {  # an alias in `domain.py`, and the name that has another meaning there
+    "a part of an alias": ('Percent = Annotated["Amount", Le(100)]', "Amount = int"),
+    "an alias": ('Percent = "Annotated[int, Ge(LOW)]"', "LOW = -100"),
+    "a lazy alias": ('type Percent = Annotated["Amount", Le(100)]', "Amount = int"),
+    "an item": ('Percent = tuple["Amount", ...]', "Amount = int"),
+}
+
+
+@pytest.mark.parametrize("use", ["n: Percent", 'n: "Percent"', "a field"])
+@pytest.mark.parametrize("future", ["", "from __future__ import annotations\n"])
+@pytest.mark.parametrize("way", QUOTED)
+def test_a_text_in_an_alias(tmp_path: Path, way: str, future: str, use: str) -> None:
+    """Python looks for its names in the module that uses the alias."""
+    alias, name = QUOTED[way]
+    domain = "from typing import Annotated\nfrom annotated_types import Ge, Le\n"
+    domain += f"LOW = 0\nAmount = Annotated[int, Ge(0)]\n{alias}\n"
+    head = f"{future}from domain import Percent\n{name}\n"
+    value = "n"
+    if use == "a field":
+        bill = f"{head}from dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass Bill:\n"
+        (tmp_path / "bill.py").write_text(f"{bill}    n: Percent\n")
+        head, use, value = "from bill import Bill\n", "b: Bill", "b.n"
+    result = "sum(n)" if way == "an item" else value
+    program = f"{head}\ndef code({use}) -> int:\n    return {result}\n"
+    policy = f"{head}\ndef model({use}) -> int:\n    return max({result}, 0)\n"
+    output = check(tmp_path, program, policy, domain)
+    assert "a part of a type, or the value of an alias, cannot be a text" in output
+
+
+@pytest.mark.parametrize("future", ["", "from __future__ import annotations\n"])
+def test_a_text_that_python_has_already_read(tmp_path: Path, future: str) -> None:
+    """Before Python 3.14, `typing` keeps the first meaning of the same text for all modules."""
+    head = f"{future}from typing import Annotated\nfrom annotated_types import Ge, Le\n"
+    parameter = 'n: Annotated["Amount", Le(100)]'
+    legacy = f"{head}from typing import get_type_hints\nAmount = int\n"
+    legacy += f"def first({parameter}) -> int:\n    return n\nget_type_hints(first)\n"
+    (tmp_path / "legacy.py").write_text(legacy)
+    head += "import legacy\nAmount = Annotated[int, Ge(0)]\n"
+    program = f"{head}def code({parameter}) -> int:\n    return n\n"
+    policy = f"{head}def model({parameter}) -> int:\n    return max(n, 0)\n"
+    assert "cannot be a text" in check(tmp_path, program, policy)
 
 
 @pytest.mark.parametrize(
