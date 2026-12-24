@@ -79,14 +79,23 @@ def function_node(function: Any) -> ast.FunctionDef:
     node, args = nodes[0], nodes[0].args
     if args.vararg or args.kwarg or args.defaults or any(args.kw_defaults):
         raise Untranslatable(f"{name} uses defaults, *args or **kwargs")
-    if code.co_flags & SPECIAL:  # also true for a `yield` that is never reached
-        raise Untranslatable(f"{name} is a generator, so a call does not run it")
+    check_whole_body(node, code, function)
+    return node
+
+
+def check_whole_body(node: ast.FunctionDef, code: CodeType, owner: Any) -> None:
+    """Reject code that changes how the whole function runs.
+
+    The translation skips unreachable code and the message of an `assert`. Python compiles them
+    too, so a `yield` or a new local name in such a place still changes the function.
+    """
+    if code.co_flags & SPECIAL:
+        raise Untranslatable(f"{owner.__name__}: {node.name} is a generator, so nothing runs it")
     # Python decides at compile time which names are local. A local name never means a global.
     local = {*code.co_varnames, *code.co_cellvars}
     for call in ast.walk(node):
         if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in local:
-            raise reject(call, function, "this calls a local name")
-    return node
+            raise reject(call, owner, "this calls a local name")
 
 
 @cache
@@ -107,13 +116,13 @@ def class_asserts(cls: type) -> tuple[ast.expr, ...]:
         raise Untranslatable(f"{name} must have only the decorator @dataclass")
 
     asserts: list[ast.expr] = []
-    sources = 0
+    methods: list[ast.FunctionDef] = []
     for item in node.body:
         match item:
             case ast.AnnAssign(value=None) | ast.Expr(value=ast.Constant()):
                 pass
             case ast.FunctionDef(name="__post_init__", body=body, decorator_list=[]):
-                sources += 1
+                methods.append(item)
                 if ast.unparse(item.args) != "self":
                     raise reject(item, cls, "the only parameter must be `self`")
                 for statement in body:
@@ -123,15 +132,22 @@ def class_asserts(cls: type) -> tuple[ast.expr, ...]:
             case _:
                 raise reject(item, cls, "only plain fields and __post_init__ are supported")
     for part in (n for test in asserts for n in ast.walk(test)):
-        if isinstance(part, ast.Name) and part.id.startswith("__"):
+        used = part.id if isinstance(part, ast.Name) else getattr(part, "attr", "")
+        if used.startswith("__"):
             raise reject(part, cls, "Python renames a private name inside a class")
     post_init = vars(cls).get("__post_init__")
-    if sources != (post_init is not None) or (post_init and not is_plain(post_init, compiled)):
+    if len(methods) != (post_init is not None) or not is_plain(post_init, compiled):
         raise Untranslatable(f"{name}: Python runs a different __post_init__ than its source file")
+    if post_init is not None:
+        check_whole_body(methods[0], post_init.__code__, cls)
+    if asserts and not __debug__:
+        raise Untranslatable(f"{name}: Python removes `assert` with the option -O")
     return tuple(asserts)
 
 
 def is_plain(function: Any, compiled: frozenset[CodeType]) -> bool:
+    if function is None:
+        return True
     is_function = isinstance(function, FunctionType) and function.__closure__ is None
     return is_function and function.__code__ in compiled
 

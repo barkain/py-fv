@@ -124,8 +124,10 @@ Every rule of a type is a goal for the code that creates a value. For a value th
 | Origin | Example | For an existing value |
 | --- | --- | --- |
 | Type annotation of the value | `paid: Cents` | Assumed. The callers must respect it (section 8). |
-| `assert` that Python runs | `assert self.discount <= self.subtotal` | Assumed. If it is false, the value does not exist. |
+| `assert` that Python runs | `assert self.discount <= self.subtotal` | Assumed. If it is false, the value does not exist (section 8). |
 | Type annotation used inside an `assert` | The return type of a helper function | Never assumed. It stays a goal, because nobody checks it. |
+
+The same rules apply to the TLA+ operator of a dataclass, such as `ValidJob`. It contains only what is true for every existing value, because a specification can use it to select states. The other goals must be proved first.
 
 A loop must not change the type of a running total, because the proof uses the rules of the first type for all items.
 
@@ -207,7 +209,8 @@ A proof makes example tests of the same calculation unnecessary. These tests sta
 3. **The solvers** do not both make the same mistake. A single wrong "proved" from z3 or cvc5 cannot pass a goal. The two solvers do share the translation in point 2, so they cannot find a mistake there. This is the largest risk.
 4. **The interpreter** follows the Python language reference for the subset. CPython is not required. Numba and C-typed Cython are not covered, because their integers can overflow.
 5. **Callers respect the types.** Python does not check `Annotated` limits at run time. Validate data at the system boundary, for example with Pydantic.
-6. **Nothing replaces functions at run time**, such as monkeypatching.
+6. **Python runs the `assert` lines.** The options `-O` and `-OO` remove them. py-fv rejects a dataclass with an `assert` if it runs with such an option itself. It cannot see how production runs. If production uses `-O`, validate the same rules in the callers, also if CI runs without it.
+7. **Nothing replaces functions at run time**, such as monkeypatching.
 
 The checker imports the modules that it checks, so their top-level code runs. Do not use it on untrusted code.
 

@@ -1,5 +1,9 @@
 """Incorrect programs that py-fv once accepted. Each one must fail, now and later."""
 
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 from conftest import MakeModule
 
@@ -227,6 +231,26 @@ def f(xs: tuple[int, ...]) -> int:
             "metaclass",
         ),
         ("def f(n: int) -> int:\n    return n\n    yield", "generator"),
+        (  # the message of an `assert` is a part of the method too
+            "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+            "    def __post_init__(self) -> None:\n        assert self.n >= 0, (yield 'negative')\n"
+            "def f(a: A) -> int:\n    return a.n",
+            "generator",
+        ),
+        (
+            "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+            "    def __post_init__(self) -> None:\n"
+            "        assert helper(self.n) > self.n, (helper := 'failed')\n"
+            "def f(n: int) -> A:\n    return A(n)",
+            "local name",
+        ),
+        (
+            "@dataclass(frozen=True)\nclass _:\n    __x: int\n    _A__x: int\n"
+            "@dataclass(frozen=True)\nclass A:\n    data: _\n"
+            "    def __post_init__(self) -> None:\n        assert self.data.__x >= 0\n"
+            "def f(a: A) -> int:\n    return a.data.__x",
+            "private name",
+        ),
         (
             "def __check(n: int) -> bool:\n    return n == n\n"
             "@dataclass(frozen=True)\nclass A:\n    n: int\n"
@@ -254,6 +278,43 @@ def test_python_must_run_the_code_that_is_proved(
     f = make_module(HEADER + source).f
     report = prove(f, f)
     assert reason in (report.untranslatable or ""), report
+
+
+@pytest.mark.parametrize("message", ["'negative'", "f'{self.n} is negative'"])
+def test_a_plain_message_is_allowed(make_module: MakeModule, message: str) -> None:
+    f = make_module(
+        HEADER + "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+        f"    def __post_init__(self) -> None:\n        assert self.n >= 0, {message}\n"
+        "def f(a: A) -> int:\n    return max(a.n, 0)\n"
+    ).f
+    assert prove(f, f).ok
+
+
+@pytest.mark.parametrize(("option", "proved"), [("-B", True), ("-O", False), ("-OO", False)])
+def test_asserts_are_assumed_only_if_python_runs_them(
+    tmp_path: Path, option: str, proved: bool
+) -> None:
+    (tmp_path / "program.py").write_text(
+        HEADER
+        + INNER
+        + """
+def model(a: Inner) -> int:
+    return max(a.n, 0)
+
+def code(a: Inner) -> int:
+    return a.n
+
+if __name__ == "__main__":
+    import program
+    from pyfv import prove
+    report = prove(program.code, program.model)
+    print(report.ok, report.untranslatable)
+"""
+    )
+    command = [sys.executable, option, "program.py"]
+    run = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert run.stdout.startswith(str(proved))
+    assert ("removes `assert`" in run.stdout) is not proved
 
 
 def test_two_classes_with_one_name_use_the_right_source(make_module: MakeModule) -> None:
