@@ -115,6 +115,11 @@ def class_asserts(cls: type) -> tuple[ast.expr, ...]:
     if not is_only_dataclass(node.decorator_list, vars(inspect.getmodule(cls))):
         raise Untranslatable(f"{name} must have only the decorator @dataclass")
 
+    for field in dataclasses.fields(cls):
+        # For example, `__class__` cannot store a number, and `mro` has a method as its default.
+        if field.name.startswith("__") or hasattr(type, field.name):
+            raise Untranslatable(f"{name}: Python already uses the field name {field.name}")
+
     asserts: list[ast.expr] = []
     methods: list[ast.FunctionDef] = []
     for item in node.body:

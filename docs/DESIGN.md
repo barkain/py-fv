@@ -155,7 +155,7 @@ A refuted goal inside a loop needs care. Its example starts from arbitrary total
 | Expressions | `+ - *`, comparisons, `and or not`, conditional expressions, `min` and `max` of two values, field access | Attribute assignment, comprehensions, lambdas |
 | Division | `//` and `%` by a positive constant | `/`, and division by a variable |
 | Calls | Plain, typed, non-recursive functions without decorators, and dataclass constructors | Methods, generators, all other library calls, a function with the name of a local variable |
-| Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators |
+| Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro` |
 
 `int` is unbounded in Python, so it maps exactly to ℤ. z3 division is Euclidean and Python's is floor division. They agree for a positive divisor, which is why other divisors are rejected.
 

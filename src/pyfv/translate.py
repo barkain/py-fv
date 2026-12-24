@@ -180,12 +180,13 @@ def rules_of(tp: Any, value: Value) -> list[Rule]:
     if isinstance(tp, type) and dataclasses.is_dataclass(tp):
         if not isinstance(value, Record) or value.cls is not tp:
             raise Untranslatable(f"expected a {tp.__name__}")
+        asserts = class_asserts(tp)  # first, because it checks the fields too
         rules = [
             dataclasses.replace(rule, name=f"{key}.{rule.name}" if rule.name else key)
             for key, hint in hints(tp).items()
             for rule in rules_of(hint, value.fields[key])
         ]
-        if asserts := class_asserts(tp):
+        if asserts:
             scope = Scope(vars(tp)["__post_init__"].__globals__, tp)
             for node in asserts:
                 rules += assert_rules(node, value, scope)

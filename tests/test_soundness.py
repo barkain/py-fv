@@ -317,6 +317,28 @@ if __name__ == "__main__":
     assert ("removes `assert`" in run.stdout) is not proved
 
 
+@pytest.mark.parametrize("name", ["__class__", "__dict__", "__weakref__", "__doc__", "mro"])
+@pytest.mark.parametrize("call", ["A(n)", "A()"])
+def test_a_field_name_that_python_uses_is_rejected(
+    make_module: MakeModule, name: str, call: str
+) -> None:
+    f = make_module(
+        HEADER + f"@dataclass(frozen=True)\nclass A:\n    {name}: int\n"
+        f"def f(n: int) -> int:\n    return {call}.{name}\n"
+    ).f
+    assert f"already uses the field name {name}" in (prove(f, f).untranslatable or "")
+
+
+@pytest.mark.parametrize("name", ["self", "cls", "object", "type", "_A__n"])
+def test_a_normal_field_name_is_allowed(make_module: MakeModule, name: str) -> None:
+    f = make_module(
+        HEADER + f"@dataclass(frozen=True)\nclass A:\n    {name}: int\n"
+        f"def f(n: int) -> int:\n    return A(n).{name}\n"
+    ).f
+    assert f(3) == 3
+    assert prove(f, f).ok
+
+
 def test_two_classes_with_one_name_use_the_right_source(make_module: MakeModule) -> None:
     source = "if CHOICE:\n" + "else:\n".join(
         "    @dataclass(frozen=True)\n    class A:\n        n: int\n"
