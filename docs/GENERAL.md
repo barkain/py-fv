@@ -8,8 +8,8 @@ py-fv can read less than 1% of the typed functions that contain logic in public 
 
 | Typed functions with a result and with logic | Number | py-fv can read |
 | --- | --- | --- |
-| 53 packages for development | 25,120 | 0.24% to 0.53% |
-| 50 packages for evaluation | 18,051 | 0.02% to 0.28% |
+| 53 packages for development | 25,120 | 0.24% to 0.52% |
+| 50 packages for evaluation | 18,051 | 0.02% to 0.27% |
 
 About half of these functions have no side effects. They are the target of this design. Functions with input or output, locks or shared state stay outside. TLA+ and tests cover them.
 
@@ -58,8 +58,8 @@ The type is a part of the comparison because `True == 1` and `1 == 1.0` are true
 An expression has a static type. The IR uses these types:
 
 ```
-type ::= None | bool | int | str | float | tuple[type, ...] | record(class, fields)
-       | dict[type, type] | type "|" type
+type ::= None | bool | int | str | float | enum(class, members) | record(class, fields)
+       | tuple[type, ...] | Sequence[type] | dict[type, type] | type "|" type
 ```
 
 A value of a union is a list of alternatives. Each alternative has a condition, a type and a solver term. For example, `limit: int | None` has two alternatives:
@@ -71,7 +71,31 @@ A value of a union is a list of alternatives. Each alternative has a condition, 
 
 `x is None` and `isinstance(x, C)` select alternatives. The solver sees only simple sorts such as `Int` and `String`. One solver sort for all Python values would be simpler, but it hides the types from the solvers.
 
-### 3.3 Statements
+### 3.3 Enums
+
+An enum has a fixed number of members. So the solver sees a member as a small number, and it can decide each question about it. Three rules are necessary:
+
+- Two names with the same value are one member. Python calls the second name an alias.
+- A member of a `StrEnum` is equal to its text, but a member of an `Enum` is not. So the comparison with a `str` or an `int` depends on the base class. The truth value also depends on it.
+- An outcome contains the enum type. If the code returns `Color.RED` and the model returns `"red"`, the proof fails, also for a `StrEnum`.
+
+An enum has a metaclass, and the present rules reject this. So the linker needs a new check: it compares the name and the value of each member with the text. At first, it rejects `Flag`, and each enum with methods or with a value that is not a constant.
+
+### 3.4 Sequences
+
+`Sequence[T]` promises less than `tuple[T, ...]`. The value can be a list, a tuple or a class of the user. So the reader accepts only a `for` loop over it at first. It rejects `==`, because `[1] == (1,)` is false, and it rejects a `Sequence` as a result.
+
+### 3.5 Sorting
+
+A complete theory of sorting is difficult for the solvers. So `sorted` is an unknown function for them, with one property. The results are equal if both sides sort the same items in the same order, with the same `reverse` and with an equal key for each item. This is correct because `sorted` is deterministic. The order of the input matters, because `sorted` keeps the order of items with equal keys.
+
+- The key must be a pure function that gives an `int`, or a tuple of `int` values with a fixed length. It must not raise an exception.
+- The result has the same length as the input.
+- A loop that replaces `sorted` stays open. For example, the code finds the best item in a loop, and the model uses `sorted(items, key=f)[0]`.
+
+`min(items, key=f)` and `sorted(items, key=f)[0]` give the same item. But for an empty input, the first raises `ValueError` and the second `IndexError`. So they are not equal without a check for the empty input.
+
+### 3.6 Statements
 
 - Each step does one operation, and the order is explicit. So `f(a(), b())` has the same evaluation order as Python.
 - An operation that can fail has two exits: the next step, or an exception.
@@ -115,7 +139,8 @@ The first condition of C6 comes from a real error. The present translator did no
 ### 4.2 What the contract does not include
 
 - Time, memory, `RecursionError` and `MemoryError`.
-- The identity of objects, except `is None`, `is True` and `is False`.
+- The identity of objects, except `is None`, `is True`, `is False` and enum members.
+- A `Sequence` with its own iteration, or a list that changes during the call. The caller must give a normal list or tuple that stays the same.
 - The limit of 4,300 digits for a conversion between `int` and `str`.
 - The message, the cause and the traceback of an exception.
 
@@ -133,24 +158,24 @@ The reader rejects code that makes one of these visible, for example `str(error)
 
 ## 5. Feasibility
 
-We wrote 16 goals by hand with these encodings ([`probe.py`](../benchmarks/probe.py)). They use optional values, exceptions, text, sequences, division by a variable, a `dict` and `float`. Both solvers gave the expected answer for each goal, in less than three seconds. Two examples:
+We wrote 20 goals by hand with these encodings ([`probe.py`](../benchmarks/probe.py)). They use optional values, enums, exceptions, text, sequences, `sorted`, division by a variable, a `dict` and `float`. Both solvers gave the expected answer for each goal, in less than three seconds. Two examples:
 
 - `limit and n > limit` instead of `limit is not None and n > limit`: refuted with `limit=0, n=1`.
 - `prefix in name` instead of `name.startswith(prefix)`: refuted with `prefix="A", name="BA"`.
 
-This does not show that large functions are fast. Text combined with loops is the largest risk.
+This does not show that large functions are fast. Text combined with loops is the largest risk. We did not test `sorted` against a loop.
 
 ## 6. Steps
 
-The benchmark gives the order of the features for users. But exceptions and unions change the core, so they come first.
+The benchmark gives the order of the features for users. But exceptions and unions change the core, so they come first. Enums are rare in the benchmark (row 14 of 16). They still belong to step 2, because they need little work and no other feature.
 
 | Step | Content |
 | --- | --- |
 | 0 | The benchmark and this contract. |
 | 1 | IR, table and interpreter for the **present** subset. No new feature. The new translator replaces the old one. |
-| 2 | Exceptions, `None`, unions, `isinstance`, division by a variable. |
-| 3 | `str`. |
-| 4 | Sequences, `len`, `in`, index, comprehensions, all `for` loops over a parameter. |
+| 2 | Exceptions, `None`, unions, `isinstance`, enums, division by a variable. A `for` loop over `Sequence[T]`, with the same limits as the loop over a tuple. |
+| 3 | `str`, and the comparison of a `StrEnum` with a text. |
+| 4 | Sequences, `len`, `in`, index, comprehensions, all `for` loops over a parameter. `sorted`, if both sides use it. |
 | 5 | Methods, properties, calls through a dot, default arguments, `match`. |
 | 6 | `float`, `Decimal`, `dict`, dates. |
 
@@ -166,6 +191,7 @@ In step 1, all examples must give the same verdicts as before.
 ### Limits that stay
 
 - **Loops with a different structure.** The proof runs the loops of the code and the model in parallel. If one side has two loops and the other has one, py-fv needs a person or a smarter method. This is the main limit of the automation.
+- **A loop instead of `sorted`.** Section 3.5 explains this. The code and the model must both use `sorted`.
 - **`while`.** Termination is difficult to prove. A verdict for "equal if both stop" is weaker than `PROVED`. So `while` stays rejected until there is a clear name for this verdict.
 
 ## 7. Decisions

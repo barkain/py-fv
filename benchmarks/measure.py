@@ -26,11 +26,13 @@ import warnings
 import zipfile
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 CORPUS = Path(__file__).with_name("corpus.json")
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pyfv" / "corpus"
+ENUM_BASES = {"Enum", "StrEnum", "IntEnum", "TextChoices", "IntegerChoices"}  # not Flag
 SKIPPED = {"test", "tests", "testing", "migrations", "_vendor", "vendor", "node_modules"}
 
 METHODS = "methods, properties and other classes"
@@ -39,6 +41,8 @@ CALLS = "calls through a dot"
 SEQUENCES = "`tuple`, `list`, `len`, `in`, index"
 NONE = "`None` and `Optional`"
 LOOPS = "all loops and comprehensions"
+ENUMS = "enum classes"
+SORTING = "`sorted`, and `min` or `max` of a sequence"
 SYNTAX = "default arguments, `x: int = 1`, `:=`, `match`"
 ERRORS = "`raise`, `try`, `assert`"
 UNKNOWN = "unknown types, such as `Any`"
@@ -68,7 +72,8 @@ STATEMENTS: dict[type[ast.AST], str] = {
 BUILTINS = {
     **dict.fromkeys(("len", "list", "tuple", "reversed"), SEQUENCES),
     **dict.fromkeys(("sum", "any", "all", "range", "enumerate", "zip", "map"), LOOPS),
-    **dict.fromkeys(("filter", "sorted", "next", "iter"), LOOPS),
+    **dict.fromkeys(("filter", "next", "iter"), LOOPS),
+    "sorted": SORTING,
     **dict.fromkeys(("float", "round", "abs", "int", "divmod", "pow", "complex"), NUMBERS),
     **dict.fromkeys(("dict", "set", "frozenset"), MAPPINGS),
     **dict.fromkeys(("str", "repr", "chr", "ord", "format"), TEXT),
@@ -131,21 +136,33 @@ class Needs:
 def analyse(package: Package) -> tuple[str, int, list[Needs]]:
     """Return the number of functions, and the needs of each typed function with logic."""
     warnings.simplefilter("ignore")
-    total, found = 0, list[Needs]()
+    total, found, trees = 0, list[Needs](), list[ast.Module]()
     for content in package.files():
-        try:
-            tree = ast.parse(content)
-        except (SyntaxError, ValueError):
-            continue  # for example, a template
-        records = {n.name for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and is_record(n)}
+        with suppress(SyntaxError, ValueError):  # for example, a template
+            trees.append(ast.parse(content))
+    enums = {n.name for tree in trees for n in classes(tree) if is_enum(n)}
+    for tree in trees:
+        known = Classes({n.name for n in classes(tree) if is_record(n)}, enums)
         for function, is_method in functions(tree.body, False):
             total += 1
             if is_typed(function, is_method) and has_logic(function):
-                found.append(needs(function, is_method, records))
+                found.append(needs(function, is_method, known))
     return package.name, total, found
 
 
 type Function = ast.FunctionDef | ast.AsyncFunctionDef
+
+
+@dataclass(frozen=True, slots=True)
+class Classes:
+    """The names of classes with a meaning for py-fv."""
+
+    records: set[str]  # in the same file
+    enums: set[str]  # in the same package
+
+
+def classes(tree: ast.Module) -> Iterator[ast.ClassDef]:
+    return (node for node in ast.walk(tree) if isinstance(node, ast.ClassDef))
 
 
 def functions(body: list[ast.stmt], in_class: bool) -> Iterator[tuple[Function, bool]]:
@@ -185,7 +202,11 @@ def is_record(node: ast.ClassDef) -> bool:
     return "dataclass(" in options and "frozen=True" in options and not node.bases
 
 
-def needs(function: Function, is_method: bool, records: set[str]) -> Needs:
+def is_enum(node: ast.ClassDef) -> bool:
+    return any(ast.unparse(base).rpartition(".")[2] in ENUM_BASES for base in node.bases)
+
+
+def needs(function: Function, is_method: bool, known: Classes) -> Needs:
     missing, partial = set[str](), set[str]()
     args = function.args
     if is_method or function.decorator_list:
@@ -195,31 +216,29 @@ def needs(function: Function, is_method: bool, records: set[str]) -> Needs:
     if args.vararg or args.kwarg or args.defaults or any(args.kw_defaults):
         missing.add(SYNTAX)
     for annotation in [a.annotation for a in parameters(function, is_method)] + [function.returns]:
-        read_type(annotation, records, missing, partial)
+        read_type(annotation, known, missing, partial)
     names = {a.arg for a in parameters(function, is_method)}
     for node in (node for statement in function.body for node in ast.walk(statement)):
-        read_node(node, names, missing, partial)
+        read_node(node, names, known, missing, partial)
     return Needs(frozenset(missing), frozenset(partial - missing))
 
 
-def read_type(
-    node: ast.expr | None, records: set[str], missing: set[str], partial: set[str]
-) -> None:
+def read_type(node: ast.expr | None, known: Classes, missing: set[str], partial: set[str]) -> None:
     """Add the features that a type needs."""
     match node:
         case ast.Constant(value=None):
             missing.add(NONE)
         case ast.Constant(value=str() as text):
             try:
-                read_type(ast.parse(text.strip(), mode="eval").body, records, missing, partial)
+                read_type(ast.parse(text.strip(), mode="eval").body, known, missing, partial)
             except SyntaxError:
                 missing.add(UNKNOWN)
         case ast.BinOp(left=left, op=ast.BitOr(), right=right):
             is_none = [isinstance(p, ast.Constant) and p.value is None for p in (left, right)]
             if not any(is_none):
                 missing.add(UNIONS)
-            read_type(left, records, missing, partial)
-            read_type(right, records, missing, partial)
+            read_type(left, known, missing, partial)
+            read_type(right, known, missing, partial)
         case ast.Subscript(value=value, slice=part):
             name = ast.unparse(value).rpartition(".")[2]
             parts = part.elts if isinstance(part, ast.Tuple) else [part]
@@ -234,20 +253,26 @@ def read_type(
                 missing.add(TYPES.get(name, UNKNOWN))
             for item in parts[:1] if name == "Annotated" else parts:
                 if name != "Callable":
-                    read_type(item, records, missing, partial)
+                    read_type(item, known, missing, partial)
         case ast.Name() | ast.Attribute():
             name = ast.unparse(node).rpartition(".")[2]
             if name in TYPES:
                 missing.add(TYPES[name])
-            elif name not in ("int", "bool") and name not in records:
+            elif name in known.enums:
+                missing.add(ENUMS)
+            elif name not in ("int", "bool") and name not in known.records:
                 partial.add(METHODS)  # a class of another place: a frozen dataclass or not
         case _:
             missing.add(UNKNOWN)
 
 
-def read_node(node: ast.AST, names: set[str], missing: set[str], partial: set[str]) -> None:
+def read_node(
+    node: ast.AST, names: set[str], known: Classes, missing: set[str], partial: set[str]
+) -> None:
     """Add the features that one node of a function body needs."""
     match node:
+        case ast.Name(id=name) | ast.Attribute(attr=name, ctx=ast.Load()) if name in known.enums:
+            missing.add(ENUMS)
         case ast.For(iter=ast.Name(id=name), orelse=[]) if name in names:
             partial.add(LOOPS)
         case ast.List(ctx=ast.Store()) | ast.Tuple(ctx=ast.Store()):
@@ -258,7 +283,10 @@ def read_node(node: ast.AST, names: set[str], missing: set[str], partial: set[st
             missing.add(EFFECTS)  # a call without a use of its result
         case ast.Call(func=ast.Attribute()):
             partial.add(CALLS)  # `module.function()` or a method
-        case ast.Call(func=ast.Name(id=name)) if name not in ("min", "max"):
+        case ast.Call(func=ast.Name(id="min" | "max"), args=args, keywords=keywords):
+            if len(args) != 2 or keywords:
+                missing.add(SORTING)
+        case ast.Call(func=ast.Name(id=name)):
             if name in BUILTINS:
                 missing.add(BUILTINS[name])
             elif isinstance(getattr(builtins, name, None), type):

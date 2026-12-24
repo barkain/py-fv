@@ -92,6 +92,37 @@ def sequences() -> dict[str, tuple[Any, bool]]:
     }
 
 
+def enums() -> dict[str, tuple[Any, bool]]:
+    """An enum has a fixed number of members, so a member is a small number."""
+    score, limit, is_none = z3.Int("score"), z3.Int("limit"), z3.Bool("limit_is_none")
+    allow, block, log = (z3.IntVal(number) for number in range(3))
+    action = z3.Int("action")
+    is_member = z3.Or(*[action == member for member in (allow, block, log)])
+    code = z3.If(z3.And(z3.Not(is_none), score > limit), block, action)
+    model = z3.If(is_none, action, z3.If(score > limit, block, action))
+    return {
+        "a result that is an enum": (z3.Implies(is_member, code == model), True),
+        "each member is `BLOCK` or `LOG`": (
+            z3.Implies(is_member, z3.Or(action == block, action == log)),
+            False,
+        ),
+    }
+
+
+def sorting() -> dict[str, tuple[Any, bool]]:
+    """`sorted` is an unknown function. Equal inputs and equal keys give equal results."""
+    items = z3.SeqSort(z3.IntSort())
+    order, xs = z3.Function("sorted by the key", items, items), z3.Const("xs", items)
+    size = z3.Length(xs)
+    keeps_size = z3.Length(order(xs)) == size
+    code = choose(z3.Length(order(xs)) > 0, (NORMAL, order(xs)[0]), (INDEX_ERROR, OTHER))
+    model = choose(size == 0, (INDEX_ERROR, OTHER), (NORMAL, order(xs)[0]))
+    return {
+        "`sorted(xs)[0]` on both sides": (z3.Implies(keeps_size, same(code, model)), True),
+        "`sorted(xs) == xs`": (z3.Implies(keeps_size, order(xs) == xs), False),
+    }
+
+
 def division() -> dict[str, tuple[Any, bool]]:
     a, b = z3.Ints("a b")
     floor = z3.If(b > 0, a / b, (-a) / (-b))  # `/` of z3 is the Euclidean division
@@ -137,7 +168,7 @@ def floats() -> dict[str, tuple[Any, bool]]:
 
 
 def main() -> None:
-    groups = (optional_values, texts, sequences, division, mappings, floats)
+    groups = (optional_values, enums, texts, sequences, sorting, division, mappings, floats)
     goals = {name: goal for group in groups for name, goal in group().items()}
     for name, (claim, is_true) in goals.items():
         start = time.perf_counter()
