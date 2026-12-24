@@ -1,7 +1,7 @@
 """Compare the specification of each case with the one in a base version.
 
-The specification is the registration of the case and every repository file that its model and
-rules depend on. This includes the shared types, because a proof assumes them. If the
+The specification is the registration of the case and every repository file that py-fv reads for
+its model and rules. This includes the shared types, because a proof assumes them. If the
 specification is the same as in the base version, then the normal check already proves the new
 code against the base model. If it is different, a person must approve the change.
 
@@ -9,23 +9,28 @@ py-fv does the same work for both versions: it imports the version, and then `de
 the loaded modules. The base version needs a new process for this.
 """
 
-import io
 import json
 import os
 import pickle
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 from contextlib import suppress
-from dataclasses import asdict, dataclass
-from functools import partial
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from pyfv.annotations import is_record
-from pyfv.config import Case, System, import_program, read_cases, read_systems
+from pyfv.config import (
+    Case,
+    ProgramError,
+    System,
+    import_program,
+    read_cases,
+    read_systems,
+)
+from pyfv.git import checkout, environment, files, git, link_other_files
 from pyfv.prove import goals_for
 from pyfv.snapshot import MISSING, Snapshot, Tree, file_of, fingerprint, shown, take
 from pyfv.source import Untranslatable, load, one_proof
@@ -45,19 +50,15 @@ class BaseError(Exception):
     """The base version cannot be read."""
 
 
-def git(directory: Path, *arguments: str) -> bytes:
-    result = subprocess.run(["git", *arguments], cwd=directory, capture_output=True, check=False)
-    if result.returncode != 0:
-        raise BaseError(f"git {arguments[0]}: {result.stderr.decode().strip()}")
-    return result.stdout
-
-
 @dataclass(frozen=True, slots=True)
 class Specification:
     """The Python files of one case or system."""
 
     files: Snapshot
     problem: str | None = None  # why py-fv cannot read the model
+
+
+type Registered = tuple[dict[str, Case], dict[str, System]]
 
 
 def compare_with_base(
@@ -67,38 +68,56 @@ def compare_with_base(
 
     This process must have imported the new version. `search_path` is `sys.path` before that.
     """
-    root = Path(git(project, "rev-parse", "--show-toplevel").decode().strip()).resolve()
-    commit = git(project, "merge-base", ref, "HEAD").decode().strip()
-    tracked = names(git(root, "ls-files", "-z"))
-    tree = Tree(root, project, tracked, search_path, Path.cwd())
-    with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
-        archive = git(root, "archive", "--format=tar", commit)
+    root = Path(git(project, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
+    commit = git(project, "merge-base", ref, "HEAD").strip()
+    tree = Tree(root, project, files(root, "ls-files"), search_path, Path.cwd())
+    with checkout(root, commit) as (directory, missing):
+        link_other_files(root, directory)
+        base = tree.moved_to(directory, files(root, "ls-tree", "-r", "--name-only", commit))
+        after = describe(tree)
+        new = old = registered(tree)
+        before: dict[str, Specification] | str = {}
         try:
-            with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-                tar.extractall(directory, filter="data")
-        except tarfile.TarError as error:
-            raise BaseError(f"cannot copy the base version: {error}") from error
-        tracked = names(git(root, "ls-tree", "-r", "-z", "--name-only", commit))
-        base = tree.moved_to(Path(directory).resolve(), tracked)
-        before, after = describe_copy(base), describe(tree)
-        old, new = read_cases(base.project), read_cases(project)
-        results = [
-            compare_case(name, old.get(name), new[name], before, after[f"case {name}"], base, tree)
-            for name in new
+            old = registered(base)
+            if missing:
+                before = f"these submodules are not available: {', '.join(missing)}"
+            elif any(old):
+                before = describe_copy(base)
+        except ProgramError as error:  # a pull request must be able to correct this
+            before = str(error)
+        comparisons = [
+            compare_case(name, old[0].get(name), case, before, after[f"case {name}"], base, tree)
+            for name, case in new[0].items()
         ]
-        results += [
-            Comparison(name, "CASE REMOVED", needs_approval=True) for name in old if name not in new
+        comparisons += [
+            Comparison(name, "CASE REMOVED", needs_approval=True) for name in old[0].keys() - new[0]
         ]
-        first, second = read_systems(base.project), read_systems(project)
-        for name in first | second:
-            results.append(
-                compare_system(name, first.get(name), second.get(name), before, after, base, tree)
-            )
-    return commit, results
+        comparisons += [
+            compare_system(name, old[1].get(name), new[1].get(name), before, after, base, tree)
+            for name in old[1] | new[1]
+        ]
+        if not any(old):
+            comparisons += removed_projects(base, tree)
+    return commit, comparisons
 
 
-def names(output: bytes) -> frozenset[str]:
-    return frozenset(filter(None, output.decode(errors="surrogateescape").split("\0")))
+def registered(tree: Tree) -> Registered:
+    if not (tree.project / "pyproject.toml").resolve().is_relative_to(tree.root):
+        raise ProgramError("pyproject.toml is not in this git repository")
+    return read_cases(tree.project), read_systems(tree.project)
+
+
+def removed_projects(base: Tree, tree: Tree) -> list[Comparison]:
+    """The project does not exist in the base version. It can be another project that moved."""
+    removed = []
+    for file in sorted(name for name in base.tracked if Path(name).name == "pyproject.toml"):
+        folder = Path(file).parent
+        with suppress(ProgramError):  # for example a file for a test
+            old, new = (replace(each, project=each.root / folder) for each in (base, tree))
+            if any(registered(old)) and not any(registered(new)):
+                details = ("compare its models with the new cases",)
+                removed.append(Comparison(str(folder), "PROJECT REMOVED", details, True))
+    return removed
 
 
 def describe(tree: Tree) -> dict[str, Specification]:
@@ -109,13 +128,12 @@ def describe(tree: Tree) -> dict[str, Specification]:
     }
     for name, system in read_systems(tree.project).items():
         used[f"system {name}"] = list(system.operators.values())
-    return {
-        name: Specification(
-            take(tree, [reference.partition(":")[0] for reference in references]),
-            next(filter(None, map(problem_of, references)), None),
-        )
-        for name, references in used.items()
-    }
+    described = {}
+    for name, references in used.items():
+        with one_proof() as proof:
+            problem = next(filter(None, map(problem_of, references)), None)
+        described[name] = Specification(take(tree, proof.modules), problem)
+    return described
 
 
 def problem_of(reference: str) -> str | None:
@@ -138,8 +156,6 @@ def read_everything(target: Any) -> None:
 
 def describe_copy(copy: Tree) -> dict[str, Specification] | str:
     """Describe another version in a new process. Return a text if this version does not run."""
-    if not (read_cases(copy.project) or read_systems(copy.project)):
-        return {}
     result = run(copy, "base.answer(copy)")
     if result.returncode != 0 or not result.stdout:
         return (result.stderr.splitlines() or ["the program stops during the import"])[-1]
@@ -167,7 +183,12 @@ def run(copy: Tree, action: str, *options: str) -> subprocess.CompletedProcess[s
     copy.folder.mkdir(parents=True, exist_ok=True)
     command = [sys.executable, "-P", "-B", "-c", code, str(copy.project), *options]
     result = subprocess.run(
-        command, cwd=copy.folder, input=pickle.dumps(copy), capture_output=True, check=False
+        command,
+        cwd=copy.folder,
+        env=environment(),
+        input=pickle.dumps(copy),
+        capture_output=True,
+        check=False,
     )
     output, errors = (text.decode(errors="replace") for text in (result.stdout, result.stderr))
     return subprocess.CompletedProcess(command, result.returncode, output, errors)
@@ -201,11 +222,14 @@ def compare_system(
 
 
 def tla_files(tree: Tree, system: System) -> Snapshot:
-    files = {
-        str(file.relative_to(tree.project, walk_up=True)): fingerprint(file)
-        for file in spec_files(tree.project, system)
-    }
-    return {name: (name, digest) for name, digest in files.items()}
+    found: Snapshot = {}
+    for file in spec_files(tree.project, system):
+        name = str(file.relative_to(tree.project, walk_up=True))
+        is_own = file.resolve().is_relative_to(tree.root)
+        if not is_own and not tree.new:
+            raise RuntimeError(f"{name} is not in this git repository")
+        found[name] = (name, fingerprint(file.read_bytes(), is_python=False) if is_own else MISSING)
+    return found
 
 
 def readable(specification: Specification) -> Specification:
@@ -230,9 +254,9 @@ def compare_case(
     tree: Tree,
 ) -> Comparison:
     # Compare the paths too, because one file can have two module names.
-    code = {shown(tree, file) for file in map(partial(file_of, tree), code_modules(new)) if file}
-    if shared := code & {path for path, _ in after.files.values()}:
-        details = (f"the model uses {', '.join(shared)}, so the model is not independent",)
+    file = file_of(tree, code_module(new))
+    if file and shown(tree, file) in {path for path, _ in after.files.values()}:
+        details = (f"the model uses {shown(tree, file)}, so the model is not independent",)
         return Comparison(name, "MODEL DEPENDS ON THE CODE", details, needs_approval=True)
     readable(after)
     if old is None:
@@ -248,18 +272,18 @@ def compare_case(
     if earlier.problem:
         changes.append(f"The old model is not complete: {earlier.problem}")
     elif any(digest == MISSING for _, digest in earlier.files.values()):
-        changes.append("The old model needs files that moved, so py-fv did not check it.")
+        changes.append("The old model needs files that are not in the base version.")
     elif old.code == new.code:
         changes += check_old_model(name, earlier.files, after.files, base, tree)
     return Comparison(name, "MODEL CHANGED", tuple(changes), needs_approval=True)
 
 
-def code_modules(case: Case) -> set[str]:
-    """Return the module of the registration, and the one that really contains the function."""
-    modules = {case.code.partition(":")[0]}
-    with suppress(Untranslatable):  # then the check of this case fails too
-        modules.add(load(case.code).__module__)
-    return modules
+def code_module(case: Case) -> str:
+    """Return the module that really contains the function. The registration can use another one."""
+    try:
+        return str(load(case.code).__module__)
+    except Untranslatable:  # then the check of this case fails too
+        return case.code.partition(":")[0]
 
 
 def changed_files(before: Snapshot, after: Snapshot) -> list[str]:
@@ -280,19 +304,19 @@ def check_old_model(
 
     This uses a copy of the new version, in which all files of the specification are the old ones.
     """
-    listed = names(git(new.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"))
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
-        copy = new.moved_to(Path(directory).resolve(), new.tracked)
-        for file in filter(None, listed):
-            source, target = new.root / file, copy.root / file
-            if source.is_symlink() or source.is_file():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, target, follow_symlinks=False)
-        for path, _ in after.values():
-            (copy.project / path).unlink(missing_ok=True)
+        copy = new.moved_to(Path(directory).resolve(), new.tracked | base.tracked)
+        for file in files(new.root, "ls-files", "--cached", "--others", "--exclude-standard"):
+            source = new.root / file
+            is_real = source.parent == source.parent.resolve()  # else git lists an old file
+            if is_real and (source.is_symlink() or source.is_file()):
+                put(copy, Path(file), source)
+        link_other_files(new.root, copy.root)
+        for module, (path, _) in after.items():
+            if module in before and before[module][0] != path:  # it can hide the old file
+                put(copy, place(new, path), None)
         for path in ("pyproject.toml", *(path for path, _ in before.values())):
-            (copy.project / path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(base.project / path, copy.project / path)
+            put(copy, place(base, path), base.root / place(base, path))
         # The program can choose its files, so look at the ones that it really uses.
         used = describe_copy(copy)
         if isinstance(used, str):
@@ -306,3 +330,20 @@ def check_old_model(
         error = (result.stderr.splitlines() or ["unknown error"])[-1]
         return [f"The new code does not run with the old specification: {error}"]
     return ["The new code does not agree with the old specification:", *result.stdout.splitlines()]
+
+
+def place(tree: Tree, path: str) -> Path:
+    """Return the path from the root of the repository for a path from the project."""
+    return Path(os.path.normpath(tree.project.resolve() / path)).relative_to(tree.root)
+
+
+def put(copy: Tree, path: Path, source: Path | None) -> None:
+    """Replace a file of a copy. Never write through a link, because it can leave the copy."""
+    for parent in reversed(path.parents):
+        if (copy.root / parent).is_symlink() or (copy.root / parent).is_file():
+            (copy.root / parent).unlink()
+    target = copy.root / path
+    target.unlink(missing_ok=True)
+    if source:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target, follow_symlinks=False)

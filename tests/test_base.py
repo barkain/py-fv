@@ -329,7 +329,7 @@ def test_a_new_path_to_shared_code(project: Project, monkeypatch: pytest.MonkeyP
     code, output = project.check(base="HEAD")
     assert code == 3, output
     assert "billing: MODEL CHANGED\n  ../new/common/prices.py" in output
-    assert "did not check it" in output
+    assert "The old model needs files that are not in the base version." in output
     assert project.check("--accept-model-changes", base="HEAD")[0] == 0
 
 
@@ -567,7 +567,12 @@ def test_model_that_uses_the_code_with_another_name(
     project: Project, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("PYTHONPATH", str(project.path.parent))
-    project.edit("models/billing.py", "from shop", "import project.shop.billing\nfrom shop")
+    project.add(
+        "models/billing.py",
+        "from project.shop.billing import charge as code\nfrom shop.domain import Cents\n\n"
+        "def charge(price: Cents, paid: Cents) -> Cents:\n    return code(price, paid)\n\n"
+        "def rules(result: Cents, price: Cents) -> bool:\n    return result <= price\n",
+    )
     code, output = project.check()
     assert "MODEL DEPENDS ON THE CODE" in output
     assert code == 3

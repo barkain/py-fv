@@ -30,6 +30,8 @@ from pyfv.translate import (
     Translator,
     Value,
     fresh,
+    rules_of,
+    shown_name,
     text_of,
 )
 
@@ -116,7 +118,7 @@ def expression(value: Value) -> str:
         case z3.Z3_OP_FALSE:
             return "FALSE"
         case z3.Z3_OP_UNINTERPRETED if not parts:
-            return str(value.decl().name())
+            return shown_name(value)
         case z3.Z3_OP_ITE:
             return f"(IF {parts[0]} THEN {parts[1]} ELSE {parts[2]})"
         case z3.Z3_OP_NOT:
@@ -147,7 +149,27 @@ def operator(name: str, target: Any) -> str:
     for goal in translator.goals:
         if solve(goal, GOAL_TIMEOUT_MS).status is not Status.PROVED:
             raise Untranslatable(f"{target.__name__}: not proved: {goal.name}")
-    return f"{name}({', '.join(inputs)}) ==\n    {expression(result)}"
+    head = f"{name}({', '.join(inputs)}) ==\n    "
+    if is_class or not inputs:
+        return head + expression(result)
+    # The proof is only about valid inputs, so TLC must stop for all others.
+    valid = " /\\ ".join(is_valid(types[k], value) for k, value in inputs.items())
+    # TLC stops at a function without values, and it shows the argument.
+    error = f'[none \\in {{}} |-> none]["{name}: an input is not valid for its type"]'
+    return f"{head}IF {valid}\n    THEN {expression(result)}\n    ELSE {error}"
+
+
+def is_valid(tp: Any, value: Value) -> str:
+    """Write the condition that a value belongs to a type."""
+    rules = [expression(rule.claim) for rule in rules_of(tp, value) if rule.assumable]
+    return " /\\ ".join([*sorts(value), *rules])
+
+
+def sorts(value: Value) -> list[str]:
+    if isinstance(value, Record):
+        return [text for part in value.fields.values() for text in sorts(part)]
+    sets = {z3.IntSort(): "Int", z3.BoolSort(): "BOOLEAN"}  # a text has a rule of its own
+    return [rf"{expression(value)} \in {sets[value.sort()]}"] if value.sort() in sets else []
 
 
 def generate(module: str, operators: dict[str, Any]) -> str:
@@ -376,9 +398,17 @@ def read_output(code: int, output: str, limits: Sequence[str] = ()) -> Result:
             return Result(False, "FAILED", ("no state was found, so nothing was checked",))
         size = f"{states[-1]} states, limited by {', '.join(limits)}" if limits else ""
         return Result(True, f"CHECKED ({size or f'all {states[-1]} states'})")
-    lines = output[output.find("Error:") :].splitlines() if "Error:" in output else ["no result"]
-    errors = [line for line in lines if line.startswith("Error:") and "behavior" not in line]
-    return Result(False, "FAILED", (*(errors or lines[:20]), *steps("\n".join(lines))))
+    text = output[output.find("Error:") :] if "Error:" in output else "no result"
+    parts = [
+        part.splitlines() for part in re.split(r"^(?=Error:|State \d+:)|\n\n", text, flags=re.M)
+    ]
+    errors = [
+        line if line.startswith("Error:") else f"  {line}"
+        for part in parts
+        if part and part[0].startswith("Error:") and "behavior" not in part[0]
+        for line in part
+    ]
+    return Result(False, "FAILED", (*(errors or text.splitlines()[:20]), *steps(text)))
 
 
 def steps(output: str) -> list[str]:

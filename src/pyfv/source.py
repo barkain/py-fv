@@ -23,6 +23,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache, wraps
 from importlib.util import resolve_name
+from itertools import pairwise
 from pathlib import Path
 from types import (
     CellType,
@@ -56,18 +57,30 @@ class Untranslatable(Exception):
 
 # --- Facts about objects ---------------------------------------------------------------------
 
-# Function and id of the object -> the object and the result. None means that no proof is active.
-FACTS: ContextVar[dict[tuple[str, int], tuple[Any, Any]] | None] = ContextVar("FACTS", default=None)
+
+@dataclass(frozen=True, slots=True)
+class Proof:
+    """What py-fv knows during one proof."""
+
+    facts: dict[tuple[str, int], tuple[Any, Any]]  # function, id of the object -> object, result
+    modules: set[str]  # each module whose text py-fv has read
+
+
+PROOF: ContextVar[Proof | None] = ContextVar("PROOF", default=None)
 
 
 @contextmanager
-def one_proof() -> Iterator[None]:
+def one_proof() -> Iterator[Proof]:
     """In this block, no code of the project runs. So a fact about an object stays true."""
-    token = FACTS.set({})
+    if active := PROOF.get():
+        yield active
+        return
+    proof = Proof({}, set())
+    token = PROOF.set(proof)
     try:
-        yield
+        yield proof
     finally:
-        FACTS.reset(token)
+        PROOF.reset(token)
 
 
 def fact[T](function: Callable[[Any], T]) -> Callable[[Any], T]:
@@ -75,13 +88,13 @@ def fact[T](function: Callable[[Any], T]) -> Callable[[Any], T]:
 
     @wraps(function)
     def remembered(target: Any) -> T:
-        facts = FACTS.get()
-        if facts is None:
+        proof = PROOF.get()
+        if proof is None:
             return function(target)
         key = (function.__name__, id(target))
-        if key not in facts:
-            facts[key] = (target, function(target))
-        result: T = facts[key][1]
+        if key not in proof.facts:
+            proof.facts[key] = (target, function(target))
+        result: T = proof.facts[key][1]
         return result
 
     return remembered
@@ -121,6 +134,17 @@ def read(content: bytes) -> Source:
         for name in defined_names(statement)
         if changes[name] == 1 and name not in by_function
     }
+    # `import shop.domain` and `import shop.billing` define the name `shop` in the same way.
+    packages = Counter(
+        alias.name.partition(".")[0]
+        for statement in tree.body
+        if isinstance(statement, ast.Import)
+        for alias in statement.names
+        if not alias.asname
+    )
+    for name, count in packages.items():
+        if count == changes[name] and name not in by_function:
+            definitions[name] = ast.Import([ast.alias(name)])
     return Source(tree, codes, definitions)
 
 
@@ -192,6 +216,12 @@ class Module:
 
     @property
     def source(self) -> Source:
+        """The text of the module. This is the only place where py-fv reads code of the project.
+
+        So `Proof.modules` contains each file on which a result depends.
+        """
+        if proof := PROOF.get():
+            proof.modules.add(self.name)
         path = self.path
         is_python = path is not None and path.suffix == ".py" and path.is_file()
         return read(path.read_bytes() if path and is_python else b"")
@@ -199,8 +229,7 @@ class Module:
     def imported(self, name: str) -> "Module":
         """Return a module that this one imports.
 
-        This is the only way from a file to another file. So the `import` statements of a model
-        lead to every file that py-fv reads for it. `snapshot.take` depends on this.
+        Without this rule, `shop.domain` could work only because another file imports it.
         """
         package = package_of(self.name, self.path) if self.path else ""
         if name not in imports(self.source.tree, package):
@@ -341,10 +370,15 @@ def function_node(function: Any) -> ast.FunctionDef:
 def check_whole_body(node: ast.FunctionDef, function: Any, module: Module) -> None:
     """Reject code that changes how the whole function runs.
 
-    The translation skips unreachable code and the message of an `assert`. Python compiles them
-    too, so a `yield` or a new local name in such a place still changes the function.
+    The translation does not read unreachable code or the message of an `assert`. Python compiles
+    them too, so for example a `global` or a `yield` in such a place changes the function.
     """
     code = function.__code__
+    for part in ast.walk(node):
+        for body in (getattr(part, "body", None), getattr(part, "orelse", None)):
+            for statement, following in pairwise(body if isinstance(body, list) else ()):
+                if stops(statement):
+                    raise reject(following, module, "nothing runs this line. Remove it")
     if code.co_flags & SPECIAL:
         raise Untranslatable(f"{function.__qualname__} is a generator, so nothing runs it")
     if function.__builtins__ is not vars(builtins):
@@ -354,6 +388,16 @@ def check_whole_body(node: ast.FunctionDef, function: Any, module: Module) -> No
     for call in ast.walk(node):
         if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in local:
             raise reject(call, module, "this calls a local name")
+
+
+def stops(statement: ast.stmt) -> bool:
+    """Return True if no path goes to the next statement."""
+    match statement:
+        case ast.Return() | ast.Continue():
+            return True
+        case ast.If(body=[*_, last], orelse=[*_, other]):
+            return stops(last) and stops(other)
+    return False
 
 
 # --- Dataclasses -----------------------------------------------------------------------------
@@ -373,8 +417,8 @@ def class_node(cls: Any) -> ast.ClassDef:
     if node.bases or node.keywords or node.type_params:
         raise Untranslatable(f"{name} must not have base classes or other class arguments")
     options = dataclass_options(node, module)
-    if not options.get("frozen") or not options.get("init", True):
-        raise Untranslatable(f"{name} must have only the decorator @dataclass(frozen=True)")
+    if not options.get("frozen") or not options.get("init", True) or not options.get("eq", True):
+        raise Untranslatable(f"{name} must be frozen, and must not use init=False or eq=False")
 
     fields: list[str] = []
     methods: list[ast.FunctionDef] = []

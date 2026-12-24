@@ -76,10 +76,9 @@ py-fv compares your files with the last common commit of `HEAD` and `origin/main
 The **specification** of a case has these parts:
 
 - The registration in `pyproject.toml`.
-- The files of the model and the rules.
-- All files of the git repository that these files import. This includes the shared types, because a proof assumes them.
+- Each file of the git repository that py-fv reads for the model and the rules. This includes the shared types, because a proof assumes them.
 
-Comments and formatting are not a change.
+Comments and formatting are not a change. An `import` that the model does not use is not a part of the specification.
 
 | Message | Meaning | Approval necessary |
 | --- | --- | --- |
@@ -89,12 +88,17 @@ Comments and formatting are not a change.
 | `CASE REMOVED` | py-fv no longer checks this function. | Yes |
 | `SPECIFICATION CHANGED` | The TLA+ files, the registration or the Python models of a system are different. | Yes |
 | `SYSTEM REMOVED` | py-fv no longer checks this system. | Yes |
-| `MODEL NOT COMPARED` | The base version does not run here, for example because the change removes a package. So its meaning is not known. | Yes |
-| `MODEL DEPENDS ON THE CODE` | The model imports the production code. The proof has no value. | Yes. Correct the model. |
+| `PROJECT REMOVED` | Your project is new in this folder, but another project disappeared. Perhaps it only moved. Compare the old and the new models. | Yes |
+| `MODEL NOT COMPARED` | The base version does not run here, for example because the change removes a package or a git submodule. So its meaning is not known. | Yes |
+| `MODEL DEPENDS ON THE CODE` | The model uses the file of the production function. The proof has no value. | Yes. Correct the model. |
 
 ### Shared code in a monorepo
 
-A model can use code outside the project folder, for example with `PYTHONPATH`, a symbolic link or an editable package. py-fv compares these files too. For the base version, it uses the same folders and links of the base commit. Files that are not in git, such as a virtual environment or a generated file, come from the new version.
+A model can use code outside the project folder, for example with `PYTHONPATH`, a symbolic link or an editable package. py-fv compares these files too.
+
+For the base version, py-fv makes a temporary checkout with `git worktree`, and it removes this checkout at the end. The base version uses the same folders in it, with its own files and links. It also gets the submodules, if they are available. Files that are not in git, such as a virtual environment or a generated file, come from the new version. If the model itself uses such a file, py-fv always reports `MODEL CHANGED`.
+
+> **Limit:** git does not contain the environment of a CI job. So the base version runs with the environment of the new version. If a pull request changes `PYTHONPATH` in a workflow file, the model can use another file, and py-fv does not notice this. Code owners must review the workflow files, as in the setup below.
 
 If py-fv cannot compare a file, the exit code is 2:
 

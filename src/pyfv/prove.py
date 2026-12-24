@@ -129,7 +129,10 @@ def lockstep(t: Translator, code: Loop, model: Loop, rules: Function | None, inp
 def require_rules(t: Translator, rules: Function | None, result: Value, inputs: Env) -> None:
     if rules is None:
         return
-    first, *others = signature(rules).parameters
+    names = list(signature(rules).parameters)
+    if not names:
+        raise Untranslatable(f"{rules.__name__} needs a parameter for the result")
+    first, *others = names
     if unknown := [name for name in others if name not in inputs]:
         raise Untranslatable(f"{rules.__name__}: unknown parameters {', '.join(unknown)}")
     claim = t.call(rules, {first: result, **{name: inputs[name] for name in others}})

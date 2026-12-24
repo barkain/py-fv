@@ -11,8 +11,8 @@ from pyfv.config import (
     import_program,
     read_cases,
     read_systems,
-    unknown_tables,
 )
+from pyfv.git import GitError
 from pyfv.prove import Report, prove
 from pyfv.source import Untranslatable, load
 from pyfv.tla import ToolsError, check_system
@@ -79,23 +79,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     options = parser.parse_args(argv)
     project: Path = options.project.absolute()
-    if unknown := unknown_tables(project):
-        print(f"Unknown names in [tool.pyfv]: {', '.join(unknown)}", file=sys.stderr)
+    try:
+        cases, systems = read_cases(project), read_systems(project)
+    except ProgramError as error:
+        print(error, file=sys.stderr)
         return 2
-    cases, systems = read_cases(project), read_systems(project)
-    if options.only:
+    everything = cases, systems
+    if options.only is not None:
         cases = {name: case for name, case in cases.items() if name == options.only}
         systems = {name: item for name, item in systems.items() if name == options.only}
-    if not cases and not systems and (options.only or not options.base):
+    if not cases and not systems and (options.only is not None or options.base is None):
         print("No matching cases or systems in [tool.pyfv]", file=sys.stderr)
         return 2
     sys.path.insert(0, str(project))
     search_path = tuple(sys.path)
     try:
-        if options.base:  # the comparison always reads all cases
-            import_program(project, read_cases(project), read_systems(project))
-        else:
-            import_program(project, cases, systems)
+        # The comparison always reads all cases.
+        import_program(project, *((cases, systems) if options.base is None else everything))
     except ProgramError as error:
         print(error, file=sys.stderr)
         return 2
@@ -120,10 +120,10 @@ def main(argv: list[str] | None = None) -> int:
         passed &= result.ok
 
     accepted = True
-    if options.base:
+    if options.base is not None:
         try:
             accepted = show_comparison(project, options.base, search_path)
-        except (BaseError, RuntimeError) as error:
+        except (BaseError, GitError, ProgramError, RuntimeError) as error:
             print(f"Cannot compare with {options.base}: {error}", file=sys.stderr)
             return 2
         if not accepted:

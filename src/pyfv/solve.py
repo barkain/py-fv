@@ -10,7 +10,7 @@ from enum import StrEnum
 import cvc5
 import z3
 
-from pyfv.translate import Goal, Term, text_of
+from pyfv.translate import Goal, Term, shown_name, text_of
 
 
 class Answer(StrEnum):
@@ -50,7 +50,7 @@ def solve(goal: Goal, timeout_ms: int) -> Check:
     example: dict[str, str] = {}
     if first is Answer.REFUTED:
         found = solver.model()
-        example = {str(d): show(found[d]) for d in sorted(found.decls(), key=str)}
+        example = {shown_name(d): show(found[d]) for d in sorted(found.decls(), key=str)}
     second = ask_cvc5(solver.to_smt2(), timeout_ms)
     status = combine(first, second)
     return Check(goal.name, goal.where, status, {"z3": first, "cvc5": second}, example)

@@ -139,7 +139,13 @@ def fresh(tp: Any, name: str) -> Value:
     """Create a symbolic value that stands for every value of a type."""
     if is_record(tp):
         return Record(tp, {k: fresh(h, f"{name}.{k}") for k, h in field_types(tp).items()})
-    return z3.Const(name, sort_of(tp))
+    # The space makes the name different from the words of the solvers, such as `store`.
+    return z3.Const(f"{name} ", sort_of(tp))
+
+
+def shown_name(term: Any) -> str:
+    """Return the name of a constant or of its declaration without this space."""
+    return str(term.name() if isinstance(term, z3.FuncDeclRef) else term.decl().name()).rstrip()
 
 
 def sort_of(tp: Any) -> Any:
@@ -252,9 +258,13 @@ class Translator:
     def check_possible(self, what: str) -> None:
         """Reject contradictory assumptions: they would make every claim true."""
         solver = z3.Solver()
+        solver.set("timeout", 10_000)
         solver.add(*self.premises)
-        if solver.check() == z3.unsat:
-            raise Untranslatable(f"no value satisfies the types of {what}")
+        match solver.check():
+            case z3.unsat:
+                raise Untranslatable(f"no value satisfies the types of {what}")
+            case z3.unknown:
+                raise Untranslatable(f"z3 cannot find a value for the types of {what}")
 
     @contextmanager
     def given(self, what: str, *values: tuple[str, Any, Value]) -> Iterator[None]:

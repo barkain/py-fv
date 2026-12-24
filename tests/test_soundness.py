@@ -230,7 +230,7 @@ def f(xs: tuple[int, ...]) -> int:
             "def f(n: int) -> int:\n    return A(n).n",
             "metaclass",
         ),
-        ("def f(n: int) -> int:\n    return n\n    yield", "generator"),
+        ("def f(n: int) -> int:\n    return n\n    yield", "nothing runs this line"),
         (  # the message of an `assert` is a part of the method too
             "@dataclass(frozen=True)\nclass A:\n    n: int\n"
             "    def __post_init__(self) -> None:\n        assert self.n >= 0, (yield 'negative')\n"
@@ -398,3 +398,64 @@ def test_two_classes_with_one_name_use_the_right_source(make_module: MakeModule)
         )
         accepted = prove(module.f, module.f).ok
         assert not (accepted and choice == "True")
+
+
+BIG = "def big(n: int) -> int:\n    return 0 if n > 9 else n\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    if n > 9:\n        return 0\n        global t\n    t = n\n",
+        "    if n > 9:\n        return 0\n    else:\n        return n\n    global t\n    t = n\n",
+        "    if n > 9:\n        if n > 99:\n            return 1\n        else:\n"
+        "            return 0\n        global t\n    t = n\n",
+    ],
+)
+def test_a_line_that_never_runs_can_change_the_function(make_module: MakeModule, body: str) -> None:
+    """Another function can change `t`, if it is global. The translation did not read this line."""
+    module = make_module(f"{HEADER}{BIG}\ndef code(n: int) -> int:\n{body}    return t\n")
+    report = prove(module.code, module.big)
+    assert "nothing runs this line" in (report.untranslatable or ""), report
+
+
+def test_equality_must_compare_the_fields(make_module: MakeModule) -> None:
+    """With `eq=False`, the results of the code and the model are never equal in Python."""
+    source = "@dataclass(frozen=True, eq=False)\nclass A:\n    n: int\n\n"
+    module = make_module(f"{HEADER}{source}def f(n: int) -> A:\n    return A(n)\n")
+    assert module.f(1) != module.f(1)
+    assert "eq=False" in (prove(module.f, module.f).untranslatable or "")
+
+
+WORDS = "store select concat ite xor is_int to_int bag tuple par abs mod div match exists let _"
+
+
+@pytest.mark.parametrize("name", WORDS.split())
+def test_a_name_can_be_a_word_of_the_solvers(make_module: MakeModule, name: str) -> None:
+    source = f"def f({name}: int) -> int:\n    return {name} if {name} > 0 else 0\n"
+    module = make_module(f"{source}\ndef g({name}: int) -> int:\n    return max({name}, 0)\n")
+    assert prove(module.f, module.g).ok
+    module = make_module(f"{source}\ndef g({name}: int) -> int:\n    return {name}\n")
+    (failure,) = prove(module.f, module.g).failures
+    assert list(failure.example) == [name]
+    assert failure.status is Status.REFUTED
+    assert len(set(failure.answers.values())) == 1
+
+
+def test_z3_must_find_a_value_for_the_types(make_module: MakeModule) -> None:
+    """No natural numbers have this property, and z3 does not find an answer for it."""
+    module = make_module(
+        f"{HEADER}@dataclass(frozen=True)\nclass A:\n    a: int\n    b: int\n    c: int\n\n"
+        "    def __post_init__(self) -> None:\n"
+        "        assert self.a > 0 and self.b > 0 and self.c > 0\n"
+        "        assert self.a * self.a * self.a + self.b * self.b * self.b "
+        "== self.c * self.c * self.c\n\ndef f(x: A) -> int:\n    return 1\n"
+    )
+    assert "cannot find a value" in (prove(module.f, module.f).untranslatable or "")
+
+
+def test_a_rule_needs_a_parameter(make_module: MakeModule) -> None:
+    module = make_module(
+        "def f(n: int) -> int:\n    return n\n\ndef r() -> bool:\n    return 1 < 2\n"
+    )
+    assert "needs a parameter" in (prove(module.f, module.f, module.r).untranslatable or "")

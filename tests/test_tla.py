@@ -432,3 +432,45 @@ def f(xs: tuple[int, ...]) -> int:
 def test_loop_in_an_operator_is_rejected(make_module: MakeModule) -> None:
     with pytest.raises(Untranslatable):
         generate("M", {"F": make_module(LOOP).f})
+
+
+ACCOUNT = """
+from dataclasses import dataclass
+from typing import Annotated
+from annotated_types import Ge
+
+@dataclass(frozen=True)
+class Row:
+    n: int
+
+    def __post_init__(self) -> None:
+        assert 0 <= self.n <= 3
+
+def add(row: Row, k: Annotated[int, Ge(0)]) -> Row:
+    return Row(row.n + k) if row.n + k <= 3 else row
+"""
+
+ACCOUNTS = """---- MODULE Rows ----
+EXTENDS Integers, RowsPython
+VARIABLE row
+Init == row = [n |-> 0]
+Next == \\E k \\in {VALUES} : row' = IF row.n > -2 THEN Add(row, k) ELSE row
+Limit == row.n <= 3
+====
+"""
+
+
+@pytest.mark.parametrize(
+    ("values", "is_valid"), [("0, 1, 2", True), ("-1, 1", False), ('"a"', False)]
+)
+def test_an_operator_accepts_only_valid_inputs(
+    tmp_path: Path, make_module: MakeModule, values: str, is_valid: bool
+) -> None:
+    """In Python, `add(Row(0), -1)` raises an error. So the result of the operator is unknown."""
+    (tmp_path / "Rows.tla").write_text(ACCOUNTS.replace("VALUES", values))
+    (tmp_path / "Rows.cfg").write_text("INIT Init\nNEXT Next\nINVARIANT Limit\n")
+    add = make_module(ACCOUNT).add
+    result = check_system(tmp_path, System("Rows.tla", {"Add": "target"}), lambda _: add)
+    assert result.ok == is_valid, result
+    if values == "-1, 1":
+        assert "Add: an input is not valid for its type" in "\n".join(result.details)

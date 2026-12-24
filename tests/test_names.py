@@ -305,3 +305,22 @@ def test_a_function_on_both_sides_is_visible(tmp_path: Path) -> None:
     assert "PROVED" in output and note in output
     assert note in check(tmp_path, "from domain import clamp as code\n")
     assert "Not compared" not in check(tmp_path, f"{PICK.replace('pick', 'code')}")
+
+
+def test_two_imports_of_one_package(tmp_path: Path) -> None:
+    """`import shop.limits` and `import shop.rules` define the name `shop` in the same way."""
+    files = {
+        "__init__": "",
+        "limits": "LOW = 0\n",
+        "rules": "def low(n: int) -> int:\n    return n\n",
+    }
+    (tmp_path / "shop").mkdir()
+    for name, text in files.items():
+        (tmp_path / f"shop/{name}.py").write_text(text)
+    head = "from typing import Annotated\nfrom annotated_types import Ge\n"
+    head += "import shop.limits\nimport shop.rules\n\n"
+    body = "def NAME(n: Annotated[int, Ge(shop.limits.LOW)]) -> int:\n    return n\n"
+    code, model = (head + body.replace("NAME", name) for name in ("code", "model"))
+    assert "PROVED" in check(tmp_path, code, model)
+    changed = f"{code}\nshop = shop.rules\n"
+    assert "NOT TRANSLATABLE" in check(tmp_path, changed, model)

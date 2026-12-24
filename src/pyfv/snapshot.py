@@ -1,9 +1,8 @@
 """List the repository files that a specification consists of, with a hash of each.
 
-py-fv reads a model as text, and it finds each name through the `import` statements. So the files
-of these modules are the complete meaning of the model. Each file must belong to the compared
-version of the repository or to an installed package. Without this rule, a change in another
-folder could stay unnoticed.
+py-fv reads a model as text. So the files that it reads are the complete meaning of the model
+(`source.Proof.modules`). Each file must belong to the compared version of the repository or to an
+installed package. Without this rule, a change in another folder could stay unnoticed.
 
 Only Python knows which file an `import` loads, because a program can change this. So py-fv
 imports each version in a process of its own, and then it looks at the loaded modules.
@@ -18,7 +17,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib import metadata
-from importlib.machinery import BuiltinImporter, FrozenImporter, ModuleSpec, PathFinder
+from importlib.machinery import BuiltinImporter, FrozenImporter, ModuleSpec
 from importlib.util import spec_from_file_location
 from pathlib import Path
 from types import ModuleType
@@ -26,7 +25,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
-from pyfv.source import Module, imports, package_of, read
+from pyfv.source import Module
 
 type Snapshot = dict[str, tuple[str, str]]  # module or file -> (path from the project, hash)
 
@@ -67,12 +66,12 @@ class Tree:
     def twin(self, path: Path) -> Path | None:
         """Return the place in this copy for a path of the new version.
 
-        Return None for a path that belongs to no version, for example a virtual environment.
+        Return None for a path that is in no version, for example a virtual environment.
         """
         inside = path_in(self.new.root, path) if self.new else None
         if self.new is None or inside is None:
             return None
-        is_part = is_in_git(inside, self.new.tracked) or (self.root / inside).exists()
+        is_part = is_in_git(inside, self.new.tracked) or is_in_git(inside, self.tracked)
         return self.root / inside if is_part else None
 
 
@@ -93,93 +92,74 @@ def path_in(root: Path, path: Path) -> Path | None:
 
 
 def is_in_git(inside: Path, tracked: frozenset[str]) -> bool:
-    """Return True for a file in git, a folder with such files, and a path through a link."""
-    name = inside.as_posix()
-    parents = {parent.as_posix() for parent in inside.parents}
-    return any(
-        name in (file, ".") or file.startswith(f"{name}/") or file in parents for file in tracked
-    )
+    """Return True for a file in git, a folder with files in git, or a path through a link."""
+    is_through_link = any(parent.as_posix() in tracked for parent in inside.parents)
+    return is_through_link or any(inside.as_posix() in s for s in (tracked, folders(tracked)))
+
+
+@cache
+def folders(tracked: frozenset[str]) -> frozenset[str]:
+    return frozenset(parent.as_posix() for file in tracked for parent in Path(file).parents)
 
 
 @dataclass(frozen=True, slots=True)
-class OldFiles:
-    """Correct an import hook that knows only the new version, for example of setuptools."""
+class CopyFinder:
+    """Let an import hook find the files of a copy.
+
+    A hook can know only the paths of the new version. For example, this is true for a package
+    that is installed as editable, and for a link in `site-packages`.
+    """
 
     hook: Any
     copy: Tree
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.hook, name)  # for example `find_distributions`
 
     def find_spec(
         self, name: str, path: Sequence[str] | None = None, target: ModuleType | None = None
     ) -> ModuleSpec | None:
         spec: ModuleSpec | None = self.hook.find_spec(name, path, target)
-        file = self.copy.twin(Path(spec.origin)) if spec and spec.origin else None
-        if spec is None or file is None:
-            return spec
-        folders = None if spec.submodule_search_locations is None else [str(file.parent)]
-        found = spec_from_file_location(name, file, submodule_search_locations=folders)
-        return found if file.exists() else None
-
-
-@dataclass(frozen=True, slots=True)
-class GeneratedFiles:
-    """Find files that are not in git, for example `_version.py`. A copy does not have them."""
-
-    copy: Tree
-
-    def find_spec(
-        self, name: str, path: Sequence[str] | None = None, target: ModuleType | None = None
-    ) -> ModuleSpec | None:
-        root, new = self.copy.root, self.copy.new
-        if new is None:
+        if spec is None:
             return None
-        inner = [Path(p).relative_to(root) for p in path or () if Path(p).is_relative_to(root)]
-        folders = [str(new.root / folder) for folder in inner] if path else list(new.search_path)
-        spec = PathFinder.find_spec(name, folders)
-        inside = path_in(new.root, Path(spec.origin)) if spec and spec.origin else None
-        return spec if inside and not is_in_git(inside, new.tracked) else None
+        places = spec.submodule_search_locations
+        if places is not None:
+            moved = [str(self.copy.twin(Path(place)) or place) for place in places]
+            places = places if moved == list(places) else moved
+        file = self.copy.twin(Path(spec.origin)) if spec.origin else None
+        if file is None:
+            spec.submodule_search_locations = places
+            return spec
+        found = spec_from_file_location(name, file, submodule_search_locations=places)
+        return found if file.exists() else None
 
 
 def enter(copy: Tree) -> None:
     """Let this process import the files of a copy. It must not have imported the project yet."""
-    standard = (BuiltinImporter, FrozenImporter, PathFinder)
-    hooks = [
-        hook if any(hook is known for known in standard) else OldFiles(hook, copy)
+    sys.path[:] = copy.search_path
+    sys.meta_path[:] = [
+        hook if hook is BuiltinImporter or hook is FrozenImporter else CopyFinder(hook, copy)
         for hook in sys.meta_path
     ]
-    sys.path[:] = copy.search_path
-    sys.meta_path[:] = [*hooks, GeneratedFiles(copy)]
 
 
 # --- Files of a specification ----------------------------------------------------------------
 
 
-def fingerprint(path: Path) -> str:
+def fingerprint(content: bytes, *, is_python: bool) -> str:
     """Hash a file. Comments and formatting do not change the hash of Python code."""
-    content = path.read_bytes()
-    if path.suffix == ".py":
-        content = ast.dump(ast.parse(content)).encode()
-    return hashlib.sha256(content).hexdigest()
+    text = ast.dump(ast.parse(content)).encode() if is_python else content
+    return hashlib.sha256(text).hexdigest()
 
 
 def take(tree: Tree, modules: Iterable[str]) -> Snapshot:
-    """Return the files of these modules, and of all modules that they import.
-
-    This process must have imported this version.
-    """
+    """Return the repository files of modules. This process must have imported this version."""
     found: Snapshot = {}
-    new, seen = list(modules), set[str]()
-    while new:
-        name = new.pop()
-        if name in seen:
-            continue
-        seen.add(name)
-        path = file_of(tree, name)
-        if path is None:
-            continue
-        is_own = path.is_relative_to(tree.root)
-        found[name] = (shown(tree, path), fingerprint(path) if is_own else MISSING)
-        if is_own and path.suffix == ".py":
-            new += imports(read(path.read_bytes()).tree, package_of(name, path))
+    for name in modules:
+        if path := file_of(tree, name):
+            is_own = path.is_relative_to(tree.root)
+            digest = fingerprint(path.read_bytes(), is_python=True) if is_own else MISSING
+            found[name] = (shown(tree, path), digest)
     return found
 
 

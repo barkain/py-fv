@@ -1,0 +1,92 @@
+"""Read the versions of a project from git."""
+
+import os
+import subprocess
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+# git sets these variables for its hooks. They would replace the repository of the folder.
+LOCAL = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR"}
+LOCAL |= {"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"}
+
+SETTINGS = ("-c", f"core.hooksPath={os.devnull}", "-c", "submodule.recurse=false")
+SUBMODULE = "160000"
+
+
+class GitError(Exception):
+    """git cannot do this."""
+
+
+def environment() -> dict[str, str]:
+    """Return the environment without the variables of a git hook."""
+    own = {name: value for name, value in os.environ.items() if name not in LOCAL}
+    return {**own, "GIT_LFS_SKIP_SMUDGE": "1"}  # use a local LFS file, but do not download one
+
+
+def git(directory: Path, *arguments: str) -> str:
+    command = ["git", *SETTINGS, *arguments]
+    result = subprocess.run(
+        command, cwd=directory, env=environment(), capture_output=True, check=False
+    )
+    if result.returncode != 0:
+        raise GitError(f"git {arguments[0]}: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout.decode(errors="surrogateescape")
+
+
+def files(directory: Path, *arguments: str) -> frozenset[str]:
+    """Return the output of a git command that lists files with the option `-z`."""
+    return frozenset(filter(None, git(directory, *arguments, "-z").split("\0")))
+
+
+@contextmanager
+def checkout(source: Path, commit: str) -> Iterator[tuple[Path, list[str]]]:
+    """Make a temporary checkout, and also return the submodules that are not available.
+
+    An archive is not enough. It leaves out submodules, `.git` and the files with `export-ignore`.
+    """
+    added: list[tuple[Path, Path]] = []
+    with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
+        target = Path(directory).resolve()
+        try:
+            yield target, add(source, commit, target, added)
+        finally:
+            for repository, place in reversed(added):
+                git(repository, "worktree", "remove", "--force", str(place))
+
+
+def add(source: Path, commit: str, target: Path, added: list[tuple[Path, Path]]) -> list[str]:
+    git(source, "worktree", "add", "--quiet", "--detach", str(target), commit)
+    added.append((source, target))
+    present = submodules(source, "ls-files", "--stage")
+    missing = []
+    for path, version in submodules(source, "ls-tree", "-r", commit).items():
+        if (source / path / ".git").exists():
+            try:
+                inner = add(source / path, version, target / path, added)
+                missing += [f"{path}/{name}" for name in inner]
+            except GitError:
+                missing.append(path)
+        elif path not in present:  # else the new version works without its files too
+            missing.append(path)
+    return missing
+
+
+def submodules(directory: Path, *listing: str) -> dict[str, str]:
+    """Return the path and the commit of each submodule."""
+    found = {}
+    for line in files(directory, *listing):
+        head, _, path = line.partition("\t")
+        if head.startswith(SUBMODULE):
+            found[path] = next(word for word in head.split()[1:] if len(word) >= 40)
+    return found
+
+
+def link_other_files(source: Path, target: Path) -> None:
+    """Give a copy the files that are not in git, for example `_version.py`."""
+    for name in files(source, "ls-files", "--others", "--directory", "--no-empty-directory"):
+        link = target / name.rstrip("/")
+        is_inside = link.parent.is_dir() and link.parent.resolve().is_relative_to(target)
+        if is_inside and not os.path.lexists(link) and link.name != "__pycache__":
+            link.symlink_to(source / name)

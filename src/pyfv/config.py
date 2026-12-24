@@ -3,9 +3,14 @@
 import importlib
 import sys
 import tomllib
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+
+class ProgramError(Exception):
+    """py-fv cannot read the registration or import the modules of a project."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,31 +38,37 @@ class System:
 
 
 def read_settings(project: Path, kind: str) -> dict[str, Any]:
+    """Read a table of [tool.pyfv]. Reject a name with a typing error, for example `case`."""
     path = project / "pyproject.toml"
     if not path.exists():
         return {}
-    tool = tomllib.loads(path.read_text()).get("tool", {})
-    settings: dict[str, Any] = tool.get("pyfv", {}).get(kind, {})
-    return settings
-
-
-def unknown_tables(project: Path) -> list[str]:
-    """Return names that py-fv does not read, for example `case` instead of `cases`."""
-    path = project / "pyproject.toml"
-    tool = tomllib.loads(path.read_text()).get("tool", {}) if path.exists() else {}
-    return sorted(tool.get("pyfv", {}).keys() - {"cases", "systems"})
+    try:
+        settings = tomllib.loads(path.read_text()).get("tool", {}).get("pyfv", {})
+    except ValueError as error:
+        raise ProgramError(f"pyproject.toml: {error}") from error
+    if unknown := settings.keys() - {"cases", "systems"}:
+        raise ProgramError(f"Unknown names in [tool.pyfv]: {', '.join(sorted(unknown))}")
+    table: dict[str, Any] = settings.get(kind, {})
+    return table
 
 
 def read_cases(project: Path) -> dict[str, Case]:
-    return {name: Case(**case) for name, case in read_settings(project, "cases").items()}
+    return {name: create(Case, name, v) for name, v in read_settings(project, "cases").items()}
 
 
 def read_systems(project: Path) -> dict[str, System]:
-    return {name: System(**system) for name, system in read_settings(project, "systems").items()}
+    return {name: create(System, name, v) for name, v in read_settings(project, "systems").items()}
 
 
-class ProgramError(Exception):
-    """py-fv cannot import the modules of the project."""
+def create[T: (Case, System)](kind: type[T], name: str, values: dict[str, Any]) -> T:
+    try:
+        made: T = kind(**values)
+        texts = made.references if isinstance(made, Case) else [made.spec, *made.operators.values()]
+        if all(isinstance(text, str) for text in texts):
+            return made
+    except (AttributeError, TypeError) as error:
+        raise ProgramError(f"The registration of {name} is not correct: {error}") from error
+    raise ProgramError(f"The registration of {name} must contain only texts")
 
 
 def hidden_modules(project: Path) -> list[str]:
@@ -81,3 +92,7 @@ def import_program(project: Path, cases: dict[str, Case], systems: dict[str, Sys
             importlib.import_module(module)
         except SystemExit as error:  # its exit code 0 would look like a successful check
             raise ProgramError(f"The import of {module} stops the interpreter") from error
+        except Exception as error:
+            traceback.print_exception(error)
+            reason = f"{type(error).__name__}: {error}"
+            raise ProgramError(f"Cannot import {module}: {reason}") from error

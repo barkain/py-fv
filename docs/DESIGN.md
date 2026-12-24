@@ -151,11 +151,11 @@ A refuted goal inside a loop needs care. Its example starts from arbitrary total
 | Area | Supported | Rejected |
 | --- | --- | --- |
 | Types | `int`, `bool`, `Literal` strings, `Annotated` int limits, frozen dataclasses, `tuple[X, ...]` as a parameter to loop over | `float`, `Decimal`, free `str`, lists, dicts, sets |
-| Statements | Assignment, `+=` and similar, `if`, `return`, `continue`, one `for` loop over a parameter | `while`, `break`, `return` inside a loop, `try`, `with`, nested or repeated loops |
+| Statements | Assignment, `+=` and similar, `if`, `return`, `continue`, one `for` loop over a parameter | `while`, `break`, `return` inside a loop, `try`, `with`, nested or repeated loops, a line that never runs |
 | Expressions | `+ - *`, comparisons, `and or not`, conditional expressions, `min` and `max` of two values, field access | Attribute assignment, comprehensions, lambdas |
 | Division | `//` and `%` by a positive constant | `/`, and division by a variable |
 | Calls | Plain, typed, non-recursive functions without decorators, and dataclass constructors | Methods, generators, all other library calls, a function with the name of a local variable |
-| Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro`, `InitVar`, `ClassVar`, a class that the program changes later |
+| Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro`, `InitVar`, `ClassVar`, a class that the program changes later, `eq=False` |
 | Limits of a type | A number, a name for a number, and `+ - * **` | All other calls and values, for example a limit from a data file |
 
 ### 5.1 Text and program
@@ -164,7 +164,9 @@ A proof is about text. It is true for the program only if Python runs exactly th
 
 1. **After the import, py-fv runs no code of the project.** It does not evaluate annotations or class bodies, because they can change the program. It reads types as a small language.
 2. **Each name has one meaning.** A name needs exactly one definition, at the top level of its file. Python must use the object from this definition. If another module replaces a function, py-fv rejects the case. py-fv compares the complete object and not only its name.
-3. **A file can use another file only through its own `import` statements.** So these statements lead to every file that a model consists of. Python decides which file an `import` loads, so py-fv looks at the loaded modules.
+3. **py-fv records each file that it reads for a proof.** A proof depends only on these files, so they are the complete meaning of the model. Python decides which file an `import` loads, so py-fv looks at the loaded modules. A file can use another file only through its own `import` statements.
+
+py-fv also rejects a line that never runs, for example a line after `return`. The translation does not read it, but it can change the function: a `global` in such a line makes a local name global.
 
 A fact about an object is valid only during one proof. The next call of `prove` reads the program again.
 
@@ -180,7 +182,7 @@ Use integer minor units, such as cents, for money.
 - **The policy changes.** The model and the code both change. Reviewers read the model change.
 - **Protection of the model.** `pyfv PROJECT --base REF` compares the specification of each case with the base version. The [CI guide](CI.md) explains the setup.
 
-The specification is the registration and every file of the git repository that the model and the rules import. This includes files outside the project folder. A file must belong to the compared version or to an installed package. If it does not, the check stops. Shared types belong to it: a pull request that limits `Cents` to zero would make almost every proof pass.
+The specification is the registration and every file of the git repository that py-fv reads for the model and the rules. This includes files outside the project folder. A file must belong to the compared version or to an installed package. If it does not, the check stops. Shared types belong to it: a pull request that limits `Cents` to zero would make almost every proof pass.
 
 There are two situations:
 
@@ -189,9 +191,11 @@ There are two situations:
 
 A changed specification always needs approval, even if the new code agrees with the old specification. The reason is that this second proof uses the old types and helpers, so it is not a proof about the exact new code.
 
-The checker finds the files through the `import` statements. Section 5.1 explains why this list is complete. A program can change where Python searches for a module. So the checker imports both versions, each in its own process, and does the same work for both. It uses the links and folders of each version. It therefore also notices a new file that hides an old one, a link to another folder, and a change of `sys.path`.
+Section 5.1 explains why this list of files is complete. A program can change where Python searches for a module. So the checker imports both versions, each in its own process, and does the same work for both. The base version is a real checkout, made with `git worktree`. So the checker also notices a new file that hides an old one, a link to another folder, a changed submodule, and a change of `sys.path`.
 
-If the base version does not run, its meaning is not known. Then a person must approve the change. A model that imports the module of the production function is reported, because the two are then not independent. The code and the model can still call the same helper function. The proof says nothing about this helper, so the output names it.
+The checker cannot see one thing: git does not contain the environment of the CI job. Both versions run with the present environment, for example with the same `PYTHONPATH`. The [CI guide](CI.md) explains this limit.
+
+If the base version does not run, its meaning is not known. Then a person must approve the change. A model that uses the file of the production function is reported, because the two are then not independent. The code and the model can still call the same helper function. The proof says nothing about this helper, so the output names it.
 
 ### 6.1 Concurrency
 
@@ -208,6 +212,7 @@ A run without errors is not enough for the verdict `CHECKED`. py-fv also require
 
 - The `.cfg` file has an invariant or a property.
 - py-fv can read the complete `.cfg` file. It accepts sections with names, `Name = value`, `Name <- Operator` and `\*` comments.
+- Each input of a generated operator is valid for its Python type. For any other input, the operator has no value, and TLC stops with an error.
 - The checked formulas use every generated operator. py-fv follows the definitions from the names in the `.cfg` file. It uses the parsed specification from SANY, the parser of TLC. The specification must load the module with `EXTENDS`. py-fv does not prove that TLC reaches each use.
 - The `.cfg` file does not replace a generated operator.
 - TLC finds at least one state.
