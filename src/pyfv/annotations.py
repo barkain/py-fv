@@ -6,6 +6,7 @@ and names for these. Then it compares the result with the type that Python store
 """
 
 import ast
+import gc
 import inspect
 import operator
 import typing
@@ -15,15 +16,15 @@ from typing import Annotated, Any, ForwardRef, Literal, TypeAliasType
 
 from annotated_types import Ge, Gt, Le, Lt
 
+from pyfv.isolation import Untranslatable, fact
 from pyfv.source import (
     Definition,
     Module,
-    Untranslatable,
     class_module,
     class_node,
-    fact,
     find,
     function_node,
+    is_from_source,
     member,
     object_of,
     reject,
@@ -78,16 +79,54 @@ def defined_type(found: Definition) -> Any:
             class_node(cls)
             return cls
         case ast.TypeAlias(value=value, type_params=[]):
-            # Python evaluates the value when something reads it for the first time, and then
-            # keeps it. py-fv has accepted the text before, so `__value__` runs no other code.
-            tp, alias = read_type(value, found.module), found.value
-            if type(alias) is TypeAliasType and as_text(alias.__value__, found.module) == tp:
+            tp = read_type(value, found.module)
+            if all(as_text(stored, found.module) == tp for stored in computed(found)):
                 return tp
         case ast.Assign(value=value) | ast.AnnAssign(value=ast.expr() as value):
             tp = read_type(value, found.module)
             if as_text(found.value, found.module) == tp:
                 return tp
     raise reject(found.node, found.module, "this type is not supported, or Python uses another one")
+
+
+def computed(found: Definition) -> list[Any]:
+    """Return the value of a `type` statement, or nothing if Python did not compute it yet.
+
+    Python computes the value in a function, when a program reads `__value__` for the first time.
+    The program can replace the alias, and then this function can do anything. So py-fv compares
+    the function with the source, and does not call it.
+    """
+    # The function comes before the value. An alias from `TypeAliasType(...)` has no function.
+    parts = gc.get_referents(found.value) if type(found.value) is TypeAliasType else []
+    places = [index for index, part in enumerate(parts) if type(part) is FunctionType]
+    if places and is_from_source(parts[places[0]], found.name, found.node, found.module):
+        return parts[places[0] + 1 :]
+    raise Untranslatable(f"Python uses another {found.name} than its source file")
+
+
+def stored_annotations(
+    function: Any, node: ast.FunctionDef, module: Module
+) -> dict[str, Any] | None:
+    """Return the annotations of a function, or None if Python did not compute them yet.
+
+    Since Python 3.14, a function computes them later, as for a `type` statement.
+    """
+    compute = getattr(function, "__annotate__", None)
+    if compute is None:
+        annotations: dict[str, Any] = function.__annotations__
+        return annotations
+    is_own = (
+        type(compute) is FunctionType
+        and compute.__qualname__ == f"{node.name}.__annotate__"
+        and is_from_source(compute, "__annotate__", node, module)
+    )
+    if not is_own:
+        raise Untranslatable(f"{node.name}: Python uses other types than the source file")
+    known = [vars(function), function.__globals__, function.__builtins__, function.__kwdefaults__]
+    for part in gc.get_referents(function):
+        if type(part) is dict and not any(part is other for other in known):
+            return part
+    return None
 
 
 def read_limit(node: ast.expr, module: Module) -> Any:
@@ -150,24 +189,25 @@ def as_text(live: Any, module: Module) -> Any:
         return live
     if kind is type(Annotated[int, 0]):
         for limit in live.__metadata__:
-            if type(limit) not in LIMITS or type(getattr(limit, LIMITS[type(limit)])) is not int:
+            name = next((name for kind, name in LIMITS.items() if kind is type(limit)), None)
+            if name is None or type(getattr(limit, name)) is not int:
                 raise Untranslatable(f"a limit of type {type(limit).__name__} is not supported")
         return Annotated[as_text(live.__origin__, module), *live.__metadata__]
     raise Untranslatable("Python stores a type that is different from the source file")
 
 
 def read_all(
-    texts: dict[str, ast.expr], stored: Callable[[], dict[str, Any]], module: Module, owner: str
+    texts: dict[str, ast.expr], stored: dict[str, Any] | None, module: Module, owner: str
 ) -> dict[str, Any]:
     """Read annotations. They must be the same as the ones that Python stores.
 
-    Python 3.14 evaluates an annotation when `stored` reads it. At that time, py-fv has accepted
-    the text, so there are only names, limits and brackets in it.
+    `stored` is None if Python did not compute them yet.
     """
     types = {name: read_type(node, module) for name, node in texts.items()}
-    live = stored()
+    if stored is None:
+        return types
     for name, tp in types.items():
-        if name not in live or as_text(live[name], module) != tp:
+        if name not in stored or as_text(stored[name], module) != tp:
             raise Untranslatable(f"{owner}: Python uses another type for {name}")
     return types
 
@@ -182,7 +222,7 @@ def function_types(function: Any) -> dict[str, Any]:
     if missing := [name for name in (*texts, "return") if name not in found]:
         raise Untranslatable(f"{function.__name__}: no type for {', '.join(missing)}")
     module = Module(function.__module__)
-    return read_all(found, lambda: function.__annotations__, module, function.__name__)
+    return read_all(found, stored_annotations(function, node, module), module, function.__name__)
 
 
 @fact
@@ -195,7 +235,7 @@ def field_types(cls: type) -> dict[str, Any]:
     }
     fields = vars(cls)["__dataclass_fields__"]
     stored = {name: field.type for name, field in fields.items()}
-    return read_all(texts, lambda: stored, class_module(cls), cls.__name__)
+    return read_all(texts, stored, class_module(cls), cls.__name__)
 
 
 def signature(target: Any) -> inspect.Signature:

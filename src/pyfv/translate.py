@@ -17,9 +17,9 @@ import z3
 from annotated_types import Ge, Gt, Le, Lt
 
 from pyfv.annotations import field_types, function_types, is_record, item_type, signature
+from pyfv.isolation import Untranslatable
 from pyfv.source import (
     Module,
-    Untranslatable,
     class_asserts,
     class_module,
     find,
@@ -408,10 +408,7 @@ class Translator:
             record = Record(target, dict(bound))
             self.require_type(f"{name} is valid", where, target, record)
             return record
-        types = function_types(target)
-        for parameter, value in bound.items():
-            self.require_type(f"{name}({parameter}) type", where, types[parameter], value)
-        return self.call(target, dict(bound))
+        return self.checked_call(target, dict(bound), where, name)
 
     # Statements
 
@@ -462,8 +459,18 @@ class Translator:
             raise Untranslatable(f"{function.__name__}: a path ends without a return value")
         return merge([(o.conditions, typing.cast(Value, o.value)) for o in outcomes])
 
+    def checked_call(self, function: Any, env: Env, where: str, name: str) -> Value:
+        """Require the declared type of each argument, and run the function."""
+        types = function_types(function)
+        for parameter, value in env.items():
+            self.require_type(f"{name}({parameter}) type", where, types[parameter], value)
+        return self.call(function, env)
+
     def call(self, function: Any, env: Env) -> Value:
-        """Run a function without loops, and require its declared return type."""
+        """Run a function without loops, and require its declared return type.
+
+        The caller must know that the arguments have their declared types.
+        """
         node, module = function_node(function), Module(function.__module__)
         if function in self.active:
             raise Untranslatable(f"{function.__name__} is recursive")

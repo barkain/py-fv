@@ -16,6 +16,9 @@ type Files = dict[str, str]
 CASE = '[tool.pyfv.cases.c]\ncode = "impl:charge"\nmodel = "{}:charge"\n'
 
 
+SYSTEM = "[tool.pyfv.systems.s]\nspec = {}\noperators = {}\n"
+
+
 def charge(extra: int) -> str:
     return f"def charge(n: int) -> int:\n    return n + {extra}\n"
 
@@ -196,6 +199,28 @@ def test_a_project_with_a_new_folder(make: Make) -> None:
     assert code == 3
 
 
+@pytest.mark.parametrize("billing", [CASE.format("other").replace("cases.c", "cases.b"), "broken"])
+def test_one_case_moves_to_another_project(make: Make, billing: str) -> None:
+    """Its old project still exists, or nobody can read it now."""
+    files = {"impl.py": charge(1), "policy.py": charge(1), "other.py": charge(1)}
+    both = CASE.format("policy") + CASE.format("other").replace("cases.c", "cases.b")
+    repository = make({f"billing/{name}": text for name, text in files.items()})
+    repository.add({"billing/pyproject.toml": both})
+    app = {"app/pyproject.toml": CASE.format("policy").replace("cases.c", "cases.a")}
+    repository.add({**app, "app/impl.py": charge(1), "app/policy.py": charge(1)})
+    (repository.root / "pyproject.toml").unlink()
+    repository.commit()
+    code, output = repository.check(folder="app")
+    assert code == 0, output
+    repository.add({"billing/pyproject.toml": billing})
+    repository.add({"app/pyproject.toml": CASE.format("policy")})
+    code, output = repository.check(folder="app")
+    assert "c: NEW CASE" in output, output
+    expected = "PROJECT REMOVED" if billing == "broken" else "c: REMOVED FROM ANOTHER PROJECT"
+    assert f"billing: {expected}" in output
+    assert code == 3
+
+
 def test_an_empty_base_is_an_error(make: Make) -> None:
     """For example, the variable of a CI system can be empty."""
     repository = make({"policy.py": charge(1)})
@@ -353,6 +378,22 @@ def test_the_check_never_writes_through_a_link(make: Make, tmp_path: Path) -> No
         ({"pyproject.toml": CASE.format("policy") + "modle = 1\n"}, "The registration of c"),
         ({"pyproject.toml": CASE.format("policy") + "rules = 1\n"}, "The registration of c"),
         ({"pyproject.toml": "[tool.pyfv"}, "pyproject.toml: "),
+        ({"pyproject.toml": "[tool]\npyfv = false"}, "pyproject.toml: pyfv must be a table"),
+        ({"pyproject.toml": "[tool.pyfv]\ncases = []"}, "pyproject.toml: cases must be a table"),
+        ({"pyproject.toml": "[tool.pyfv.cases]\nc = 1"}, "The registration of c"),
+        ({"pyproject.toml": CASE.format("policy") + "rules = 'policy'\n"}, "The registration of c"),
+        ({"pyproject.toml": CASE.format("")}, "The registration of c"),
+        (
+            {"pyproject.toml": SYSTEM.format("''", "{ A = 'policy:charge' }")},
+            "The registration of s",
+        ),
+        ({"pyproject.toml": SYSTEM.format("'S.tla'", "{}")}, "The registration of s"),
+        ({"pyproject.toml": SYSTEM.format("'S.tla'", "false")}, "The registration of s"),
+        ({"pyproject.toml": SYSTEM.format("'S.tla'", "{ A = '' }")}, "The registration of s"),
+        (
+            {"pyproject.toml": SYSTEM.format("'S.tla'", "{ 'A == 1\\n B' = 'policy:charge' }")},
+            "The registration of s",
+        ),
         ({"pyproject.toml": CASE.format("polcy")}, "Cannot import polcy: ModuleNotFoundError"),
         ({"policy.py": "1 / 0\n"}, "Cannot import policy: ZeroDivisionError"),
     ],

@@ -459,3 +459,41 @@ def test_a_rule_needs_a_parameter(make_module: MakeModule) -> None:
         "def f(n: int) -> int:\n    return n\n\ndef r() -> bool:\n    return 1 < 2\n"
     )
     assert "needs a parameter" in (prove(module.f, module.f, module.r).untranslatable or "")
+
+
+RULES = """
+from dataclasses import dataclass
+from typing import Annotated, Literal
+from annotated_types import Ge
+
+type Nat = Annotated[int, Ge(0)]
+
+@dataclass(frozen=True)
+class Bill:
+    price: int
+    kind: str_kind
+
+    def __post_init__(self) -> None:
+        assert self.price >= 0 or self.kind == "refund"
+
+def charge(n: int, free: bool, first: Nat) -> Bill:
+    return Bill(0 if free else max(n, first), "normal")
+""".replace("str_kind", 'Literal["normal", "refund"]')
+
+
+@pytest.mark.parametrize(
+    ("rule", "is_valid"),
+    [
+        ("result: Bill, n: int) -> bool: return result.price >= 0", True),
+        ("result: Bill, first: Nat) -> bool: return result.price >= 0 and first >= 0", True),
+        ("result: Bill, n: Nat) -> bool: return result.price >= 0", False),
+        ("result: Bill, first: Annotated[int, Ge(1)]) -> bool: return result.price >= 0", False),
+        ("result: Bill, free: int) -> bool: return result.price >= 0", False),
+        ("result: int) -> bool: return True", False),
+    ],
+)
+def test_the_arguments_of_a_rule_must_be_valid(
+    make_module: MakeModule, rule: str, is_valid: bool
+) -> None:
+    program = make_module(f"{RULES}\ndef rule({rule}\n")
+    assert prove(program.charge, program.charge, program.rule).ok is is_valid

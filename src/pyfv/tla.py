@@ -21,17 +21,19 @@ from xml.etree import ElementTree
 
 import z3
 
-from pyfv.annotations import function_types, is_record
+from pyfv.annotations import field_types, function_types, is_record
 from pyfv.config import System
+from pyfv.isolation import Untranslatable, one_proof
 from pyfv.solve import Status, solve
-from pyfv.source import Untranslatable, one_proof
 from pyfv.translate import (
+    TEXT,
     Record,
     Translator,
     Value,
     fresh,
     rules_of,
     shown_name,
+    sort_of,
     text_of,
 )
 
@@ -141,35 +143,42 @@ def operator(name: str, target: Any) -> str:
     inputs = {k: fresh(tp, k) for k, tp in types.items() if k != "return"}
     translator = Translator()
     with translator.given(name, *[(k, types[k], value) for k, value in inputs.items()]):
-        if is_class:  # only what is true for every existing value, because a spec can assume it
-            result = z3.And(z3.BoolVal(True), *translator.premises)
-        else:
-            result = translator.call(target, inputs)
+        result = None if is_class else translator.call(target, inputs)
     # TLA+ cannot show a wrong type or an error in Python, so prove that there is none.
     for goal in translator.goals:
         if solve(goal, GOAL_TIMEOUT_MS).status is not Status.PROVED:
             raise Untranslatable(f"{target.__name__}: not proved: {goal.name}")
     head = f"{name}({', '.join(inputs)}) ==\n    "
-    if is_class or not inputs:
+    valid = " /\\ ".join(is_valid(k, types[k], value) for k, value in inputs.items())
+    if result is None:
+        return head + valid
+    if not inputs:
         return head + expression(result)
     # The proof is only about valid inputs, so TLC must stop for all others.
-    valid = " /\\ ".join(is_valid(types[k], value) for k, value in inputs.items())
     # TLC stops at a function without values, and it shows the argument.
     error = f'[none \\in {{}} |-> none]["{name}: an input is not valid for its type"]'
     return f"{head}IF {valid}\n    THEN {expression(result)}\n    ELSE {error}"
 
 
-def is_valid(tp: Any, value: Value) -> str:
-    """Write the condition that a value belongs to a type."""
+def is_valid(name: str, tp: Any, value: Value) -> str:
+    """Write the condition that a value belongs to a type.
+
+    First compare the whole value with a set. So a record must have exactly the fields of its
+    class. Only what is true for every existing value follows, because a specification can assume
+    it.
+    """
     rules = [expression(rule.claim) for rule in rules_of(tp, value) if rule.assumable]
-    return " /\\ ".join([*sorts(value), *rules])
+    return " /\\ ".join([rf"{name} \in {set_of(tp)}", *rules])
 
 
-def sorts(value: Value) -> list[str]:
-    if isinstance(value, Record):
-        return [text for part in value.fields.values() for text in sorts(part)]
-    sets = {z3.IntSort(): "Int", z3.BoolSort(): "BOOLEAN"}  # a text has a rule of its own
-    return [rf"{expression(value)} \in {sets[value.sort()]}"] if value.sort() in sets else []
+def set_of(tp: Any) -> str:
+    """Return the TLA+ set for a type. The limits and the texts have rules of their own."""
+    if is_record(tp):
+        fields = [f"{name}: {set_of(kind)}" for name, kind in field_types(tp).items()]
+        if not fields:
+            raise Untranslatable(f"{tp.__name__} has no fields, so it has no TLA+ form")
+        return "[" + ", ".join(fields) + "]"
+    return {z3.IntSort(): "Int", z3.BoolSort(): "BOOLEAN", TEXT: "STRING"}[sort_of(tp)]
 
 
 def generate(module: str, operators: dict[str, Any]) -> str:

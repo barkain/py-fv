@@ -1,12 +1,15 @@
 """Read the registered cases and systems from `pyproject.toml`, and import their modules."""
 
 import importlib
+import re
 import sys
 import tomllib
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from pyfv.isolation import LIBRARIES
 
 
 class ProgramError(Exception):
@@ -26,7 +29,8 @@ class Case:
 
     @property
     def references(self) -> list[str]:
-        return [reference for reference in (self.code, self.model, self.rules) if reference]
+        all_of_them = (self.code, self.model, self.rules)
+        return [reference for reference in all_of_them if reference is not None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,13 +47,21 @@ def read_settings(project: Path, kind: str) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        settings = tomllib.loads(path.read_text()).get("tool", {}).get("pyfv", {})
+        content = tomllib.loads(path.read_text(encoding="utf-8"))
     except ValueError as error:
         raise ProgramError(f"pyproject.toml: {error}") from error
+    settings = table(table(content, "tool"), "pyfv")
     if unknown := settings.keys() - {"cases", "systems"}:
         raise ProgramError(f"Unknown names in [tool.pyfv]: {', '.join(sorted(unknown))}")
-    table: dict[str, Any] = settings.get(kind, {})
-    return table
+    return table(settings, kind)
+
+
+def table(content: dict[str, Any], name: str) -> dict[str, Any]:
+    """Return a table, or an empty one if the file does not have it."""
+    found = content.get(name, {})
+    if type(found) is not dict:
+        raise ProgramError(f"pyproject.toml: {name} must be a table")
+    return found
 
 
 def read_cases(project: Path) -> dict[str, Case]:
@@ -60,15 +72,38 @@ def read_systems(project: Path) -> dict[str, System]:
     return {name: create(System, name, v) for name, v in read_settings(project, "systems").items()}
 
 
-def create[T: (Case, System)](kind: type[T], name: str, values: dict[str, Any]) -> T:
+def create[T: (Case, System)](kind: type[T], name: str, values: Any) -> T:
+    """Check each value, because a wrong one must never mean that a check is left out."""
     try:
         made: T = kind(**values)
-        texts = made.references if isinstance(made, Case) else [made.spec, *made.operators.values()]
-        if all(isinstance(text, str) for text in texts):
-            return made
-    except (AttributeError, TypeError) as error:
+        check_registration(made)
+    except (TypeError, ValueError) as error:
         raise ProgramError(f"The registration of {name} is not correct: {error}") from error
-    raise ProgramError(f"The registration of {name} must contain only texts")
+    return made
+
+
+def check_registration(made: Case | System) -> None:
+    if isinstance(made, Case):
+        references = made.references
+    else:
+        if type(made.spec) is not str or not made.spec.endswith(".tla"):
+            raise ValueError("spec must be the path of a .tla file")
+        if type(made.operators) is not dict or not made.operators:
+            raise ValueError("operators must be a table with one operator or more")
+        for name in made.operators:
+            if not re.fullmatch(r"[A-Za-z]\w*", name, re.ASCII):
+                raise ValueError(f"{name!r} is not a name for a TLA+ operator")
+        references = list(made.operators.values())
+    for reference in references:
+        if not is_reference(reference):
+            raise ValueError(f"{reference!r} must have the form 'package.module:name'")
+
+
+def is_reference(value: Any) -> bool:
+    if type(value) is not str:
+        return False
+    module, _, name = value.partition(":")
+    return all(part.isidentifier() for part in (*module.split("."), name))
 
 
 def hidden_modules(project: Path) -> list[str]:
@@ -76,7 +111,7 @@ def hidden_modules(project: Path) -> list[str]:
 
     Production would use the project file, but the checker would use the other module.
     """
-    names = {name.partition(".")[0] for name in sys.modules}
+    names = {name.partition(".")[0] for name in sys.modules} | {*LIBRARIES}
     files = [f"{name}{end}" for name in names for end in (".py", "/__init__.py")]
     return sorted(file for file in files if (project / file).exists())
 

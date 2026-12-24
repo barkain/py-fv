@@ -31,9 +31,10 @@ from pyfv.config import (
     read_systems,
 )
 from pyfv.git import checkout, environment, files, git, link_other_files
+from pyfv.isolation import Untranslatable, one_proof
 from pyfv.prove import goals_for
 from pyfv.snapshot import MISSING, Snapshot, Tree, file_of, fingerprint, shown, take
-from pyfv.source import Untranslatable, load, one_proof
+from pyfv.source import load
 from pyfv.tla import spec_files
 from pyfv.translate import fresh, rules_of
 
@@ -96,8 +97,7 @@ def compare_with_base(
             compare_system(name, old[1].get(name), new[1].get(name), before, after, base, tree)
             for name in old[1] | new[1]
         ]
-        if not any(old):
-            comparisons += removed_projects(base, tree)
+        comparisons += removed_from_other_projects(base, tree)
     return commit, comparisons
 
 
@@ -107,23 +107,39 @@ def registered(tree: Tree) -> Registered:
     return read_cases(tree.project), read_systems(tree.project)
 
 
-def removed_projects(base: Tree, tree: Tree) -> list[Comparison]:
-    """The project does not exist in the base version. It can be another project that moved."""
+def removed_from_other_projects(base: Tree, tree: Tree) -> list[Comparison]:
+    """Return what the other projects of the repository no longer register.
+
+    It can be in this project now, and then it looks new. So a person must compare the models.
+    """
     removed = []
     for file in sorted(name for name in base.tracked if Path(name).name == "pyproject.toml"):
         folder = Path(file).parent
-        with suppress(ProgramError):  # for example a file for a test
-            old, new = (replace(each, project=each.root / folder) for each in (base, tree))
-            if any(registered(old)) and not any(registered(new)):
-                details = ("compare its models with the new cases",)
-                removed.append(Comparison(str(folder), "PROJECT REMOVED", details, True))
+        if (base.root / folder).resolve() == base.project.resolve():
+            continue
+        try:
+            old = registered(replace(base, project=base.root / folder))
+        except ProgramError:  # for example a file for a test
+            continue
+        new: Registered = {}, {}
+        with suppress(ProgramError):
+            new = registered(replace(tree, project=tree.root / folder))
+        names = sorted([*(old[0].keys() - new[0].keys()), *(old[1].keys() - new[1].keys())])
+        if names and not any(new):
+            titles = [(str(folder), "PROJECT REMOVED")]
+        else:
+            titles = [(f"{folder}: {name}", "REMOVED FROM ANOTHER PROJECT") for name in names]
+        details = ("compare its models with the new cases",)
+        removed += [Comparison(title, summary, details, True) for title, summary in titles]
     return removed
 
 
 def describe(tree: Tree) -> dict[str, Specification]:
     """Describe each case and each system. This process must have imported this version."""
     used = {
-        f"case {name}": [reference for reference in (case.model, case.rules) if reference]
+        f"case {name}": [
+            reference for reference in (case.model, case.rules) if reference is not None
+        ]
         for name, case in read_cases(tree.project).items()
     }
     for name, system in read_systems(tree.project).items():

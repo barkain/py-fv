@@ -13,8 +13,9 @@ from pyfv.config import (
     read_systems,
 )
 from pyfv.git import GitError
+from pyfv.isolation import Untranslatable
 from pyfv.prove import Report, prove
-from pyfv.source import Untranslatable, load
+from pyfv.source import load
 from pyfv.tla import ToolsError, check_system
 
 EXIT_CODES = (
@@ -25,7 +26,7 @@ EXIT_CODES = (
 
 def check_case(case: Case) -> Report:
     try:
-        rules = load(case.rules) if case.rules else None
+        rules = load(case.rules) if case.rules is not None else None
         return prove(load(case.code), load(case.model), rules)
     except Untranslatable as error:
         return Report((), str(error))

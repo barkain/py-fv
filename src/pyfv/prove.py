@@ -10,8 +10,9 @@ from typing import Any
 import z3
 
 from pyfv.annotations import function_types, item_type, signature
+from pyfv.isolation import Untranslatable, one_proof
 from pyfv.solve import Check, Status, solve
-from pyfv.source import Module, Untranslatable, find, function_node, object_of, one_proof
+from pyfv.source import Module, find, function_node, location, object_of
 from pyfv.translate import (
     Env,
     Goal,
@@ -47,8 +48,9 @@ def prove(
 ) -> Report:
     """Prove that `code` and `model` agree on every input, and that `rules` hold."""
     try:
-        goals = goals_for(code, model, rules)
-        shared = used_functions(code) & used_functions(model)
+        with one_proof():
+            goals = goals_for(code, model, rules)
+            shared = used_functions(code) & used_functions(model)
     except Untranslatable as error:
         return Report((), str(error))
     except RecursionError:
@@ -135,7 +137,9 @@ def require_rules(t: Translator, rules: Function | None, result: Value, inputs: 
     first, *others = names
     if unknown := [name for name in others if name not in inputs]:
         raise Untranslatable(f"{rules.__name__}: unknown parameters {', '.join(unknown)}")
-    claim = t.call(rules, {first: result, **{name: inputs[name] for name in others}})
+    values = {first: result, **{name: inputs[name] for name in others}}
+    where = location(function_node(rules), Module(rules.__module__))
+    claim = t.checked_call(rules, values, where, rules.__name__)
     if isinstance(claim, Record) or claim.sort() != z3.BoolSort():
         raise Untranslatable(f"{rules.__name__} must return a bool")
     t.require("model rules", rules.__name__, claim)

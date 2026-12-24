@@ -15,7 +15,7 @@ from jobs.domain import Event, Job
 from models.job import step
 
 from pyfv.config import System, read_systems
-from pyfv.source import Untranslatable
+from pyfv.isolation import Untranslatable
 from pyfv.tla import Result, check_system, generate, read_output, tlc
 
 
@@ -322,7 +322,7 @@ def test_the_error_of_tlc_is_shown(tmp_path: Path, make_module: MakeModule) -> N
     wrong = ROWS.replace("[n: 0..3]", '[n: {"a"}]')
     result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", wrong)
     assert not result.ok
-    assert "should be an integer" in "\n".join(result.details)
+    assert '  "a"\n  is an element of Int.' in "\n".join(result.details)
 
 
 def test_specification_without_properties_fails(tmp_path: Path, make_module: MakeModule) -> None:
@@ -474,3 +474,64 @@ def test_an_operator_accepts_only_valid_inputs(
     assert result.ok == is_valid, result
     if values == "-1, 1":
         assert "Add: an input is not valid for its type" in "\n".join(result.details)
+
+
+ORDER = """
+from dataclasses import dataclass
+from typing import Annotated, Literal
+from annotated_types import Ge
+
+@dataclass(frozen=True)
+class Line:
+    count: Annotated[int, Ge(1)]
+
+@dataclass(frozen=True)
+class Order:
+    line: Line
+    kind: Literal["new", "paid"]
+
+def count(order: Order) -> int:
+    return order.line.count
+
+@dataclass(frozen=True)
+class Empty:
+    "Nothing"
+"""
+
+
+@pytest.mark.parametrize("target", ["Order", "count"])
+@pytest.mark.parametrize(
+    ("order", "is_valid"),
+    [
+        ('[line |-> [count |-> 1], kind |-> "new"]', True),
+        ('[line |-> [count |-> 0], kind |-> "new"]', False),
+        ('[line |-> [count |-> 1], kind |-> "old"]', False),
+        ("[line |-> [count |-> 1], kind |-> 1]", False),
+        ('[line |-> [count |-> 1, more |-> 1], kind |-> "new"]', False),
+        ('[line |-> [count |-> 1], kind |-> "new", more |-> 1]', False),
+        ('[line |-> <<>>, kind |-> "new"]', False),
+        ("<<1>>", False),
+    ],
+)
+def test_a_record_must_have_the_fields_of_its_class(
+    tmp_path: Path, make_module: MakeModule, target: str, order: str, is_valid: bool
+) -> None:
+    check = "Python(order)" if target == "Order" else "Python(order) >= 0"
+    (tmp_path / "Rows.tla").write_text(f"""---- MODULE Rows ----
+EXTENDS Integers, RowsPython
+VARIABLE order
+Init == order = {order}
+Next == UNCHANGED order
+Good == {check}
+====
+""")
+    (tmp_path / "Rows.cfg").write_text("INIT Init\nNEXT Next\nINVARIANT Good\n")
+    program = make_module(ORDER)
+    system = System("Rows.tla", {"Python": "program:target"})
+    result = check_system(tmp_path, system, lambda _: getattr(program, target))
+    assert result.ok is is_valid, result
+
+
+def test_a_class_without_fields_has_no_operator(make_module: MakeModule) -> None:
+    with pytest.raises(Untranslatable, match="Empty has no fields"):
+        generate("M", {"Valid": make_module(ORDER).Empty})

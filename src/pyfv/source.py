@@ -3,11 +3,8 @@
 A proof is about text. It is true for the program only if the text is all there is to it. So
 py-fv follows two rules:
 
-- After the import, it runs no code of the project. Such code could change the program.
+- After the import, it runs no code of the project (`isolation`).
 - Each name must have one definition in its file, and Python must use that definition.
-
-A program can change between two proofs. So a fact about an object of the program is valid only
-during one proof (`one_proof`).
 """
 
 import ast
@@ -16,12 +13,11 @@ import copy
 import dis
 import inspect
 import sys
+import warnings
 from collections import Counter
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Iterator
 from dataclasses import dataclass
-from functools import cache, wraps
+from functools import cache
 from importlib.util import resolve_name
 from itertools import pairwise
 from pathlib import Path
@@ -37,6 +33,8 @@ from typing import Annotated, Any, Literal, cast
 
 from annotated_types import Ge, Gt, Le, Lt
 
+from pyfv.isolation import OWN, PROOF, Untranslatable, fact, one_proof
+
 SPECIAL = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
 
 # The names from libraries that have a meaning in the subset. py-fv does not read these files.
@@ -49,55 +47,6 @@ KNOWN: dict[str, dict[str, object]] = {
 
 # The text of the annotations is in these attributes. `field_types` reads them separately.
 TEXTS = {"__annotations__", "__annotate__", "__annotate_func__", "__annotations_cache__", "__doc__"}
-
-
-class Untranslatable(Exception):
-    """The code uses something outside the supported subset."""
-
-
-# --- Facts about objects ---------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class Proof:
-    """What py-fv knows during one proof."""
-
-    facts: dict[tuple[str, int], tuple[Any, Any]]  # function, id of the object -> object, result
-    modules: set[str]  # each module whose text py-fv has read
-
-
-PROOF: ContextVar[Proof | None] = ContextVar("PROOF", default=None)
-
-
-@contextmanager
-def one_proof() -> Iterator[Proof]:
-    """In this block, no code of the project runs. So a fact about an object stays true."""
-    if active := PROOF.get():
-        yield active
-        return
-    proof = Proof({}, set())
-    token = PROOF.set(proof)
-    try:
-        yield proof
-    finally:
-        PROOF.reset(token)
-
-
-def fact[T](function: Callable[[Any], T]) -> Callable[[Any], T]:
-    """Compute the result only one time in each proof. This does not call `hash` of the object."""
-
-    @wraps(function)
-    def remembered(target: Any) -> T:
-        proof = PROOF.get()
-        if proof is None:
-            return function(target)
-        key = (function.__name__, id(target))
-        if key not in proof.facts:
-            proof.facts[key] = (target, function(target))
-        result: T = proof.facts[key][1]
-        return result
-
-    return remembered
 
 
 # --- Files and modules -----------------------------------------------------------------------
@@ -121,11 +70,13 @@ def all_code(code: CodeType) -> Iterator[CodeType]:
 
 @cache
 def read(content: bytes) -> Source:
-    compiled = compile(content, "source", "exec", dont_inherit=True)
+    with warnings.catch_warnings():  # the program can choose what happens at a warning
+        warnings.simplefilter("ignore")
+        compiled = compile(content, "source", "exec", dont_inherit=True)
+        tree = ast.parse(content)
     codes = frozenset(all_code(compiled))
     changes = Counter(name for name in changed_names(compiled, "NAME"))
     by_function = {name for code in codes for name in changed_names(code, "GLOBAL")}
-    tree = ast.parse(content)
     if any(isinstance(n, ast.ImportFrom) and n.names[0].name == "*" for n in ast.walk(tree)):
         return Source(tree, codes, {})  # `*` can define each name, so no name has one definition
     definitions = {
@@ -336,7 +287,8 @@ def object_of(found: Any) -> Any:
 def load(reference: str) -> Any:
     """Return the function or the class that a reference `package.module:name` means."""
     module, _, name = reference.partition(":")
-    return object_of(member(Module(module), name, Module(module)))
+    with one_proof():
+        return object_of(member(Module(module), name, Module(module)))
 
 
 # --- Functions -------------------------------------------------------------------------------
@@ -347,7 +299,7 @@ def function_node(function: Any) -> ast.FunctionDef:
     """Return the source of a function, if the source is all there is to it."""
     if type(function) is not FunctionType or "__wrapped__" in vars(function):
         raise Untranslatable(f"a {type(function).__name__} is not a plain Python function")
-    name, code, module = function.__name__, function.__code__, Module(function.__module__)
+    name, module = function.__name__, Module(function.__module__)
     if function.__qualname__ != name:
         raise Untranslatable(f"{function.__qualname__} must be at the top level of a module")
     node = module.source.definitions.get(name)
@@ -356,15 +308,30 @@ def function_node(function: Any) -> ast.FunctionDef:
             f"{name} must be a plain function without decorators, with one definition "
             "at the top level of a module"
         )
-    is_same = code in module.source.code and node.lineno == code.co_firstlineno
-    is_own = function.__globals__ is module.names and module.names.get(name) is function
-    if not (is_same and is_own) or function.__closure__ or code.co_qualname != name:
+    if module.names.get(name) is not function or not is_from_source(function, name, node, module):
         raise Untranslatable(f"{name}: Python runs different code than its source file")
     args = node.args
-    if args.vararg or args.kwarg or args.defaults or any(args.kw_defaults):
+    # The program can add default values later, so the text alone is not enough.
+    has_defaults = any(getattr(function, k) is not None for k in ("__defaults__", "__kwdefaults__"))
+    if args.vararg or args.kwarg or args.defaults or any(args.kw_defaults) or has_defaults:
         raise Untranslatable(f"{name} uses defaults, *args or **kwargs")
     check_whole_body(node, function, module)
     return node
+
+
+def is_from_source(function: Any, name: str, node: ast.stmt, module: Module) -> bool:
+    """Return True if Python made this function from this statement of the file.
+
+    Python also makes functions for a lazy type alias and for lazy annotations.
+    """
+    code = function.__code__
+    return (
+        code in module.source.code
+        and (code.co_qualname, code.co_firstlineno) == (name, node.lineno)
+        and function.__globals__ is module.names
+        and function.__builtins__ is vars(builtins)
+        and function.__closure__ is None
+    )
 
 
 def check_whole_body(node: ast.FunctionDef, function: Any, module: Module) -> None:
@@ -381,8 +348,6 @@ def check_whole_body(node: ast.FunctionDef, function: Any, module: Module) -> No
                     raise reject(following, module, "nothing runs this line. Remove it")
     if code.co_flags & SPECIAL:
         raise Untranslatable(f"{function.__qualname__} is a generator, so nothing runs it")
-    if function.__builtins__ is not vars(builtins):
-        raise Untranslatable(f"{function.__qualname__} does not use the functions of Python")
     # Python decides at compile time which names are local. A local name never means a global.
     local = {*code.co_varnames, *code.co_cellvars}
     for call in ast.walk(node):
@@ -511,9 +476,14 @@ def create_again(node: ast.ClassDef, module: Module, options: dict[str, bool]) -
         for statement in module.source.tree.body
         if isinstance(statement, ast.ImportFrom) and statement.module == "__future__"
     ]
-    code = compile(ast.Module([*future, plain], []), "source", "exec", dont_inherit=True)
+    code = compile(ast.Module([*future, plain], []), OWN, "exec", dont_inherit=True)
     names: dict[str, Any] = {"__name__": module.name, "dataclass": dataclass(**options)}
-    exec(code, names)
+    with one_proof() as proof:
+        proof.makes_class = True
+        try:
+            exec(code, names)
+        finally:
+            proof.makes_class = False
     return names
 
 

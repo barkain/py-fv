@@ -127,7 +127,9 @@ Every rule of a type is a goal for the code that creates a value. For a value th
 | `assert` that Python runs | `assert self.discount <= self.subtotal` | Assumed. If it is false, the value does not exist (section 8). |
 | Type annotation used inside an `assert` | The return type of a helper function | Never assumed. It stays a goal, because nobody checks it. |
 
-The same rules apply to the TLA+ operator of a dataclass, such as `ValidJob`. It contains only what is true for every existing value, because a specification can use it to select states. The other goals must be proved first.
+The same rules apply to the TLA+ operator of a dataclass, such as `ValidJob`. First it compares the value with a set of records, so the value must have exactly the fields of the class, with the correct types. After that, it contains only what is true for every existing value, because a specification can use it to select states. The other goals must be proved first.
+
+The rules of a model are a function too. So each argument must have the type of its parameter, as for all other calls. py-fv adds these goals.
 
 A loop must not change the type of a running total, because the proof uses the rules of the first type for all items.
 
@@ -162,9 +164,11 @@ A refuted goal inside a loop needs care. Its example starts from arbitrary total
 
 A proof is about text. It is true for the program only if Python runs exactly this text. py-fv uses three rules for this:
 
-1. **After the import, py-fv runs no code of the project.** It does not evaluate annotations or class bodies, because they can change the program. It reads types as a small language.
+1. **After the import, a proof runs no code of the project.** Such code can change the program. Section 5.2 explains how py-fv enforces this rule.
 2. **Each name has one meaning.** A name needs exactly one definition, at the top level of its file. Python must use the object from this definition. If another module replaces a function, py-fv rejects the case. py-fv compares the complete object and not only its name.
 3. **py-fv records each file that it reads for a proof.** A proof depends only on these files, so they are the complete meaning of the model. Python decides which file an `import` loads, so py-fv looks at the loaded modules. A file can use another file only through its own `import` statements.
+
+The object can have more parts than the text. For example, a program can add default values to a function later. py-fv rejects this.
 
 py-fv also rejects a line that never runs, for example a line after `return`. The translation does not read it, but it can change the function: a `global` in such a line makes a local name global.
 
@@ -175,6 +179,21 @@ These rules protect against errors, not against attacks. py-fv imports the proje
 `int` is unbounded in Python, so it maps exactly to ℤ. z3 division is Euclidean and Python's is floor division. They agree for a positive divisor, which is why other divisors are rejected.
 
 Use integer minor units, such as cents, for money.
+
+### 5.2 A proof runs no code of the project
+
+Two layers protect this rule. Each layer has its own tests, which do not use the other one.
+
+1. **py-fv calls nothing.** It does not evaluate annotations, class bodies or `type` statements. It reads them as a small language. Python computes the value of a `type` statement in a function, when something reads the value for the first time. py-fv compares this function with the source, and does not call it.
+2. **A guard stops everything else.** During a proof, `sys.monitoring` reports the start of each Python function. The guard stops each function that does not belong to Python, py-fv or its libraries. Then the case fails, also if a library catches the error.
+
+An independent monitor in the tests checks layer 1 without the guard. Other tests break layer 1 on purpose, and check that the guard stops the code.
+
+The guard has three limits:
+
+- It sees Python functions. It does not see a function of a compiled extension.
+- It works during the proof. The import itself must run the code of the project.
+- It looks only at the thread of the proof. A thread that the project starts during the import continues to run.
 
 ## 6. When the code changes
 

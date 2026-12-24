@@ -88,7 +88,8 @@ Comments and formatting are not a change. An `import` that the model does not us
 | `CASE REMOVED` | py-fv no longer checks this function. | Yes |
 | `SPECIFICATION CHANGED` | The TLA+ files, the registration or the Python models of a system are different. | Yes |
 | `SYSTEM REMOVED` | py-fv no longer checks this system. | Yes |
-| `PROJECT REMOVED` | Your project is new in this folder, but another project disappeared. Perhaps it only moved. Compare the old and the new models. | Yes |
+| `PROJECT REMOVED` | Another project of the repository no longer registers a case or a system. Perhaps its cases moved to your project. Then they look new here. Compare the old and the new models. | Yes |
+| `REMOVED FROM ANOTHER PROJECT` | The same, for one case or system of another project. | Yes |
 | `MODEL NOT COMPARED` | The base version does not run here, for example because the change removes a package or a git submodule. So its meaning is not known. | Yes |
 | `MODEL DEPENDS ON THE CODE` | The model uses the file of the production function. The proof has no value. | Yes. Correct the model. |
 
