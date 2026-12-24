@@ -270,7 +270,7 @@ The prototype covers sections 3 to 6 with z3 and cvc5. It proves the checkout an
 | Step | Content | Why |
 | --- | --- | --- |
 | 1 | Translation tests as a command for the user's own cases | Section 8, point 2 should hold for every project, not only for the examples. |
-| 2 | A general subset: methods, `str`, `None`, sequences, exceptions, all loops | Real code needs it. This step has its own design. |
+| 2 | A general subset: methods, `str`, `None`, sequences, exceptions, all loops | Real code needs it. A [separate proposal](GENERAL.md) describes this step, and a [benchmark](../benchmarks/README.md) measures it. |
 | 3 | IR and a Lean 4 backend | For goals that the solvers leave open, such as harder nonlinear arithmetic. |
 
 Open questions:
