@@ -7,25 +7,22 @@ subset raises `Untranslatable`, so unsupported code can never pass by accident.
 import ast
 import dataclasses
 import inspect
-import textwrap
 import typing
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import cache
+from enum import Enum
 from types import FunctionType
 from typing import Any
 
 import z3
 from annotated_types import Ge, Gt, Le, Lt
 
+from pyfv.source import Untranslatable, class_asserts, function_node, location, reject
+
 type Term = Any  # a z3 expression; z3 has no type stubs
 type Value = Term | Record
 type Env = dict[str, Value]
-
-
-class Untranslatable(Exception):
-    """The code uses something outside the supported subset."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +33,31 @@ class Record:
     fields: dict[str, Value]
 
 
+class Origin(Enum):
+    """Where a rule about a value comes from. This decides if a proof may assume it."""
+
+    TYPE = "type"  # a type annotation: the callers of the proved function respect it
+    ASSERT = "assert"  # Python runs it: if it is false, the value does not exist
+    INNER = "inner"  # a type annotation used inside an `assert`: nobody checks it
+
+
+@dataclass(frozen=True, slots=True)
+class Rule:
+    """Something that a type promises about a value.
+
+    Every rule is a goal for the code that creates the value. For a value that already exists,
+    a rule can be assumed, except an INNER rule: that one stays a goal.
+    """
+
+    name: str
+    claim: Term
+    origin: Origin
+
+    @property
+    def assumable(self) -> bool:
+        return self.origin is not Origin.INNER
+
+
 @dataclass(frozen=True, slots=True)
 class Goal:
     """A claim that must hold whenever all the premises hold."""
@@ -44,6 +66,12 @@ class Goal:
     where: str
     premises: tuple[Term, ...]
     claim: Term
+    origin: Origin = Origin.INNER
+
+    @property
+    def formula(self) -> Term:
+        # SMT-LIB has no `and` without operands.
+        return z3.Implies(z3.And(*self.premises), self.claim) if self.premises else self.claim
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +93,14 @@ class Loop:
     start: Env
     step: Callable[[Env, Value], Env]
     finish: Callable[[Env], Value]
+
+
+@dataclass(frozen=True, slots=True)
+class Scope:
+    """The global names and the source object that an expression belongs to."""
+
+    names: dict[str, Any]
+    owner: Any
 
 
 COMPARE: dict[type[ast.cmpop], Callable[[Term, Term], Term]] = {
@@ -115,34 +151,11 @@ def item_type(tp: Any) -> Any | None:
     return args[0] if is_sequence else None
 
 
-@cache
-def class_rules(cls: type) -> tuple[ast.expr, ...]:
-    """Return the `assert` conditions in `__post_init__`, after checking the class is plain."""
-    params = getattr(cls, "__dataclass_params__", None)
-    if params is None or not params.frozen or not params.init or len(cls.__mro__) != 2:
-        raise Untranslatable(f"{cls.__name__} must be a frozen dataclass without base classes")
-    node = parse(cls)
-    assert isinstance(node, ast.ClassDef)
-    rules: list[ast.expr] = []
-    for item in node.body:
-        match item:
-            case ast.AnnAssign(value=None) | ast.Expr(value=ast.Constant()):
-                pass
-            case ast.FunctionDef(name="__post_init__", body=body, decorator_list=[]):
-                for statement in body:
-                    if not isinstance(statement, ast.Assert):
-                        raise reject(statement, cls, "only `assert` is allowed in __post_init__")
-                    rules.append(statement.test)
-            case _:
-                raise reject(item, cls, "only plain fields and __post_init__ are supported")
-    return tuple(rules)
-
-
 def fresh(tp: Any, name: str) -> Value:
     """Create a symbolic value that stands for every value of a type."""
     tp = resolve(tp)
     if isinstance(tp, type) and dataclasses.is_dataclass(tp):
-        class_rules(tp)
+        class_asserts(tp)
         return Record(tp, {k: fresh(h, f"{name}.{k}") for k, h in hints(tp).items()})
     return z3.Const(name, sort_of(tp))
 
@@ -161,34 +174,44 @@ def sort_of(tp: Any) -> Any:
     raise Untranslatable(f"type {tp} is not supported")
 
 
-def type_rules(tp: Any, value: Value) -> list[Term]:
-    """Return what a type promises about a value."""
-    return [rule for _, rule in named_rules(tp, value)]
-
-
-def named_rules(tp: Any, value: Value) -> list[tuple[str, Term]]:
-    """Return the rules of a type, each with the field or `assert` that it comes from."""
+def rules_of(tp: Any, value: Value) -> list[Rule]:
+    """Return what a type promises about a value. The names say which part of the type it is."""
     tp = resolve(tp)
     if isinstance(tp, type) and dataclasses.is_dataclass(tp):
         if not isinstance(value, Record) or value.cls is not tp:
             raise Untranslatable(f"expected a {tp.__name__}")
         rules = [
-            (f"{key}.{name}" if name else key, rule)
+            dataclasses.replace(rule, name=f"{key}.{rule.name}" if rule.name else key)
             for key, hint in hints(tp).items()
-            for name, rule in named_rules(hint, value.fields[key])
+            for rule in rules_of(hint, value.fields[key])
         ]
-        scope = Scope(vars(inspect.getmodule(tp)), tp)
-        for node in class_rules(tp):
-            rules.append((ast.unparse(node), Translator().expr(node, {"self": value}, scope)))
+        if asserts := class_asserts(tp):
+            scope = Scope(vars(tp)["__post_init__"].__globals__, tp)
+            for node in asserts:
+                rules += assert_rules(node, value, scope)
         return rules
     if isinstance(value, Record) or value.sort() != sort_of(tp):
         raise Untranslatable(f"a value does not match its type {tp}")
     if typing.get_origin(tp) is typing.Literal:
-        return [("", z3.Or(*[value == text_term(a) for a in typing.get_args(tp)]))]
+        options = [value == text_term(a) for a in typing.get_args(tp)]
+        return [Rule("", z3.Or(*options), Origin.TYPE)]
     if typing.get_origin(tp) is not typing.Annotated:
         return []
     base, *limits = typing.get_args(tp)
-    return named_rules(base, value) + [("", limit_rule(limit, value)) for limit in limits]
+    if value.sort() != z3.IntSort():
+        raise Untranslatable(f"only an int can have limits, not {tp}")
+    return rules_of(base, value) + [Rule("", limit_rule(x, value), Origin.TYPE) for x in limits]
+
+
+def assert_rules(node: ast.expr, value: Record, scope: Scope) -> list[Rule]:
+    """Return the rule of one `assert`, after the goals of the calls inside it."""
+    inner = Translator()
+    claim = inner.truth(node, {"self": value}, scope)
+    calls = [
+        Rule(g.name, g.formula, Origin.ASSERT if g.origin is Origin.ASSERT else Origin.INNER)
+        for g in inner.goals
+    ]
+    return [*calls, Rule(ast.unparse(node), claim, Origin.ASSERT)]
 
 
 def limit_rule(limit: Any, value: Term) -> Term:
@@ -202,48 +225,6 @@ def limit_rule(limit: Any, value: Term) -> Term:
         case Lt(lt=int() as bound):
             return value < bound
     raise Untranslatable(f"type limit {limit!r} is not supported")
-
-
-# --- Source --------------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class Scope:
-    """The global names and the source object that an expression belongs to."""
-
-    names: dict[str, Any]
-    owner: Any
-
-
-def location(node: ast.AST, owner: Any) -> str:
-    path = inspect.getsourcefile(owner) or "?"
-    return f"{path.rsplit('/', 1)[-1]}:{getattr(node, 'lineno', '?')}"
-
-
-def reject(node: ast.AST, owner: Any, reason: str) -> Untranslatable:
-    code = ast.unparse(node).splitlines()[0]
-    return Untranslatable(f"{location(node, owner)}: `{code}`: {reason}")
-
-
-@cache
-def parse(obj: Any) -> ast.stmt:
-    lines, first = inspect.getsourcelines(obj)
-    node = ast.parse(textwrap.dedent("".join(lines))).body[0]
-    return ast.increment_lineno(node, first - 1)
-
-
-@cache
-def function_node(function: Any) -> ast.FunctionDef:
-    """Return the source of a function, if the source is all there is to it."""
-    if not isinstance(function, FunctionType) or hasattr(function, "__wrapped__"):
-        raise Untranslatable(f"{function!r} is not a plain Python function")
-    node = parse(function)
-    if not isinstance(node, ast.FunctionDef) or node.decorator_list or function.__closure__:
-        raise Untranslatable(f"{function.__name__} must be a plain function without decorators")
-    args = node.args
-    if args.vararg or args.kwarg or args.defaults or any(args.kw_defaults):
-        raise Untranslatable(f"{function.__name__} uses defaults, *args or **kwargs")
-    return node
 
 
 def check_annotations(function: Any) -> dict[str, Any]:
@@ -264,6 +245,13 @@ def choose(condition: Term, a: Value, b: Value) -> Value:
     if isinstance(a, Record) or isinstance(b, Record) or a.sort() != b.sort():
         raise Untranslatable("two branches give values of different types")
     return z3.If(condition, a, b)
+
+
+def shape(value: Value) -> Any:
+    """Return the type of a value. The proof of a loop keeps the rules of the first type."""
+    if isinstance(value, Record):
+        return value.cls, {key: shape(part) for key, part in value.fields.items()}
+    return str(value.sort())
 
 
 def merge(paths: list[tuple[tuple[Term, ...], Value]]) -> Value:
@@ -299,7 +287,18 @@ class Translator:
         if solver.check() == z3.unsat:
             raise Untranslatable(f"no value satisfies the types of {what}")
 
-    def require(self, name: str, where: str, claim: Term) -> None:
+    @contextmanager
+    def given(self, what: str, *values: tuple[str, Any, Value]) -> Iterator[None]:
+        """Assume the types of values that already exist, but only what they really promise."""
+        rules = [(name, rule) for name, tp, value in values for rule in rules_of(tp, value)]
+        with self.assuming(*[rule.claim for _, rule in rules if rule.assumable]):
+            self.check_possible(what)
+            for name, rule in rules:
+                if not rule.assumable:
+                    self.require(f"{name}: {rule.name}", "", rule.claim)
+            yield
+
+    def require(self, name: str, where: str, claim: Term, origin: Origin = Origin.INNER) -> None:
         """Add a goal. Later goals in the same scope may assume it.
 
         This is sound because a case passes only if every goal is proved.
@@ -307,12 +306,13 @@ class Translator:
         known = (*self.premises, *self.claimed)
         if any(claim.eq(other) for other in known):
             return
-        self.goals.append(Goal(name, where, known, claim))
+        self.goals.append(Goal(name, where, known, claim, origin))
         self.claimed.append(claim)
 
     def require_type(self, name: str, where: str, tp: Any, value: Value) -> None:
-        for part, rule in named_rules(tp, value):
-            self.require(f"{name}: {part}" if part else name, where, rule)
+        for rule in rules_of(tp, value):
+            title = f"{name}: {rule.name}" if rule.name else name
+            self.require(title, where, rule.claim, rule.origin)
 
     # Expressions
 
@@ -362,9 +362,11 @@ class Translator:
                     b = self.expr(orelse, env, scope)
                 return choose(condition, a, b)
             case ast.Compare(left=left, ops=ops, comparators=rest):
-                operands = [left, *rest]
-                pairs = zip(operands, ops, operands[1:], strict=False)
-                return z3.And(*[self._compare(a, op, b, env, scope) for a, op, b in pairs])
+                terms: list[Term] = []
+                for a, comparison, b in zip([left, *rest], ops, rest, strict=False):
+                    with self.assuming(*terms):  # `a < b < c` runs `c` only if `a < b` is true
+                        terms.append(self._compare(a, comparison, b, env, scope))
+                return z3.And(*terms)
             case ast.BinOp(left=left, op=op, right=right):
                 return self._arithmetic(node, left, op, right, env, scope)
             case ast.Call(func=ast.Name(id=name)) if name not in env:
@@ -538,7 +540,11 @@ class Translator:
             ends = self.block(loop.body, {**setup, **state, item: value}, scope)
             if any(end.kind == "return" for end in ends):
                 raise reject(loop, function, "return inside a loop is not supported")
-            return {n: merge([(end.conditions, end.env[n]) for end in ends]) for n in carried}
+            after_item = {n: merge([(end.conditions, end.env[n]) for end in ends]) for n in carried}
+            for name, total in after_item.items():
+                if shape(total) != shape(setup[name]):
+                    raise reject(loop, function, f"the loop changes the type of {name}")
+            return after_item
 
         def finish(state: Env) -> Value:
             # Names first assigned inside the loop stay unknown: the tuple can be empty.

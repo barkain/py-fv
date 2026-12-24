@@ -19,7 +19,7 @@ def test_readme_shows_a_proof_and_a_counterexample() -> None:
 @pytest.mark.parametrize("problem", PROBLEMS)
 def test_readme_math_code(problem: str) -> None:
     expected = problem.rsplit("; ", 1)[-1].strip()
-    solver = z3.Solver()
+    solver = z3.Solver(ctx=z3.Context())  # z3 would copy these definitions into other goals
     solver.from_string(problem)
     assert str(solver.check()) == expected
     assert ask_cvc5(problem, 5_000) is ANSWERS[expected]

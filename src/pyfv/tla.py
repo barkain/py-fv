@@ -21,25 +21,26 @@ from typing import Any
 import z3
 
 from pyfv.config import System
+from pyfv.solve import Status, solve
+from pyfv.source import Untranslatable
 from pyfv.translate import (
     Record,
-    Term,
     Translator,
-    Untranslatable,
     Value,
     check_annotations,
     fresh,
     text_of,
-    type_rules,
 )
 
 TOOLS_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
 TOOLS_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TIMEOUT_S = 600
+GOAL_TIMEOUT_MS = 20_000
 
 INFIX = {
     z3.Z3_OP_AND: r"/\ ",
     z3.Z3_OP_OR: r"\/ ",
+    z3.Z3_OP_IMPLIES: "=> ",
     z3.Z3_OP_EQ: "= ",
     z3.Z3_OP_DISTINCT: "# ",
     z3.Z3_OP_LE: "<= ",
@@ -102,12 +103,19 @@ def expression(value: Value) -> str:
 
 def operator(name: str, target: Any) -> str:
     """Write a model function, or the rules of a dataclass, as a TLA+ operator."""
-    if isinstance(target, type) and dataclasses.is_dataclass(target):
-        rules: list[Term] = type_rules(target, fresh(target, "value"))
-        return f"{name}(value) ==\n    {expression(z3.And(*rules))}"
-    types = check_annotations(target)
+    is_class = isinstance(target, type) and dataclasses.is_dataclass(target)
+    types = {"value": target} if is_class else check_annotations(target)
     inputs = {k: fresh(tp, k) for k, tp in types.items() if k != "return"}
-    result = Translator().call(target, inputs)
+    translator = Translator()
+    with translator.given(name, *[(k, types[k], value) for k, value in inputs.items()]):
+        if is_class:  # only what is true for every existing value, because a spec can assume it
+            result = z3.And(z3.BoolVal(True), *translator.premises)
+        else:
+            result = translator.call(target, inputs)
+    # TLA+ cannot show a wrong type or an error in Python, so prove that there is none.
+    for goal in translator.goals:
+        if solve(goal, GOAL_TIMEOUT_MS).status is not Status.PROVED:
+            raise Untranslatable(f"{target.__name__}: not proved: {goal.name}")
     return f"{name}({', '.join(inputs)}) ==\n    {expression(result)}"
 
 

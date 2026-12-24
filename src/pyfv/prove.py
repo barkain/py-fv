@@ -8,6 +8,7 @@ from typing import Any
 import z3
 
 from pyfv.solve import Check, Status, solve
+from pyfv.source import Untranslatable
 from pyfv.translate import (
     Env,
     Goal,
@@ -15,12 +16,10 @@ from pyfv.translate import (
     Record,
     Term,
     Translator,
-    Untranslatable,
     Value,
     check_annotations,
     fresh,
     item_type,
-    type_rules,
 )
 
 
@@ -49,6 +48,8 @@ def prove(
         goals = goals_for(code, model, rules)
     except Untranslatable as error:
         return Report((), str(error))
+    except RecursionError:
+        return Report((), "a class or a function uses itself")
     return Report(tuple(solve(goal, timeout_ms) for goal in goals))
 
 
@@ -58,9 +59,7 @@ def goals_for(code: Function, model: Function, rules: Function | None) -> list[G
         raise Untranslatable(f"{code.__name__} and {model.__name__} have different signatures")
     translator = Translator()
     inputs = {n: fresh(t, n) for n, t in types.items() if n != "return" and not item_type(t)}
-    premises = [rule for name, value in inputs.items() for rule in type_rules(types[name], value)]
-    with translator.assuming(*premises):
-        translator.check_possible("the inputs")
+    with translator.given("the inputs", *[(n, types[n], value) for n, value in inputs.items()]):
         a, b = translator.split_loop(code, inputs), translator.split_loop(model, inputs)
         if a is None and b is None:
             expected = translator.call(model, inputs)
@@ -80,15 +79,16 @@ def lockstep(t: Translator, code: Loop, model: Loop, rules: Function | None, inp
     compare_state(t, "before the loop", code.start, model.start)
 
     state = {name: like(value, name) for name, value in model.start.items()}
-    known = [r for v in state.values() if isinstance(v, Record) for r in type_rules(v.cls, v)]
+    # Each constructor call has the rules of its class as goals, so the totals keep the rules.
+    known = [(f"total {n}", v.cls, v) for n, v in state.items() if isinstance(v, Record)]
     totals = flatten(state)
     code_state = {name: rebuild(value, name, totals) for name, value in code.start.items()}
 
-    item = fresh(model.item_type, "item")
-    with t.assuming(*known, *type_rules(model.item_type, item)):
-        t.check_possible("the loop")
+    # The space makes the name different from every parameter. Equal names are one variable.
+    item = fresh(model.item_type, "loop item")
+    with t.given("the loop", *known, ("loop item", model.item_type, item)):
         compare_state(t, "each item", code.step(code_state, item), model.step(state, item))
-    with t.assuming(*known):
+    with t.given("the loop totals", *known):
         expected = model.finish(state)
         compare(t, "result", code.finish(code_state), expected)
         require_rules(t, rules, expected, inputs)

@@ -14,9 +14,9 @@ from conftest import EXAMPLES, MakeModule
 from jobs.domain import Event, Job
 from models.job import step
 
-from pyfv.config import read_systems
+from pyfv.config import System, read_systems
+from pyfv.source import Untranslatable
 from pyfv.tla import Result, check_system, generate, read_output, tools
-from pyfv.translate import Untranslatable
 
 
 def load(reference: str) -> Any:
@@ -156,6 +156,77 @@ def test_specification_without_properties_fails(tmp_path: Path, make_module: Mak
     nothing_to_check = text[text.index("INVARIANTS") :]
     result = run_example(tmp_path, make_module, CFG, nothing_to_check, "\\* INVARIANT X\n")
     assert result.details == ("the .cfg file has no INVARIANT and no PROPERTY",)
+
+
+INVOICE = """
+from dataclasses import dataclass
+from typing import Annotated
+from annotated_types import Ge
+
+type Cents = Annotated[int, Ge(0)]
+
+def balance(price: int, paid: int) -> TYPE:
+    return price - paid
+
+@dataclass(frozen=True)
+class Invoice:
+    price: Cents
+    paid: Cents
+
+    def __post_init__(self) -> None:
+        assert balance(self.price, self.paid) <= self.price
+
+@dataclass(frozen=True)
+class Limit:
+    n: int
+
+    def __post_init__(self) -> None:
+        assert self.n > 0
+
+@dataclass(frozen=True)
+class Payment:
+    amount: Cents
+    cap: Cents
+
+    def __post_init__(self) -> None:
+        assert self.amount == 0 or Limit(self.cap).n <= 10
+"""
+
+
+def check_states(folder: Path, target: type, states: str, invariant: str) -> Result:
+    """Use the operator of a dataclass to select the first states, as a specification can do."""
+    (folder / "Rows.tla").write_text(
+        "---- MODULE Rows ----\nEXTENDS Integers, RowsPython\nVARIABLE row\n"
+        f"Init == row \\in {{r \\in {states} : Valid(r)}}\n"
+        f"Next == UNCHANGED row\nAlways == {invariant}\n====\n"
+    )
+    (folder / "Rows.cfg").write_text("INIT Init\nNEXT Next\nINVARIANT Always\n")
+    return check_system(folder, System("Rows.tla", {"Valid": "target"}), lambda _: target)
+
+
+def test_a_wrong_annotation_does_not_hide_a_state(tmp_path: Path, make_module: MakeModule) -> None:
+    states, invariant = "[price: {1}, paid: {1, 2}]", "row.paid <= row.price"
+
+    wrong = make_module(INVOICE.replace("TYPE", "Cents")).Invoice
+    result = check_states(tmp_path, wrong, states, invariant)
+    assert result.details == ("Invoice: not proved: value: balance return type",)
+
+    right = make_module(INVOICE.replace("TYPE", "int")).Invoice
+    result = check_states(tmp_path, right, states, invariant)
+    assert "Always is violated" in "\n".join(result.details)
+
+
+def test_a_constructor_that_does_not_run_has_no_rule(
+    tmp_path: Path, make_module: MakeModule
+) -> None:
+    module = make_module(INVOICE.replace("TYPE", "int"))
+    module.Payment(0, 0)
+    with pytest.raises(AssertionError):
+        module.Payment(1, 0)
+
+    states = "[amount: {0, 1}, cap: {0}]"
+    result = check_states(tmp_path, module.Payment, states, "row.amount = 0")
+    assert result.summary == "CHECKED (all 1 states)", result
 
 
 FINISHED = "Model checking completed. No error has been found.\n"

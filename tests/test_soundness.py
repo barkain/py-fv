@@ -1,0 +1,331 @@
+"""Incorrect programs that py-fv once accepted. Each one must fail, now and later."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from conftest import MakeModule
+
+from pyfv import Status, prove
+
+HEADER = """
+from dataclasses import dataclass
+from typing import Annotated, Literal
+from annotated_types import Ge
+
+type Nat = Annotated[int, Ge(0)]
+
+def helper(n: int) -> int:
+    return n + 1
+
+"""
+
+INNER = """
+@dataclass(frozen=True)
+class Inner:
+    n: int
+
+    def __post_init__(self) -> None:
+        assert self.n >= 0
+
+@dataclass(frozen=True)
+class Outer:
+    n: int
+
+    def __post_init__(self) -> None:
+        assert Inner(self.n).n == self.n
+
+"""
+
+
+@pytest.mark.parametrize("name", ["item", "x", "total", "loop_item"])
+def test_a_parameter_is_never_the_loop_item(make_module: MakeModule, name: str) -> None:
+    source = """
+def f(xs: tuple[int, ...], NAME: int) -> int:
+    result = 0
+    for each in xs:
+        result += VALUE
+    return result
+""".replace("NAME", name)
+    code = make_module(source.replace("VALUE", name)).f
+    model = make_module(source.replace("VALUE", "each")).f
+    assert code((2, 3), 10) != model((2, 3), 10)
+
+    report = prove(code, model)
+
+    assert [c.status for c in report.failures] == [Status.REFUTED]
+    assert prove(model, model).ok
+
+
+def test_a_constructor_inside_an_assert_is_checked(make_module: MakeModule) -> None:
+    make = make_module(HEADER + INNER + "def f(n: int) -> Outer:\n    return Outer(n)").f
+    with pytest.raises(AssertionError):
+        make(-1)
+
+    report = prove(make, make)
+
+    assert [c.name for c in report.failures] == ["Outer is valid: Inner is valid: self.n >= 0"]
+    assert report.failures[0].status is Status.REFUTED
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f(n: int) -> Outer:\n    return Outer(n if n > 0 else 0)",
+        "def f(a: Outer) -> Inner:\n    return Inner(a.n)",  # an existing Outer passed its asserts
+    ],
+)
+def test_a_valid_constructor_inside_an_assert_is_proved(
+    make_module: MakeModule, source: str
+) -> None:
+    f = make_module(HEADER + INNER + source).f
+    report = prove(f, f)
+    assert report.ok, report
+
+
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        (
+            "def f(n: int) -> int:\n    result = helper(n)\n    helper = 3\n    return result",
+            "local name",
+        ),
+        ("def f(helper: tuple[int, ...], n: int) -> int:\n    return helper(n)", "local name"),
+        (
+            "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+            "    def __post_init__(this) -> None:\n        assert self.n == self.n\n"
+            "def f(n: int) -> A:\n    return A(n)",
+            "must be `self`",
+        ),
+        (
+            "def change(cls):\n    return cls\n"
+            "@change\n@dataclass(frozen=True)\nclass A:\n    n: int\n"
+            "def f(n: int) -> A:\n    return A(n)",
+            "only the decorator @dataclass",
+        ),
+        (
+            "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+            "A.__post_init__ = lambda self: helper('')\n"
+            "def f(n: int) -> A:\n    return A(n)",
+            "different __post_init__",
+        ),
+        (
+            "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+            "    def __post_init__(self) -> None:\n        assert self.n\n"
+            "def f(n: int) -> A:\n    return A(n)",
+            "expected a bool",
+        ),
+    ],
+)
+def test_code_with_another_meaning_is_rejected(
+    make_module: MakeModule, source: str, reason: str
+) -> None:
+    f = make_module(HEADER + source).f
+    report = prove(f, f)
+    assert reason in (report.untranslatable or ""), report
+
+
+def test_a_type_promise_inside_an_assert_is_not_assumed(make_module: MakeModule) -> None:
+    module = make_module(
+        HEADER
+        + """
+def left(price: int, paid: int) -> Nat:  # wrong: the result can be negative
+    return price - paid
+
+@dataclass(frozen=True)
+class Bill:
+    price: Nat
+    paid: Nat
+
+    def __post_init__(self) -> None:
+        assert left(self.price, self.paid) == self.price - self.paid
+
+def model(bill: Bill) -> int:
+    return bill.price - bill.paid if bill.price >= bill.paid else 0
+
+def code(bill: Bill) -> int:
+    return bill.price - bill.paid
+"""
+    )
+    assert module.code(module.Bill(1, 2)) != module.model(module.Bill(1, 2))
+
+    report = prove(module.code, module.model)
+
+    assert [c.name for c in report.failures] == ["bill: left return type"]
+    example = report.failures[0].example
+    assert example.keys() == {"bill.paid", "bill.price"}
+    assert int(example["bill.paid"]) > int(example["bill.price"])
+
+
+def test_a_chained_comparison_stops_at_the_first_false_part(make_module: MakeModule) -> None:
+    module = make_module(
+        HEADER
+        + INNER
+        + """
+@dataclass(frozen=True)
+class Range:
+    a: int
+    b: int
+
+    def __post_init__(self) -> None:
+        assert not (0 < self.a < Inner(self.b).n) or self.a == self.a
+
+def model(r: Range) -> int:
+    return r.b if r.b >= 0 else 0
+
+def code(r: Range) -> int:
+    return r.b
+"""
+    )
+    assert module.code(module.Range(0, -1)) != module.model(module.Range(0, -1))
+    assert [c.status for c in prove(module.code, module.model).failures] == [Status.REFUTED]
+
+
+@pytest.mark.parametrize(
+    ("first", "later"),
+    [("Inner(0)", "Free(x)"), ("0", "x > 0")],
+)
+def test_a_loop_total_keeps_its_type(make_module: MakeModule, first: str, later: str) -> None:
+    source = f"""
+@dataclass(frozen=True)
+class Free:
+    n: int
+
+def f(xs: tuple[int, ...]) -> int:
+    t = {first}
+    for x in xs:
+        t = {later}
+    return 1
+"""
+    f = make_module(HEADER + INNER + source).f
+    assert "changes the type of t" in (prove(f, f).untranslatable or "")
+
+
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        (  # the text loses its indentation if the function is read alone
+            "def make():\n"
+            "    def f(s: Literal['a\\n    b', 'a\\nb']) -> bool:\n"
+            '        return s == """a\n    b"""\n'
+            "    return f\n"
+            "f = make()",
+            "top level",
+        ),
+        (  # `check` is another function inside `make`
+            "def check(n: int) -> bool:\n    return n == n\n"
+            "def make():\n"
+            "    def check(n: int) -> bool:\n        return n > 5\n"
+            "    @dataclass(frozen=True)\n    class A:\n        n: int\n"
+            "        def __post_init__(self) -> None:\n            assert check(self.n)\n"
+            "    return A\n"
+            "A = make()\n"
+            "def f(n: int) -> A:\n    return A(n)",
+            "top level",
+        ),
+        (
+            "class Meta(type):\n    def __call__(cls, n):\n        return super().__call__(n + 1)\n"
+            "@dataclass(frozen=True)\nclass A(metaclass=Meta):\n    n: int\n"
+            "def f(n: int) -> int:\n    return A(n).n",
+            "metaclass",
+        ),
+        ("def f(n: int) -> int:\n    return n\n    yield", "generator"),
+        (  # the message of an `assert` is a part of the method too
+            "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+            "    def __post_init__(self) -> None:\n        assert self.n >= 0, (yield 'negative')\n"
+            "def f(a: A) -> int:\n    return a.n",
+            "generator",
+        ),
+        (
+            "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+            "    def __post_init__(self) -> None:\n"
+            "        assert helper(self.n) > self.n, (helper := 'failed')\n"
+            "def f(n: int) -> A:\n    return A(n)",
+            "local name",
+        ),
+        (
+            "@dataclass(frozen=True)\nclass _:\n    __x: int\n    _A__x: int\n"
+            "@dataclass(frozen=True)\nclass A:\n    data: _\n"
+            "    def __post_init__(self) -> None:\n        assert self.data.__x >= 0\n"
+            "def f(a: A) -> int:\n    return a.data.__x",
+            "private name",
+        ),
+        (
+            "def __check(n: int) -> bool:\n    return n == n\n"
+            "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+            "    def __post_init__(self) -> None:\n        assert __check(self.n)\n"
+            "def f(n: int) -> A:\n    return A(n)",
+            "private name",
+        ),
+        (
+            "def f(n: int) -> int:\n    return n\n"
+            "f.__code__ = f.__code__.replace(co_consts=(None, 7), co_name='f')",
+            "different code",
+        ),
+        ("def f(s: Annotated[Literal['a', 'b'], Ge(1)]) -> int:\n    return 1", "only an int"),
+        (
+            "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+            "    def __post_init__(self) -> None:\n        assert A(self.n).n == 0\n"
+            "def f(n: int) -> A:\n    return A(n)",
+            "uses itself",
+        ),
+    ],
+)
+def test_python_must_run_the_code_that_is_proved(
+    make_module: MakeModule, source: str, reason: str
+) -> None:
+    f = make_module(HEADER + source).f
+    report = prove(f, f)
+    assert reason in (report.untranslatable or ""), report
+
+
+@pytest.mark.parametrize("message", ["'negative'", "f'{self.n} is negative'"])
+def test_a_plain_message_is_allowed(make_module: MakeModule, message: str) -> None:
+    f = make_module(
+        HEADER + "@dataclass(frozen=True)\nclass A:\n    n: int\n"
+        f"    def __post_init__(self) -> None:\n        assert self.n >= 0, {message}\n"
+        "def f(a: A) -> int:\n    return max(a.n, 0)\n"
+    ).f
+    assert prove(f, f).ok
+
+
+@pytest.mark.parametrize(("option", "proved"), [("-B", True), ("-O", False), ("-OO", False)])
+def test_asserts_are_assumed_only_if_python_runs_them(
+    tmp_path: Path, option: str, proved: bool
+) -> None:
+    (tmp_path / "program.py").write_text(
+        HEADER
+        + INNER
+        + """
+def model(a: Inner) -> int:
+    return max(a.n, 0)
+
+def code(a: Inner) -> int:
+    return a.n
+
+if __name__ == "__main__":
+    import program
+    from pyfv import prove
+    report = prove(program.code, program.model)
+    print(report.ok, report.untranslatable)
+"""
+    )
+    command = [sys.executable, option, "program.py"]
+    run = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert run.stdout.startswith(str(proved))
+    assert ("removes `assert`" in run.stdout) is not proved
+
+
+def test_two_classes_with_one_name_use_the_right_source(make_module: MakeModule) -> None:
+    source = "if CHOICE:\n" + "else:\n".join(
+        "    @dataclass(frozen=True)\n    class A:\n        n: int\n"
+        f"        def __post_init__(self) -> None:\n            assert {rule}\n"
+        for rule in ("self.n > 5", "self.n == self.n")
+    )
+    for choice in ("True", "False"):
+        module = make_module(
+            HEADER + source.replace("CHOICE", choice) + "def f(n: int) -> A:\n    return A(n)"
+        )
+        accepted = prove(module.f, module.f).ok
+        assert not (accepted and choice == "True")
