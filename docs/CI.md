@@ -89,11 +89,12 @@ Comments and formatting are not a change.
 | `CASE REMOVED` | py-fv no longer checks this function. | Yes |
 | `SPECIFICATION CHANGED` | The TLA+ files, the registration or the Python models of a system are different. | Yes |
 | `SYSTEM REMOVED` | py-fv no longer checks this system. | Yes |
+| `MODEL NOT COMPARED` | The base version does not run here, for example because the change removes a package. So its meaning is not known. | Yes |
 | `MODEL DEPENDS ON THE CODE` | The model imports the production code. The proof has no value. | Yes. Correct the model. |
 
 ### Shared code in a monorepo
 
-A model can use code outside the project folder, for example with `PYTHONPATH`, a symbolic link or an editable package. py-fv compares these files too. For the base version, it uses the same folders of the base commit.
+A model can use code outside the project folder, for example with `PYTHONPATH`, a symbolic link or an editable package. py-fv compares these files too. For the base version, it uses the same folders and links of the base commit. Files that are not in git, such as a virtual environment or a generated file, come from the new version.
 
 If py-fv cannot compare a file, the exit code is 2:
 
@@ -108,6 +109,8 @@ If the folder of the shared code moves, py-fv reports `MODEL CHANGED`.
 py-fv does not compare installed packages. The lock file protects their versions.
 
 ### The old model
+
+To compare the versions, py-fv imports both of them. So the top-level code of the base version runs too.
 
 For a changed model, py-fv also checks the new code with the old files of the specification. If they do not agree, the message shows values that cause a difference.
 

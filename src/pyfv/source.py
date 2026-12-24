@@ -5,6 +5,9 @@ py-fv follows two rules:
 
 - After the import, it runs no code of the project. Such code could change the program.
 - Each name must have one definition in its file, and Python must use that definition.
+
+A program can change between two proofs. So a fact about an object of the program is valid only
+during one proof (`one_proof`).
 """
 
 import ast
@@ -14,13 +17,22 @@ import dis
 import inspect
 import sys
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, wraps
 from importlib.util import resolve_name
 from pathlib import Path
-from types import CodeType, FunctionType, GetSetDescriptorType, MemberDescriptorType, ModuleType
-from typing import Annotated, Any, Literal
+from types import (
+    CellType,
+    CodeType,
+    FunctionType,
+    GetSetDescriptorType,
+    MemberDescriptorType,
+    ModuleType,
+)
+from typing import Annotated, Any, Literal, cast
 
 from annotated_types import Ge, Gt, Le, Lt
 
@@ -34,12 +46,45 @@ KNOWN: dict[str, dict[str, object]] = {
     "dataclasses": {"dataclass": dataclass},
 }
 
-# The text of the annotations is in these attributes. `fields_of` reads them separately.
+# The text of the annotations is in these attributes. `field_types` reads them separately.
 TEXTS = {"__annotations__", "__annotate__", "__annotate_func__", "__annotations_cache__", "__doc__"}
 
 
 class Untranslatable(Exception):
     """The code uses something outside the supported subset."""
+
+
+# --- Facts about objects ---------------------------------------------------------------------
+
+# Function and id of the object -> the object and the result. None means that no proof is active.
+FACTS: ContextVar[dict[tuple[str, int], tuple[Any, Any]] | None] = ContextVar("FACTS", default=None)
+
+
+@contextmanager
+def one_proof() -> Iterator[None]:
+    """In this block, no code of the project runs. So a fact about an object stays true."""
+    token = FACTS.set({})
+    try:
+        yield
+    finally:
+        FACTS.reset(token)
+
+
+def fact[T](function: Callable[[Any], T]) -> Callable[[Any], T]:
+    """Compute the result only one time in each proof. This does not call `hash` of the object."""
+
+    @wraps(function)
+    def remembered(target: Any) -> T:
+        facts = FACTS.get()
+        if facts is None:
+            return function(target)
+        key = (function.__name__, id(target))
+        if key not in facts:
+            facts[key] = (target, function(target))
+        result: T = facts[key][1]
+        return result
+
+    return remembered
 
 
 # --- Files and modules -----------------------------------------------------------------------
@@ -68,6 +113,8 @@ def read(content: bytes) -> Source:
     changes = Counter(name for name in changed_names(compiled, "NAME"))
     by_function = {name for code in codes for name in changed_names(code, "GLOBAL")}
     tree = ast.parse(content)
+    if any(isinstance(n, ast.ImportFrom) and n.names[0].name == "*" for n in ast.walk(tree)):
+        return Source(tree, codes, {})  # `*` can define each name, so no name has one definition
     definitions = {
         name: statement
         for statement in tree.body
@@ -135,8 +182,8 @@ class Module:
     @property
     def names(self) -> dict[str, Any]:
         """The global names as they are now."""
-        module = sys.modules.get(self.name)
-        return module.__dict__ if isinstance(module, ModuleType) else {}
+        module = sys.modules.get(self.name)  # another type can give other values for the names
+        return module.__dict__ if type(module) is ModuleType else {}
 
     @property
     def path(self) -> Path | None:
@@ -266,7 +313,7 @@ def load(reference: str) -> Any:
 # --- Functions -------------------------------------------------------------------------------
 
 
-@cache
+@fact
 def function_node(function: Any) -> ast.FunctionDef:
     """Return the source of a function, if the source is all there is to it."""
     if type(function) is not FunctionType or "__wrapped__" in vars(function):
@@ -312,7 +359,7 @@ def check_whole_body(node: ast.FunctionDef, function: Any, module: Module) -> No
 # --- Dataclasses -----------------------------------------------------------------------------
 
 
-@cache
+@fact
 def class_node(cls: Any) -> ast.ClassDef:
     """Return the source of a frozen dataclass, if the source is all there is to it."""
     if type(cls) is not type:
@@ -356,16 +403,15 @@ def class_node(cls: Any) -> ast.ClassDef:
             if word.startswith("__"):
                 raise reject(part, module, "Python renames a private name inside a class")
 
-    new, own = vars(create_again(node, module, options)), dict[str, Any](vars(cls))
-    if new.keys() - TEXTS != own.keys() - TEXTS or not all(
-        is_same(own[key], new[key]) for key in new.keys() - TEXTS
-    ):
+    names = create_again(node, module, options)
+    created = names[name]
+    new, own = vars(created), dict[str, Any](vars(cls))
+    twins = {id(created): cls, id(names): module.names}
+    is_equal = cast(type, cls).mro() == [cls, object] and new.keys() - TEXTS == own.keys() - TEXTS
+    if not is_equal or not all(is_same(own[k], new[k], twins) for k in new.keys() - TEXTS):
         raise Untranslatable(f"{name}: Python uses a different class than its source file")
     if methods:
-        method = own["__post_init__"]
-        if method.__globals__ is not module.names:
-            raise Untranslatable(f"{name}: Python uses a different class than its source file")
-        check_whole_body(methods[0], method, module)
+        check_whole_body(methods[0], own["__post_init__"], module)
         if not __debug__:
             raise Untranslatable(f"{name}: Python removes `assert` with the option -O")
     return node
@@ -400,8 +446,10 @@ def dataclass_options(node: ast.ClassDef, module: Module) -> dict[str, bool]:
     raise Untranslatable(f"{node.name} must have only the decorator @dataclass(frozen=True)")
 
 
-def create_again(node: ast.ClassDef, module: Module, options: dict[str, bool]) -> type:
-    """Create the class from its source. A program can change a class after its creation.
+def create_again(node: ast.ClassDef, module: Module, options: dict[str, bool]) -> dict[str, Any]:
+    """Create the class from its source, and return it with its global names.
+
+    A program can change a class after its creation, and py-fv compares the two.
 
     The annotations are left out, because they can contain any code. So this runs only
     `dataclass`, with the names of the fields.
@@ -422,32 +470,45 @@ def create_again(node: ast.ClassDef, module: Module, options: dict[str, bool]) -
     code = compile(ast.Module([*future, plain], []), "source", "exec", dont_inherit=True)
     names: dict[str, Any] = {"__name__": module.name, "dataclass": dataclass(**options)}
     exec(code, names)
-    created: type = names[node.name]
-    return created
+    return names
 
 
-def is_same(value: Any, expected: Any) -> bool:
-    """Compare a value of a class with the one that py-fv made. This runs no code of the project."""
+def is_same(value: Any, expected: Any, twins: dict[int, Any]) -> bool:
+    """Compare a part of a class with the one that py-fv made. This runs no code of the project.
+
+    `twins` gives the original for each object that py-fv had to make again.
+    """
+    if id(expected) in twins:
+        return value is twins[id(expected)]
     if value is expected:
         return True
     if type(value) is not type(expected):
         return False
+
+    def same(*keys: str) -> bool:
+        return all(is_same(getattr(value, k), getattr(expected, k), twins) for k in keys)
+
     match expected:
         case FunctionType():
-            return value.__code__ == expected.__code__ and all(
-                is_same(getattr(value, key), getattr(expected, key))
-                for key in ("__defaults__", "__kwdefaults__")
-            )
+            parts = ("__defaults__", "__kwdefaults__", "__closure__", "__globals__", "__builtins__")
+            return same("__code__", *parts, "__dict__")
+        case CellType():
+            return same("cell_contents")
         case MemberDescriptorType() | GetSetDescriptorType():
-            return bool(value.__name__ == expected.__name__)
-        case str() | int() | CodeType():
+            return same("__name__", "__objclass__")
+        case type():
+            # With slots, Python 3.12 keeps the first version of the class in `__setattr__`. The
+            # subset has no assignment to a field, so nothing runs this method.
+            return same("__module__", "__qualname__")
+        case str() | int() | CodeType() | set():
             return bool(value == expected)
         case tuple():
-            return len(value) == len(expected) and all(map(is_same, value, expected))
+            pairs = zip(value, expected, strict=False)
+            return len(value) == len(expected) and all(is_same(a, b, twins) for a, b in pairs)
         case dict():
             return list(value) == list(expected) and all(
-                is_same(value[key], expected[key]) for key in expected
+                is_same(value[key], expected[key], twins) for key in expected
             )
-    # The options and the fields of a dataclass. `fields_of` compares the type of a field.
-    parts = [key for key in getattr(type(expected), "__slots__", ()) if key != "type"]
-    return bool(parts) and all(is_same(getattr(value, k), getattr(expected, k)) for k in parts)
+    # The options and the fields of a dataclass. `field_types` compares the type of a field.
+    slots = [key for key in getattr(type(expected), "__slots__", ()) if key != "type"]
+    return bool(slots) and same(*slots)

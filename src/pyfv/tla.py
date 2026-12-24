@@ -24,7 +24,7 @@ import z3
 from pyfv.annotations import function_types, is_record
 from pyfv.config import System
 from pyfv.solve import Status, solve
-from pyfv.source import Untranslatable
+from pyfv.source import Untranslatable, one_proof
 from pyfv.translate import (
     Record,
     Translator,
@@ -151,7 +151,8 @@ def operator(name: str, target: Any) -> str:
 
 
 def generate(module: str, operators: dict[str, Any]) -> str:
-    body = "\n\n".join(operator(name, target) for name, target in operators.items())
+    with one_proof():
+        body = "\n\n".join(operator(name, target) for name, target in operators.items())
     if not body.isascii():
         raise Untranslatable("TLA+ supports only ASCII characters in names and texts")
     return f"---- MODULE {module} ----\nEXTENDS Integers\n\n{body}\n====\n"

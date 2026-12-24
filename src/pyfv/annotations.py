@@ -10,7 +10,6 @@ import inspect
 import operator
 import typing
 from collections.abc import Callable
-from functools import cache
 from types import FunctionType, GenericAlias
 from typing import Annotated, Any, ForwardRef, Literal, TypeAliasType
 
@@ -22,6 +21,7 @@ from pyfv.source import (
     Untranslatable,
     class_module,
     class_node,
+    fact,
     find,
     function_node,
     member,
@@ -78,10 +78,11 @@ def defined_type(found: Definition) -> Any:
             class_node(cls)
             return cls
         case ast.TypeAlias(value=value, type_params=[]):
-            # Python evaluates the value later, so there is nothing more to compare.
-            alias = found.value
-            if type(alias) is TypeAliasType and alias.__module__ == found.module.name:
-                return read_type(value, found.module)
+            # Python evaluates the value when something reads it for the first time, and then
+            # keeps it. py-fv has accepted the text before, so `__value__` runs no other code.
+            tp, alias = read_type(value, found.module), found.value
+            if type(alias) is TypeAliasType and as_text(alias.__value__, found.module) == tp:
+                return tp
         case ast.Assign(value=value) | ast.AnnAssign(value=ast.expr() as value):
             tp = read_type(value, found.module)
             if as_text(found.value, found.module) == tp:
@@ -171,7 +172,7 @@ def read_all(
     return types
 
 
-@cache
+@fact
 def function_types(function: Any) -> dict[str, Any]:
     """Return the type of each parameter, and of `return`."""
     node = function_node(function)
@@ -184,7 +185,7 @@ def function_types(function: Any) -> dict[str, Any]:
     return read_all(found, lambda: function.__annotations__, module, function.__name__)
 
 
-@cache
+@fact
 def field_types(cls: type) -> dict[str, Any]:
     """Return the type of each field of a frozen dataclass."""
     texts = {

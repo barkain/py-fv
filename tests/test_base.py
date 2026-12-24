@@ -70,7 +70,9 @@ class Project:
         subprocess.run(command, cwd=self.path, check=True, capture_output=True)
 
     def check(self, *options: str, base: str = "main") -> tuple[int, str]:
-        command = [sys.executable, "-m", "pyfv.cli", str(self.path), "--base", base, *options]
+        # Python can use an old `.pyc` file, if a test changes a file in the same second.
+        command = [sys.executable, "-B", "-m", "pyfv.cli", str(self.path), "--base", base]
+        command += options
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         return result.returncode, result.stdout + result.stderr
 
@@ -423,6 +425,142 @@ def test_a_deleted_file_that_was_first(project: Project, monkeypatch: pytest.Mon
     assert code == 3, output
     assert "billing: MODEL CHANGED\n  ../common/prices.py\n  common/prices.py" in output
     assert "The new code agrees with the old specification." in output
+
+
+CHOOSE = {
+    "path": "sys.path.insert(0, str(ROOT / 'SUB'))",
+    "path of a package": "sys.modules['common'].__path__[:] = [str(ROOT / 'SUB/common')]",
+    "import hook": "class Hook:\n"
+    "    def find_spec(self, name, path=None, target=None):\n"
+    "        file = ROOT / 'SUB/common/prices.py'\n"
+    "        return spec_from_file_location(name, file) if name == 'common.prices' else None\n\n"
+    "sys.meta_path.insert(0, Hook())",
+}
+
+
+@pytest.mark.parametrize("way", CHOOSE)
+@pytest.mark.parametrize("last", ["b", None])
+def test_a_program_that_chooses_its_files(project: Project, way: str, last: str | None) -> None:
+    """The same `import` statement can load another file in each version.
+
+    The folders `a`, `b` and `common` are the same in both versions. Without a choice, Python uses
+    `common`.
+    """
+    price = "def discount(price: int) -> int:\n    return "
+    for folder, value in {"a/": 1, "b/": 2, "": 3}.items():
+        project.add(f"{folder}common/prices.py", f"{price}{value}\n")
+        project.add(f"{folder}common/__init__.py", "")
+    model = "from common.prices import discount\n\n"
+    model += "def charge(price: int) -> int:\n    return price - discount(price)\n"
+    project.add("models/billing.py", model)
+    case = FILES["pyproject.toml"].partition("[tool.pyfv.systems")[0]
+    project.add("pyproject.toml", case.replace('rules = "models.billing:rules"\n', ""))
+
+    def choose(folder: str | None, value: int) -> None:
+        head = "import sys\nfrom importlib.util import spec_from_file_location\n"
+        head += "from pathlib import Path\n\nROOT = Path(__file__).parents[1]\n"
+        if way != "path":
+            head = f"import common\n{head}"
+        text = head + CHOOSE[way].replace("SUB", folder) + "\n" if folder else ""
+        project.add("models/__init__.py", text)
+        code = f"import models\n\ndef charge(price: int) -> int:\n    return price - {value}\n"
+        project.add("shop/billing.py", code)
+
+    choose("a", 1)
+    project.git("add", "-A")
+    project.git("commit", "-qm", "first")
+    code, output = project.check(base="HEAD")
+    assert code == 0, output
+
+    choose(last, 2 if last else 3)
+    code, output = project.check(base="HEAD")
+    assert "billing: PROVED" in output
+    assert "billing: MODEL CHANGED" in output
+    assert "The new code agrees" not in output
+    assert code == 3
+
+
+def test_a_link_to_the_project(project: Project) -> None:
+    root = project.path.parent
+    shutil.copytree(project.path, root / "second")
+    project.path = root / "second"
+    weaken_together(project)
+    project.path = root / "current"
+    project.path.symlink_to("project")
+    project.git("add", "-A", str(root))
+    project.git("commit", "-qm", "link")
+    assert project.check(base="HEAD")[0] == 0
+    project.path.unlink()
+    project.path.symlink_to("second")
+    code, output = project.check(base="HEAD")
+    assert code == 3, output
+    assert "billing: MODEL CHANGED\n  models/billing.py" in output
+
+
+HOOK = """
+import sys
+from importlib.util import spec_from_file_location
+
+class Editable:
+    def find_spec(name, path=None, target=None):
+        if name == "common.prices":
+            return spec_from_file_location(name, FILE)
+
+sys.meta_path.append(Editable)
+"""
+
+
+def test_an_import_hook_of_a_package_manager(
+    project: Project, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The hook starts before py-fv, and it knows only the files of the new version."""
+    share_code(project, "other", monkeypatch)
+    file = str(project.path.parent / "common/prices.py")
+    project.add("common/__init__.py", "")
+    project.add(str(tmp_path / "site/sitecustomize.py"), HOOK.replace("FILE", repr(file)))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "site"))
+    project.git("add", "-A")
+    project.git("commit", "-qm", "package")
+    code, output = project.check(base="HEAD")
+    assert code == 0, output
+    project.edit("../common/prices.py", "// 20", "// 2")
+    code, output = project.check(base="HEAD")
+    assert code == 3, output
+    assert "billing: MODEL CHANGED\n  ../common/prices.py" in output
+    assert "The new code agrees with the old specification." in output
+
+
+def test_files_that_are_not_in_git(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A virtual environment and generated files are normal in a project folder."""
+    project.add(".gitignore", ".venv\n_version.py\n")
+    project.add("shop/__init__.py", "import tool\nfrom shop._version import x\nprint(x)\n")
+    project.git("add", "-A")
+    project.git("commit", "-qm", "package")
+    project.add(".venv/lib/site-packages/tool.py", "")
+    project.add("shop/_version.py", "x = 1\n")
+    monkeypatch.setenv("PYTHONPATH", str(project.path / ".venv/lib/site-packages"))
+    code, output = project.check(base="HEAD")
+    assert code == 0, output
+    assert "billing: MODEL UNCHANGED" in output
+    project.edit("shop/domain.py", "Ge(0)", "Ge(1)")
+    code, output = project.check(base="HEAD")
+    assert "billing: MODEL CHANGED\n  shop/domain.py" in output
+    assert "The new code does not run" not in output
+
+
+@pytest.mark.parametrize("line", ["import missing", "exit()", "import os; os._exit(0)"])
+def test_a_base_version_that_does_not_run(project: Project, line: str) -> None:
+    """For example, the change removes a package. Then the old meaning of the model is unknown."""
+    project.add("shop/__init__.py", f"{line}\n")
+    project.git("add", "-A")
+    project.git("commit", "-qm", "old")
+    project.add("shop/__init__.py", "")
+    code, output = project.check(base="HEAD")
+    assert "billing: PROVED" in output
+    assert "billing: MODEL NOT COMPARED\n  The base version does not run here: " in output
+    assert "queue: SPECIFICATION NOT COMPARED" in output
+    assert code == 3
+    assert project.check("--accept-model-changes", base="HEAD")[0] == 0
 
 
 def test_model_that_uses_the_code_with_another_name(

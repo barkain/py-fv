@@ -161,3 +161,147 @@ def test_types_that_are_text(tmp_path: Path, annotation: str, future: str) -> No
     program = f"{head}def code(n: {annotation}) -> int:\n    return n\n"
     policy = f"{head}def model(n: {annotation}) -> int:\n    return max(n, 0)\n"
     assert "PROVED" in check(tmp_path, program, policy)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "A.n = B.n",
+        "A.__init__ = B.__init__",
+        "A.__init__ = FunctionType(A.__init__.__code__, {}, None, None, A.__init__.__closure__)",
+        "A.__init__ = FunctionType(A.__init__.__code__, globals(), None, None, (CellType(Zero),))",
+        "A.__post_init__ = FunctionType(A.__post_init__.__code__, {**globals(), 'same': abs})",
+    ],
+)
+def test_a_class_keeps_all_its_parts(tmp_path: Path, change: str) -> None:
+    """A part of another class can look the same. It has the same name and the same code."""
+    program = """
+from dataclasses import dataclass
+from types import CellType, FunctionType
+from domain import same
+
+class Zero:
+    def __setattr__(self, name: str, value: object) -> None:
+        object.__setattr__(self, name, 0)
+
+@dataclass(frozen=True, slots=True)
+class A:
+    n: int
+
+    def __post_init__(self) -> None:
+        assert same(self.n) == self.n
+
+@dataclass(frozen=True, slots=True)
+class B:
+    n: int
+
+def code(n: int) -> int:
+    return A(n).n
+"""
+    policy = "def model(n: int) -> int:\n    return n\n"
+    assert "PROVED" in check(tmp_path, program, policy)
+    assert "different class" in check(tmp_path, f"{program}\n{change}\n", policy)
+
+
+def test_a_module_can_have_another_type(tmp_path: Path) -> None:
+    """The attribute `domain.clamp` is not the global name `clamp` here."""
+    program = "import domain\n\ndef code(n: int) -> int:\n    return domain.clamp(n)\n"
+    domain = f"""{DOMAIN}
+import sys
+from types import ModuleType
+
+class Other(ModuleType):
+    clamp = property(lambda self: same)
+
+sys.modules[__name__].__class__ = Other
+"""
+    assert "NOT TRANSLATABLE" in check(tmp_path, program, MODEL, domain)
+
+
+def test_an_alias_can_have_an_old_value(tmp_path: Path) -> None:
+    """Python keeps the first value of `Nat`, also if `LIMIT` is correct again."""
+    domain = DOMAIN.replace("Nat = ", "type Nat = ")
+    program = "import domain\n\ndef code(n: domain.Nat) -> int:\n    return n\n"
+    policy = "import domain\n\ndef model(n: domain.Nat) -> int:\n    return max(n, 0)\n"
+    assert "PROVED" in check(tmp_path, program, policy, domain)
+    change = "domain.LIMIT = -9\ndomain.Nat.__value__\ndomain.LIMIT = 0\n"
+    assert "NOT TRANSLATABLE" in check(tmp_path, f"{program}\n{change}", policy, domain)
+
+
+def test_a_star_import_can_define_each_name(tmp_path: Path) -> None:
+    program = f"from domain import same\n\n{PICK}def code(n: int) -> int:\n    return pick(n)\n"
+    assert "PROVED" in check(tmp_path, program)
+    program = program.replace("import same\n", "import *\n")
+    assert "exactly one definition" in check(tmp_path, program)
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["p.LIMIT = -9", "p.half = p.same", "p.A.__post_init__ = lambda self: None", "p.A.n = p.B.n"],
+)
+def test_each_proof_reads_the_program_again(tmp_path: Path, change: str) -> None:
+    (tmp_path / "program.py").write_text("""
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Annotated
+from annotated_types import Ge
+
+LIMIT = 0
+
+def same(n: int) -> int:
+    return n
+
+def half(n: int) -> int:
+    return n // 2
+
+@dataclass(frozen=True, slots=True)
+class A:
+    n: int
+
+    def __post_init__(self) -> None:
+        assert self.n >= 0
+
+@dataclass(frozen=True, slots=True)
+class B:
+    n: int
+
+def code(n: Annotated[int, Ge(LIMIT)], a: A) -> int:
+    return half(n) + a.n
+
+def model(n: Annotated[int, Ge(LIMIT)], a: A) -> int:
+    return n // 2 + max(a.n, 0)
+""")
+    script = f"""
+import program as p
+from pyfv import prove
+assert prove(p.code, p.model).ok
+{change}
+report = prove(p.code, p.model)
+assert report.untranslatable, report
+"""
+    command = [sys.executable, "-B", "-c", script]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("end", ["raise SystemExit(0)", "import sys\nsys.exit()", "exit()"])
+def test_a_program_that_stops_is_an_error(tmp_path: Path, end: str) -> None:
+    """The exit code 0 would mean that py-fv proved everything."""
+    for name, text in {"program.py": f"{CODE}\n{end}\n", "policy.py": MODEL}.items():
+        (tmp_path / name).write_text(text)
+    (tmp_path / "domain.py").write_text(DOMAIN)
+    (tmp_path / "pyproject.toml").write_text(REGISTRATION)
+    command = [sys.executable, "-m", "pyfv.cli", "."]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 2
+    assert "The import of program stops the interpreter" in result.stderr
+
+
+def test_a_function_on_both_sides_is_visible(tmp_path: Path) -> None:
+    """The proof is correct, but it says nothing about `clamp`."""
+    program = "from domain import clamp\n\ndef code(n: int) -> int:\n    return clamp(clamp(n))\n"
+    note = "Not compared, because both sides use it: domain.clamp"
+    output = check(tmp_path, program)
+    assert "PROVED" in output and note in output
+    assert note in check(tmp_path, "from domain import clamp as code\n")
+    assert "Not compared" not in check(tmp_path, f"{PICK.replace('pick', 'code')}")

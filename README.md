@@ -241,6 +241,8 @@ If the model, its rules or its types are different, the exit code is 3. Then a p
 | `NOT CHECKED` | You did not use `--tla`. | Use `--tla` in CI. |
 | `NOT TRANSLATABLE` | The function uses Python that py-fv does not support. | Change the line in the message. |
 
+If the code and the model call the same function, the result names it. The proof does not compare this function.
+
 Exit code 0 means that all cases are `PROVED`. With `--tla`, all systems must also be `CHECKED`. If py-fv checked nothing, the exit code is 2.
 
 ## Why you can trust a result
@@ -265,7 +267,7 @@ Exit code 0 means that all cases are `PROVED`. With `--tla`, all systems must al
 - **Statements:** assignment, `if`, `return`, `continue`, and one `for` loop.
 - **Operators:** `+`, `-`, `*`, comparisons, `min` and `max`. Also `//` and `%`, if the divisor is a positive constant.
 
-This is a small part of Python. We examined 52 public packages. They contain 25,134 functions with type hints, a result, and decisions or arithmetic. py-fv can read less than 1% of them. The section [How general is the subset?](docs/DESIGN.md#101-how-general-is-the-subset) gives the details.
+This is a small part of Python. Most functions in real projects need more than this list.
 
 Free `str` values, `None`, `float`, `Decimal`, `while`, `break`, methods, lists and dictionaries are not supported. The [design document](docs/DESIGN.md) gives the full list and explains the proof method.
 

@@ -1,14 +1,17 @@
 """Prove that a function returns the same result as its model."""
 
+import ast
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
+from types import FunctionType
 from typing import Any
 
 import z3
 
 from pyfv.annotations import function_types, item_type, signature
 from pyfv.solve import Check, Status, solve
-from pyfv.source import Untranslatable
+from pyfv.source import Module, Untranslatable, find, function_node, object_of, one_proof
 from pyfv.translate import (
     Env,
     Goal,
@@ -25,6 +28,7 @@ from pyfv.translate import (
 class Report:
     checks: tuple[Check, ...]
     untranslatable: str | None = None
+    shared: tuple[str, ...] = ()  # functions that both sides call, so nothing compares them
 
     @property
     def ok(self) -> bool:
@@ -44,14 +48,38 @@ def prove(
     """Prove that `code` and `model` agree on every input, and that `rules` hold."""
     try:
         goals = goals_for(code, model, rules)
+        shared = used_functions(code) & used_functions(model)
     except Untranslatable as error:
         return Report((), str(error))
     except RecursionError:
         return Report((), "a class or a function uses itself")
-    return Report(tuple(solve(goal, timeout_ms) for goal in goals))
+    return Report(tuple(solve(goal, timeout_ms) for goal in goals), shared=tuple(sorted(shared)))
+
+
+def used_functions(function: Function) -> set[str]:
+    """Return the names of the function and of all functions that it can call."""
+    found: set[str] = set()
+    new = [function]
+    while new:
+        current = new.pop()
+        module = Module(current.__module__)
+        if (name := f"{module.name}.{current.__name__}") in found:
+            continue
+        found.add(name)
+        for node in ast.walk(function_node(current)):
+            if isinstance(node, ast.Call):
+                with suppress(Untranslatable):  # the proof has read each call that can run
+                    target = object_of(find(node.func, module))
+                    new += [target] if type(target) is FunctionType else []
+    return found
 
 
 def goals_for(code: Function, model: Function, rules: Function | None) -> list[Goal]:
+    with one_proof():
+        return translate(code, model, rules)
+
+
+def translate(code: Function, model: Function, rules: Function | None) -> list[Goal]:
     types = function_types(model)
     same_types = list(types.items()) == list(function_types(code).items())
     if not same_types or kinds(code) != kinds(model):

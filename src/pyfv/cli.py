@@ -1,12 +1,18 @@
 """Command line: check every case and system that `pyproject.toml` registers."""
 
 import argparse
-import importlib
 import sys
 from pathlib import Path
 
 from pyfv.base import BaseError, compare_with_base
-from pyfv.config import Case, read_cases, read_systems, unknown_tables
+from pyfv.config import (
+    Case,
+    ProgramError,
+    import_program,
+    read_cases,
+    read_systems,
+    unknown_tables,
+)
 from pyfv.prove import Report, prove
 from pyfv.source import Untranslatable, load
 from pyfv.tla import ToolsError, check_system
@@ -15,16 +21,6 @@ EXIT_CODES = (
     "Exit codes: 0 = all goals proved, 1 = a goal is not proved, 2 = the check cannot run, "
     "3 = a person must approve a changed specification."
 )
-
-
-def hidden_modules(project: Path) -> list[str]:
-    """Return project files that hide a module which the checker has already loaded.
-
-    Production would use the project file, but the checker would use the other module.
-    """
-    names = {name.partition(".")[0] for name in sys.modules}
-    files = [f"{name}{end}" for name in names for end in (".py", "/__init__.py")]
-    return sorted(file for file in files if (project / file).exists())
 
 
 def check_case(case: Case) -> Report:
@@ -41,6 +37,8 @@ def show(name: str, report: Report) -> None:
         return
     proved = len(report.checks) - len(report.failures)
     print(f"{name}: {'PROVED' if report.ok else 'FAILED'} ({proved}/{len(report.checks)} goals)")
+    if report.shared:
+        print(f"  Not compared, because both sides use it: {', '.join(report.shared)}")
     seen: set[tuple[str, str]] = set()
     for check in report.failures:
         if (check.name, check.where) in seen:
@@ -57,9 +55,9 @@ def show(name: str, report: Report) -> None:
         )
 
 
-def show_comparison(project: Path, ref: str) -> bool:
+def show_comparison(project: Path, ref: str, search_path: tuple[str, ...]) -> bool:
     """Print the comparison with the base version. Return True if nothing needs approval."""
-    commit, comparisons = compare_with_base(project, ref)
+    commit, comparisons = compare_with_base(project, ref, search_path)
     print(f"\nSpecification compared with {ref} ({commit[:7]}):")
     for item in comparisons:
         print(f"{item.case}: {item.summary}")
@@ -80,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
         help="show model changes, but do not fail. Use it only after a review",
     )
     options = parser.parse_args(argv)
-    project: Path = options.project.resolve()
+    project: Path = options.project.absolute()
     if unknown := unknown_tables(project):
         print(f"Unknown names in [tool.pyfv]: {', '.join(unknown)}", file=sys.stderr)
         return 2
@@ -91,18 +89,16 @@ def main(argv: list[str] | None = None) -> int:
     if not cases and not systems and (options.only or not options.base):
         print("No matching cases or systems in [tool.pyfv]", file=sys.stderr)
         return 2
-    if hidden := hidden_modules(project):
-        print(f"These files hide an installed module: {', '.join(hidden)}", file=sys.stderr)
-        return 2
     sys.path.insert(0, str(project))
-    # Import everything first, because one module can change another one. The comparison with a
-    # base version always reads all cases.
-    used = read_cases(project) if options.base else cases
-    models = read_systems(project) if options.base else systems
-    references = [reference for case in used.values() for reference in case.references]
-    references += [reference for item in models.values() for reference in item.operators.values()]
-    for reference in references:
-        importlib.import_module(reference.partition(":")[0])
+    search_path = tuple(sys.path)
+    try:
+        if options.base:  # the comparison always reads all cases
+            import_program(project, read_cases(project), read_systems(project))
+        else:
+            import_program(project, cases, systems)
+    except ProgramError as error:
+        print(error, file=sys.stderr)
+        return 2
     passed = True
     for name, case in cases.items():
         report = check_case(case)
@@ -126,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     accepted = True
     if options.base:
         try:
-            accepted = show_comparison(project, options.base)
+            accepted = show_comparison(project, options.base, search_path)
         except (BaseError, RuntimeError) as error:
             print(f"Cannot compare with {options.base}: {error}", file=sys.stderr)
             return 2

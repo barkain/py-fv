@@ -163,8 +163,10 @@ A refuted goal inside a loop needs care. Its example starts from arbitrary total
 A proof is about text. It is true for the program only if Python runs exactly this text. py-fv uses three rules for this:
 
 1. **After the import, py-fv runs no code of the project.** It does not evaluate annotations or class bodies, because they can change the program. It reads types as a small language.
-2. **Each name has one meaning.** A name needs exactly one definition, at the top level of its file. Python must use the object from this definition. If another module replaces a function, py-fv rejects the case.
-3. **A file can use another file only through its own `import` statements.** So these statements lead to every file that a model consists of.
+2. **Each name has one meaning.** A name needs exactly one definition, at the top level of its file. Python must use the object from this definition. If another module replaces a function, py-fv rejects the case. py-fv compares the complete object and not only its name.
+3. **A file can use another file only through its own `import` statements.** So these statements lead to every file that a model consists of. Python decides which file an `import` loads, so py-fv looks at the loaded modules.
+
+A fact about an object is valid only during one proof. The next call of `prove` reads the program again.
 
 These rules protect against errors, not against attacks. py-fv imports the project, so a hostile project could change py-fv itself.
 
@@ -187,7 +189,9 @@ There are two situations:
 
 A changed specification always needs approval, even if the new code agrees with the old specification. The reason is that this second proof uses the old types and helpers, so it is not a proof about the exact new code.
 
-The checker finds the files through the `import` statements. Section 5.1 explains why this list is complete. For the base version, it searches the folders in the same order as Python. It therefore also notices a new file that hides an old one. A model that imports the production code is reported, because the two are then not independent.
+The checker finds the files through the `import` statements. Section 5.1 explains why this list is complete. A program can change where Python searches for a module. So the checker imports both versions, each in its own process, and does the same work for both. It uses the links and folders of each version. It therefore also notices a new file that hides an old one, a link to another folder, and a change of `sys.path`.
+
+If the base version does not run, its meaning is not known. Then a person must approve the change. A model that imports the module of the production function is reported, because the two are then not independent. The code and the model can still call the same helper function. The proof says nothing about this helper, so the output names it.
 
 ### 6.1 Concurrency
 
@@ -235,7 +239,7 @@ A proof makes example tests of the same calculation unnecessary. These tests sta
 6. **Python runs the `assert` lines.** The options `-O` and `-OO` remove them. py-fv rejects a dataclass with an `assert` if it runs with such an option itself. It cannot see how production runs. If production uses `-O`, validate the same rules in the callers, also if CI runs without it.
 7. **Nothing replaces functions at run time**, such as monkeypatching.
 
-The checker imports the modules that it checks, so their top-level code runs. Do not use it on untrusted code.
+The checker imports the modules that it checks, so their top-level code runs. With `--base`, this includes the base version. Do not use it on untrusted code.
 
 ## 9. Decisions
 
@@ -261,38 +265,8 @@ The prototype covers sections 3 to 6 with z3 and cvc5. It proves the checkout an
 | Step | Content | Why |
 | --- | --- | --- |
 | 1 | Translation tests as a command for the user's own cases | Section 8, point 2 should hold for every project, not only for the examples. |
-| 2 | More of the subset, in the order of section 10.1 | Real code needs it. |
+| 2 | A general subset: methods, `str`, `None`, sequences, exceptions, all loops | Real code needs it. This step has its own design. |
 | 3 | IR and a Lean 4 backend | For goals that the solvers leave open, such as harder nonlinear arithmetic. |
-
-### 10.1 How general is the subset?
-
-The examples in this repository were written for py-fv. So they cannot show how general it is. We examined 52 public packages from PyPI, such as Django, Home Assistant, Stripe, Beancount and Pydantic. This analysis read the syntax only, and it did not run the packages.
-
-| Functions with a result, and with decisions or arithmetic | Number | Inside the subset |
-| --- | --- | --- |
-| With type hints | 25,134 | 18 to 78 (0.07% to 0.3%) |
-| With type hints, and without side effects | 12,430 | 18 to 78 (0.1% to 0.6%) |
-
-The syntax alone does not show whether py-fv supports a class or a function of another module. So the table gives a lower and an upper limit.
-
-The second group is the target of py-fv. This table shows a good order for the next features. The last column is the share of the second group that needs only the features up to this line. Each package has the same weight. The real share is smaller, because each feature has parts that are difficult, and the solvers can also fail on a goal.
-
-| Order | Feature | Complete |
-| --- | --- | --- |
-| 1 | Methods, properties, normal classes | 3% |
-| 2 | `str` | 7% |
-| 3 | Calls through a dot, such as `text.lower()` and `module.function()` | 11% |
-| 4 | Tuples, lists and `in` | 19% |
-| 5 | `None` and `Optional` | 27% |
-| 6 | All loops and comprehensions | 33% |
-| 7 | Default arguments, `x: int = 1`, `:=`, `match` | 40% |
-| 8 | `raise`, `try`, `assert` in a function | 48% |
-| 9 | Unknown types, such as `Any` | 57% |
-| 10 | `Union` and `isinstance` | 73% |
-| 11 | `float` and `Decimal` | 84% |
-| 12 | Dates, dictionaries, sets | 97% |
-
-The rules of section 5.1 do not have this problem. In the same packages, 95% of the names that functions use have one definition or belong to Python itself. We also compared 4,394 functions of loaded modules with their bytecode. This comparison rejected 20 functions. All of them belong to two modules that replace themselves during the import.
 
 Open questions:
 

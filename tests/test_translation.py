@@ -17,6 +17,7 @@ from models import job as job_model
 from shop import billing, checkout
 
 from pyfv.annotations import item_type
+from pyfv.source import one_proof
 from pyfv.translate import Env, Record, Translator, Value, text_of, text_term
 
 
@@ -86,13 +87,14 @@ def run_translation(function: Callable[..., Any], arguments: dict[str, Any]) -> 
     """Run the translated function on concrete values."""
     translator = Translator()
     inputs: Env = {k: lift(v) for k, v in arguments.items() if not isinstance(v, tuple)}
-    loop = translator.split_loop(function, inputs)
-    if loop is None:
-        return lower(translator.call(function, inputs))
-    state = loop.start
-    for item in arguments[loop.iterable]:
-        state = {k: simplify(v) for k, v in loop.step(state, lift(item)).items()}
-    return lower(loop.finish(state))
+    with one_proof():
+        loop = translator.split_loop(function, inputs)
+        if loop is None:
+            return lower(translator.call(function, inputs))
+        state = loop.start
+        for item in arguments[loop.iterable]:
+            state = {k: simplify(v) for k, v in loop.step(state, lift(item)).items()}
+        return lower(loop.finish(state))
 
 
 @pytest.mark.parametrize(
