@@ -220,20 +220,24 @@ def check_rows(folder: Path, make_module: MakeModule, settings: str, rows: str =
     ("settings", "reason"),
     [
         (START + "\\* INVARIANT NotTwo\n", "no INVARIANT"),
-        (START + "(* INVARIANT NotTwo *)\n", "names, values"),
-        (START + "(* (* a *) INVARIANT NotTwo *)\n", "names, values"),
-        (START + "\\* a\x0cINVARIANT NotTwo\n", "names, values"),
-        (START + "\\* a\rINVARIANT NotTwo\n", "names, values"),
+        (START + "(* INVARIANT NotTwo *)\n", "does not read"),
+        (START + "(* (* a *) INVARIANT NotTwo *)\n", "does not read"),
+        (START + "\\* a\x0cINVARIANT NotTwo\n", "special character"),
+        (START + "\\* a\rINVARIANT NotTwo\n", "special character"),
         ("INVARIANT\n" + START, "no INVARIANT"),
         ("PROPERTIES INVARIANTS\n" + START, "no INVARIANT"),
         (START.replace('"a"', '"INVARIANT NotTwo"'), "no INVARIANT"),
         (START.replace('"a"', '"a\\" INVARIANT NotTwo"'), "no INVARIANT"),
         (START.replace('"a"', '"INVARIANT NotTwo \\\\*"'), "no INVARIANT"),
         (START.replace('"a"', '"\\\\"') + "\\* INVARIANT NotTwo\n", "no INVARIANT"),
-        (START.replace('"a"', '"a') + "INVARIANT NotTwo\n", "names, values"),
+        (START.replace('"a"', '"a') + "INVARIANT NotTwo\n", "py-fv reads only"),
         (START.replace('"a"', '"a\\\\*" Valid <- Any') + "INVARIANT Known\n", "replaces Valid"),
-        (START + "INVARIANT Known\nCONSTANT NotTwo <-[Rows] Any\n", "names, values"),
+        (START + "INVARIANT Known\nCONSTANT NotTwo <-[Rows] Any\n", "py-fv reads only"),
         (START + "INVARIANT Known\nCONSTANT Valid <- Any\n", "replaces Valid"),
+        (START + "INVARIANT Known\nCONSTANT Valid(1) = TRUE\n", "py-fv reads only"),
+        (START + "INVARIANT Known\nCONSTANT Any = {1, {2}\n", "py-fv reads only"),
+        (START + "INVARIANT Known\nCONSTANT Any = 1 Any = 2\n", "two times"),
+        (START + "INVARIANT Known\nTYPE Any\n", "does not read"),
         (START + "INVARIANT Known\nCONSTANTS Valid<-Any\n", "replaces Valid"),
     ],
 )
@@ -259,6 +263,7 @@ def test_a_specification_must_use_the_python_model(tmp_path: Path, make_module: 
         ({"Known == row.n < 9": "Known == LET ok == Valid(row) IN row.n < 9"}, "", False),
         ({"Any(": "ASSUME Valid([n |-> 1])\nAny("}, "", False),
         ({"Any(": "Unused == Valid(row)\nAny("}, "", False),
+        ({"Init ==": "Unused == LET Known == Valid(row) IN Known\nInit =="}, "", False),
         ({"Any(": "Always == [](Valid(row))\nAny("}, "PROPERTY Always\n", True),
         ({"Any(": "IsValid(r) == Valid(r)\nStart == {r \\in {row} : IsValid(r)}\nAny("}, "", False),
         ({"Known ==": "IsValid(r) == Valid(r)\nKnown == IsValid(row) /\\"}, "", True),
@@ -302,6 +307,15 @@ def test_a_limit_is_a_part_of_the_result(tmp_path: Path, make_module: MakeModule
     assert result == Result(True, "CHECKED (all 3 states)")
     result = check_rows(tmp_path, make_module, settings + "CONSTRAINT Known\n")
     assert result == Result(True, "CHECKED (3 states, limited by CONSTRAINT)")
+
+
+def test_the_values_of_constants(tmp_path: Path, make_module: MakeModule) -> None:
+    constants = "CONSTANTS A = 3 B = {{}, {one, two}} C = TRUE\nCHECK_DEADLOCK FALSE\n"
+    rows = ROWS.replace("CONSTANT Text", "CONSTANTS Text, A, B, C")
+    rows = rows.replace("Known ==", "Known == A = 3 /\\ {} \\in B /\\ C /\\")
+    settings = START + constants + "INVARIANT Known\n"
+    result = check_rows(tmp_path, make_module, settings, rows)
+    assert result == Result(True, "CHECKED (all 3 states)")
 
 
 def test_the_error_of_tlc_is_shown(tmp_path: Path, make_module: MakeModule) -> None:

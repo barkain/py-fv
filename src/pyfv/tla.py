@@ -5,7 +5,6 @@ logic come from the Python models, through the same translation as the proofs. T
 for each run, so they cannot become outdated.
 """
 
-import dataclasses
 import hashlib
 import os
 import re
@@ -13,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +21,7 @@ from xml.etree import ElementTree
 
 import z3
 
+from pyfv.annotations import function_types, is_record
 from pyfv.config import System
 from pyfv.solve import Status, solve
 from pyfv.source import Untranslatable
@@ -28,7 +29,6 @@ from pyfv.translate import (
     Record,
     Translator,
     Value,
-    check_annotations,
     fresh,
     text_of,
 )
@@ -60,31 +60,6 @@ INFIX = {
 ESCAPES = {"\\": r"\\", '"': r"\"", "\n": r"\n", "\t": r"\t", "\r": r"\r", "\f": r"\f"}
 
 
-# The words that start a section of a .cfg file, from the class ModelConfig of TLC.
-KEYWORDS = frozenset(
-    [
-        "ACTION_CONSTRAINT",
-        "ACTION_CONSTRAINTS",
-        "CHECK_DEADLOCK",
-        "CONSTANT",
-        "CONSTANTS",
-        "CONSTRAINT",
-        "CONSTRAINTS",
-        "INIT",
-        "INVARIANT",
-        "INVARIANTS",
-        "NEXT",
-        "PROPERTIES",
-        "PROPERTY",
-        "SPECIFICATION",
-        "SYMMETRY",
-        "TYPE",
-        "TYPE_CONSTRAINT",
-        "VIEW",
-    ]
-)
-
-
 CHECKS = ("INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES")
 
 # The sections whose formulas TLC evaluates for the states of a system.
@@ -98,6 +73,10 @@ ACTIVE = (
     "ACTION_CONSTRAINT",
     "ACTION_CONSTRAINTS",
 )
+
+# The sections of a .cfg file that contain only names, from the class ModelConfig of TLC.
+NAMED = (*ACTIVE, "SYMMETRY", "VIEW")
+KEYWORDS = frozenset([*NAMED, "CONSTANT", "CONSTANTS", "CHECK_DEADLOCK", "TYPE", "TYPE_CONSTRAINT"])
 
 
 class ToolsError(Exception):
@@ -155,8 +134,8 @@ def expression(value: Value) -> str:
 
 def operator(name: str, target: Any) -> str:
     """Write a model function, or the rules of a dataclass, as a TLA+ operator."""
-    is_class = isinstance(target, type) and dataclasses.is_dataclass(target)
-    types = {"value": target} if is_class else check_annotations(target)
+    is_class = is_record(target)
+    types = {"value": target} if is_class else function_types(target)
     inputs = {k: fresh(tp, k) for k, tp in types.items() if k != "return"}
     translator = Translator()
     with translator.given(name, *[(k, types[k], value) for k, value in inputs.items()]):
@@ -221,71 +200,115 @@ def java(folder: Path) -> list[str]:
     return ["java", *options, "-cp", str(tools())]
 
 
-def read_words(settings: str) -> list[str]:
-    """Return the words of a .cfg file, without the comments. A text in quotes is one word."""
-    words = re.findall(r'\\\*[^\n]*|\(\*|"(?:\\.|[^"\\\n])*"|<-|\w+|\S', settings)
-    return [word for word in words if not word.startswith("\\*")]
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """The content of a .cfg file."""
+
+    words: tuple[str, ...]  # without the comments
+    sections: dict[str, list[str]]  # keyword -> the names after it
+    constants: dict[str, str | None]  # name -> the operator that replaces it, None for a value
 
 
-def sections(words: list[str]) -> dict[str, list[str]]:
-    found: dict[str, list[str]] = {}
-    section: list[str] = []
-    for word in words:
-        if word in KEYWORDS:
-            section = found.setdefault(word, [])
-        else:
-            section.append(word)
-    return found
+class SettingsError(Exception):
+    """The .cfg file contains something that py-fv does not read."""
 
 
-def replacements(words: list[str]) -> dict[str, str | None]:
-    """Return the names that a .cfg file replaces by an operator, or by a value (None)."""
-    signs = [i for i, word in enumerate(words) if word in ("<-", "=") and 0 < i < len(words) - 1]
-    return {words[i - 1]: words[i + 1] if words[i] == "<-" else None for i in signs}
+def read_settings(text: str) -> Settings:
+    """Read a .cfg file. Reject everything outside a small grammar.
+
+    TLC gets only the words that this function returns. So both read the same settings.
+    """
+    if not all(c in "\n\t" or c.isprintable() for c in text):
+        raise SettingsError("the .cfg file contains a special character")
+    found = re.findall(r'\\\*[^\n]*|"(?:\\.|[^"\\\n])*"|<-|\w+(?:!\w+)*|\S', text)
+    words = [word for word in found if not word.startswith("\\*")]
+    sections: dict[str, list[str]] = {}
+    constants: dict[str, str | None] = {}
+    rest = deque(words)
+    while rest:
+        keyword = rest.popleft()
+        if keyword in NAMED:
+            section = sections.setdefault(keyword, [])
+            while rest and is_name(rest[0]):
+                section.append(rest.popleft())
+        elif keyword in ("CONSTANT", "CONSTANTS"):
+            while rest and is_name(rest[0]):
+                name, value = read_constant(rest)
+                if name in constants:
+                    raise SettingsError(f"the .cfg file sets {name} two times")
+                constants[name] = value
+        elif keyword != "CHECK_DEADLOCK" or not rest or rest.popleft() not in ("TRUE", "FALSE"):
+            raise SettingsError(f"the .cfg file contains `{keyword}`, which py-fv does not read")
+    return Settings(tuple(words), sections, constants)
 
 
-def settings_error(settings: str, operators: Iterable[str]) -> str | None:
+def is_name(word: str) -> bool:
+    return re.fullmatch(r"\w+(!\w+)*", word) is not None and word not in KEYWORDS
+
+
+def read_constant(rest: deque[str]) -> tuple[str, str | None]:
+    """Read `Name = value` or `Name <- Operator`. TLC has more forms, such as `Name(0) = 1`."""
+    name, sign = rest.popleft(), rest.popleft() if rest else ""
+    if sign == "<-" and rest and is_name(rest[0]):
+        return name, rest.popleft()
+    if sign == "=" and is_value(rest):
+        return name, None
+    raise SettingsError(f"py-fv reads only `{name} = value` and `{name} <- Operator`")
+
+
+def is_value(rest: deque[str]) -> bool:
+    """Remove a number, a text, a name or a set from the words."""
+    first = rest.popleft() if rest else ""
+    if first != "{":
+        return is_name(first) or first[:1] == '"' and len(first) > 1
+    while rest and rest[0] != "}":
+        if not is_value(rest) or not rest or rest[0] not in (",", "}"):
+            return False
+        if rest[0] == ",":
+            rest.popleft()
+    return bool(rest) and rest.popleft() == "}"
+
+
+def settings_error(settings: Settings, operators: Iterable[str]) -> str | None:
     """Return the reason why a run with this .cfg file would not check the Python model."""
-    words = read_words(settings)
-    is_plain = all(c in "\n\t" or c.isprintable() for c in settings)
-    if not is_plain or not {"(*", '"', "["}.isdisjoint(words):
-        return r"the .cfg file can contain only names, values and `\*` comments"
-    if not any(sections(words).get(keyword) for keyword in CHECKS):
+    if not any(settings.sections.get(keyword) for keyword in CHECKS):
         return "the .cfg file has no INVARIANT and no PROPERTY"
-    if replaced := sorted(replacements(words).keys() & set(operators)):
+    if replaced := sorted(settings.constants.keys() & set(operators)):
         return f"the .cfg file replaces {replaced[0]}, which comes from the Python model"
     return None
 
 
-def used_names(folder: Path, spec: str, words: list[str], module: str) -> set[str]:
+def used_names(folder: Path, spec: str, settings: Settings, module: str) -> set[str]:
     """Return the operators of a module that the checked formulas use.
 
     Follow the definitions from the names in the .cfg file. SANY, the parser of TLC, exports the
-    parsed specification, where each definition has a number.
+    parsed specification. In the export, each definition has a number, and the entry of a module
+    lists the definitions that its names mean. A name inside a definition has another number.
     """
     command = [*java(folder), "tla2sany.xml.XMLExporter", "-o", f"{spec}.tla"]
     run = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=TIMEOUT_S)
-    numbers: dict[str, set[str]] = {}
-    uses: dict[str, set[str]] = {}
-    generated: dict[str, str] = {}
-    for entry in ElementTree.fromstring(run.stdout).iterfind("context/entry"):
-        number, definition = entry.findtext("UID", ""), entry[1]
-        name = definition.findtext("uniquename", "")
-        numbers.setdefault(name, set()).add(number)
-        uses[number] = references(definition)
-        if definition.findtext("location/filename") == module:
-            generated[number] = name
-
-    for name, other in replacements(words).items():
-        for number in numbers.get(name, ()):
-            uses[number] = numbers.get(other, set()) if other else set()
+    entries = {
+        entry.findtext("UID", ""): entry[1]
+        for entry in ElementTree.fromstring(run.stdout).iterfind("context/entry")
+    }
+    visible: dict[str, dict[str, str]] = {}  # module -> name -> number
+    for entry in entries.values():
+        if entry.tag == "ModuleNode":
+            visible[entry.findtext("uniquename", "")] = {
+                entries[number].findtext("uniquename", ""): number for number in references(entry)
+            }
+    names, generated = visible[spec], visible.get(module, {})
+    uses = {number: references(entry) for number, entry in entries.items()}
+    for name, other in settings.constants.items():
+        if name in names:
+            uses[names[name]] = {names[other]} if other in names else set()
     found: set[str] = set()
-    active = [name for keyword in ACTIVE for name in sections(words).get(keyword, [])]
-    new = {number for name in active for number in numbers.get(name, ())}
+    active = [name for keyword in ACTIVE for name in settings.sections.get(keyword, [])]
+    new = {names[name] for name in active if name in names}
     while new:
         found |= new
         new = {other for number in new for other in uses.get(number, ())} - found
-    return {generated[number] for number in found & generated.keys()}
+    return {name for name, number in generated.items() if number in found}
 
 
 def references(element: ElementTree.Element) -> set[str]:
@@ -303,7 +326,10 @@ def check_system(project: Path, system: System, load: Callable[[str], Any]) -> R
     if not spec.with_suffix(".cfg").exists() or not spec.exists():
         return Result(False, "FAILED", (f"{system.spec} or its .cfg file does not exist",))
     content = spec.with_suffix(".cfg").read_bytes().decode(errors="replace")
-    settings = content.replace("\r\n", "\n")
+    try:
+        settings = read_settings(content.replace("\r\n", "\n"))
+    except SettingsError as problem:
+        return Result(False, "FAILED", (str(problem),))
     if error := settings_error(settings, system.operators):
         return Result(False, "FAILED", (error,))
     if (spec.parent / f"{module}.tla").exists():
@@ -319,9 +345,7 @@ def check_system(project: Path, system: System, load: Callable[[str], Any]) -> R
         for file in spec_files(project, system):
             shutil.copy(file, directory)
         Path(directory, f"{module}.tla").write_text(text)
-        # Give TLC exactly the words that py-fv read, so both see the same settings.
-        words = read_words(settings)
-        Path(directory, f"{spec.stem}.cfg").write_text("\n".join(words))
+        Path(directory, f"{spec.stem}.cfg").write_text("\n".join(settings.words))
         try:
             run = subprocess.run(
                 tlc(spec.stem, Path(directory)),
@@ -332,10 +356,10 @@ def check_system(project: Path, system: System, load: Callable[[str], Any]) -> R
             )
         except subprocess.TimeoutExpired:
             return Result(False, "OPEN", (f"TLC did not finish in {TIMEOUT_S} seconds",))
-        limits = [k for k in sections(words) if "CONSTRAINT" in k or k in ("SYMMETRY", "VIEW")]
+        limits = [k for k in settings.sections if "CONSTRAINT" in k or k in ("SYMMETRY", "VIEW")]
         result = read_output(run.returncode, run.stdout, limits)
         if result.ok:
-            used = used_names(Path(directory), spec.stem, words, module)
+            used = used_names(Path(directory), spec.stem, settings, module)
             if unused := ", ".join(sorted(system.operators.keys() - used)):
                 reason = f"the checked formulas do not use {unused} from EXTENDS {module}"
                 return Result(False, "FAILED", (reason,))

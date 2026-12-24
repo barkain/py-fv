@@ -1,50 +1,46 @@
-"""List the repository files that a module depends on, with a hash of each.
+"""List the repository files that a specification consists of, with a hash of each.
 
-A new process loads and translates the models, as the proof does. So it sees the files that
-Python really uses, also if a new file hides an old one or if a type reads a file later. Each file
-must belong to the compared version of the repository or to an installed package. Without this
-rule, a change in another folder could stay unnoticed.
+py-fv reads a model as text, and it finds each name through the `import` statements. So the files
+of these modules are the complete meaning of the model. Each file must belong to the compared
+version of the repository or to an installed package. Without this rule, a change in another
+folder could stay unnoticed.
 """
 
 import ast
-import contextlib
 import hashlib
 import json
-import os
-import subprocess
-import sys
 import sysconfig
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import cache
 from importlib import metadata
+from importlib.machinery import (
+    BYTECODE_SUFFIXES,
+    EXTENSION_SUFFIXES,
+    SOURCE_SUFFIXES,
+    ExtensionFileLoader,
+    FileFinder,
+    SourceFileLoader,
+    SourcelessFileLoader,
+)
 from pathlib import Path
-from types import FrameType
 from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
-from zoneinfo import TZPATH
 
-from pyfv.config import load
-from pyfv.prove import goals_for
-from pyfv.translate import fresh, rules_of
+from pyfv.source import Module, imports, package_of, read
 
 type Snapshot = dict[str, tuple[str, str]]  # module or file -> (path from the project, hash)
-type Target = tuple[str, str | None]  # a model or a class, and its rules
 
 # This takes the place of a hash, if the base version has no file of its own.
 MISSING = "the base version does not have this file"
 
-# These folders belong to Python or to the operating system.
-PACKAGE = Path(__file__).resolve().parent
-STANDARD = {
-    Path(folder).resolve()
-    for folder in (sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"), *TZPATH)
-}
-
-# The result of these actions can change without a change of a file that py-fv sees.
-ACTIONS = {"subprocess.Popen", "os.system", "os.posix_spawn", "os.exec", "socket.connect"}
-ACTIONS |= {"sqlite3.connect"}
-EVENTS = ACTIONS | {"open", "os.listdir", "os.scandir"}
+STANDARD = {Path(sysconfig.get_path(name)).resolve() for name in ("stdlib", "platstdlib")}
+LOADERS = [
+    (ExtensionFileLoader, EXTENSION_SUFFIXES),
+    (SourceFileLoader, SOURCE_SUFFIXES),
+    (SourcelessFileLoader, BYTECODE_SUFFIXES),
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,55 +58,87 @@ class Tree:
     def is_base(self) -> bool:
         return self.root != self.repository
 
+    def moved_to(self, root: Path, tracked: frozenset[str]) -> "Tree":
+        """Use the same folders in another copy, also for shared code outside the project."""
+
+        def move(path: str | Path) -> Path:
+            real = Path(path).resolve()
+            return root / real.relative_to(self.root) if real.is_relative_to(self.root) else real
+
+        folders = tuple(str(move(path)) for path in self.search_path)
+        project, folder = move(self.project), move(self.folder)
+        return Tree(root, project, tracked, folders, folder, self.repository)
+
+    def locate(self, name: str) -> Path | None:
+        """Find the file of a module. The new version is loaded, so Python knows its files."""
+        loaded = Module(name).path
+        if loaded and not self.is_base:
+            return loaded
+        if found := search(name, self.search_path):
+            return found
+        # An editable package can use another way to find its files.
+        if loaded is None or not loaded.resolve().is_relative_to(self.repository):
+            return None
+        same = self.root / loaded.resolve().relative_to(self.repository)
+        return same if same.exists() else loaded
+
+
+def search(name: str, folders: Sequence[str]) -> Path | None:
+    """Find the file of a module in the folders, in the same order as Python."""
+    file = None
+    for part in name.split("."):
+        specs = [FileFinder(folder or ".", *LOADERS).find_spec(part) for folder in folders]
+        found = [spec for spec in specs if spec]
+        if module := next((spec for spec in found if spec.loader), None):
+            file, folders = module.origin, module.submodule_search_locations or []
+        else:  # a package without `__init__.py`
+            file, folders = None, [f for s in found for f in s.submodule_search_locations or []]
+    return Path(file) if file else None
+
 
 def fingerprint(path: Path) -> str:
-    """Hash a file, or the names in a folder. Comments and formatting of Python do not count."""
-    if path.is_dir():
-        names = sorted(item.name for item in path.iterdir() if item.name != "__pycache__")
-        return hashlib.sha256(json.dumps(names).encode()).hexdigest()
+    """Hash a file. Comments and formatting do not change the hash of Python code."""
     content = path.read_bytes()
     if path.suffix == ".py":
         content = ast.dump(ast.parse(content)).encode()
     return hashlib.sha256(content).hexdigest()
 
 
-def run(module: str, tree: Tree, *arguments: str) -> subprocess.CompletedProcess[str]:
-    """Run a part of py-fv in a tree. Import it first, because the tree can contain a py-fv too."""
-    code = (
-        f"import sys; from {module} import main; sys.path[:] = {list(tree.search_path)!r}; "
-        "raise SystemExit(main())"
-    )
-    command = [sys.executable, "-P", "-B", "-c", code, *arguments]
-    return subprocess.run(command, cwd=tree.folder, capture_output=True, text=True, check=False)
-
-
-def take(tree: Tree, targets: list[Target]) -> Snapshot:
-    """Return the files that the targets depend on."""
-    result = run("pyfv.snapshot", tree, str(tree.project), json.dumps(targets))
-    if result.returncode != 0:
-        reason = (result.stderr.strip().splitlines() or ["unknown error"])[-1]
-        raise RuntimeError(f"cannot load {', '.join(name for name, _ in targets)}: {reason}")
-    loaded, opened, actions = json.loads(result.stdout.splitlines()[-1])
-    if actions and not tree.is_base:
-        raise RuntimeError(f"a model uses {actions[0]}, so py-fv cannot compare its result")
-    found: Snapshot = {action: (action, MISSING) for action in actions}
-    files: list[tuple[str | None, str, bool]] = [(name, f, True) for name, f in loaded.items()]
-    files += [(None, file, by_project) for file, by_project in opened.items()]
-    for name, file, by_project in files:
-        path = repository_file(tree, name, Path(file), by_project)
+def take(tree: Tree, modules: Iterable[str]) -> Snapshot:
+    """Return the files of these modules, and of all modules that they import."""
+    found: Snapshot = {}
+    new, seen = list(modules), set[str]()
+    while new:
+        name = new.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        path = file_of(tree, name)
         if path is None:
             continue
         is_own = path.is_relative_to(tree.root)
-        shown = str(path)
-        if is_own or path.is_relative_to(tree.repository):
-            root = tree.root if is_own else tree.repository
-            project = root / tree.project.relative_to(tree.root)
-            shown = str(path.relative_to(project, walk_up=True))
-        found[name or shown] = (shown, fingerprint(path) if is_own else MISSING)
+        found[name] = (shown(tree, path), fingerprint(path) if is_own else MISSING)
+        if is_own and path.suffix == ".py":
+            new += imports(read(path.read_bytes()).tree, package_of(name, path))
     return found
 
 
-def repository_file(tree: Tree, module: str | None, file: Path, by_project: bool) -> Path | None:
+def file_of(tree: Tree, module: str) -> Path | None:
+    """Return the file of a module that a pull request can change, or None."""
+    file = tree.locate(module)
+    return repository_file(tree, module, file) if file else None
+
+
+def shown(tree: Tree, path: Path) -> str:
+    """Return a path from the project. It is the same in each version."""
+    for root in (tree.root, tree.repository):
+        if path.is_relative_to(root):
+            project = root / tree.project.relative_to(tree.root)
+            return str(path.relative_to(project, walk_up=True))
+    return str(path)
+
+
+def repository_file(tree: Tree, module: str, file: Path) -> Path | None:
     """Return the real path of a file that a pull request can change, or None.
 
     Reject a file if py-fv cannot find its base version. But the base version itself can use such
@@ -122,14 +150,13 @@ def repository_file(tree: Tree, module: str | None, file: Path, by_project: bool
         inside = path.relative_to(tree.root)
         ignored = is_installed(path, inside) and inside.as_posix() not in tree.tracked
         return None if ignored else path
-    if not package and (is_installed(path, path) or is_installed(file, file) or not by_project):
+    if not package and (is_installed(path, path) or is_installed(file, file)):
         return None
     if tree.is_base:
         return path
     if package:
         raise RuntimeError(f"the package {package} is installed as a copy. Install it as editable")
-    user = module or "a file that the model reads"
-    raise RuntimeError(f"{user} is not in this git repository: {path}")
+    raise RuntimeError(f"{module} is not in this git repository: {path}")
 
 
 def is_installed(path: Path, folders: Path) -> bool:
@@ -149,57 +176,3 @@ def installed_copies(repository: Path) -> dict[Path, str]:
             for file in package.files or ():
                 files[Path(str(package.locate_file(file))).resolve()] = package.name
     return files
-
-
-def translate(target: Any, rules: Any) -> None:
-    """Do the same work as the proof, without the solvers. This evaluates every type."""
-    if isinstance(target, type):
-        rules_of(target, fresh(target, "value"))
-    else:
-        goals_for(target, target, rules)
-
-
-def is_called_by_project(frame: FrameType | None) -> bool:
-    """Return False if py-fv or the import of an installed package does this."""
-    while frame:
-        name = frame.f_code.co_filename
-        path = Path(name).resolve()
-        if name.startswith("<frozen importlib") or path.is_relative_to(PACKAGE):
-            return False
-        if not name.startswith("<") and not is_installed(path, Path(name)):
-            return True
-        frame = frame.f_back
-    return True  # the start of a thread
-
-
-def main() -> None:
-    opened: dict[str, bool] = {}  # file or folder -> code of the project reads it
-    actions: set[str] = set()
-
-    def watch(event: str, arguments: tuple[Any, ...]) -> None:
-        by_project = event in EVENTS and is_called_by_project(sys._getframe(1))
-        if event in ACTIONS and by_project:
-            actions.add(event)
-        is_read = event == "open" and arguments[2] & (os.O_WRONLY | os.O_RDWR) != os.O_WRONLY
-        is_list = event in ("os.listdir", "os.scandir") and by_project
-        if (is_read or is_list) and not isinstance(arguments[0], int):
-            file = os.path.abspath(os.fsdecode(arguments[0] or "."))
-            opened[file] = opened.get(file, False) or by_project
-
-    project, targets = sys.argv[1], json.loads(sys.argv[2])
-    sys.path.insert(0, project)
-    sys.addaudithook(watch)
-    for target, rules in targets:
-        functions = load(target), load(rules) if rules else None
-        with contextlib.suppress(Exception):  # the proof reports this error
-            translate(*functions)
-    loaded = {
-        name: os.path.abspath(file)
-        for name, module in list(sys.modules.items())
-        if name.partition(".")[0] not in ("pyfv", "sitecustomize", "usercustomize")
-        and (file := getattr(module, "__file__", None))
-    }
-    code = {*loaded.values(), *(file for file in opened if file.endswith(".pyc"))}
-    files = [file for file in opened if os.path.isfile(file) or os.path.isdir(file)]
-    data = {file: opened[file] for file in files if file not in code}
-    print(json.dumps([loaded, data, sorted(actions)]))

@@ -5,6 +5,7 @@ that we try, and must not raise an error.
 """
 
 import itertools
+import typing
 from collections.abc import Iterator
 from types import ModuleType
 from typing import Any
@@ -14,18 +15,30 @@ from conftest import MakeModule
 from random_programs import pair
 
 from pyfv import prove
-from pyfv.translate import hints, item_type, limit_rule, resolve
+from pyfv.annotations import item_type
+from pyfv.translate import limit_rule
 
 NUMBERS = (-3, -2, -1, 0, 1, 2, 3, 7)
 GROUPS, SIZE = 20, 25
 
 
+def hints(obj: Any) -> dict[str, Any]:
+    """Ask Python for the types. py-fv reads them in another way."""
+    return typing.get_type_hints(obj, include_extras=True)
+
+
+def resolve(tp: Any) -> Any:
+    while isinstance(tp, typing.TypeAliasType):
+        tp = tp.__value__
+    return tp
+
+
 def values(tp: Any) -> list[Any]:
     """Return small values that respect a type. A dataclass drops values that it rejects."""
+    tp = resolve(tp)
     if item := item_type(tp):
         some = values(item)
         return [(), *((a,) for a in some), *itertools.product(some[:5], repeat=2)]
-    tp = resolve(tp)
     if tp is int:
         return list(NUMBERS)
     if isinstance(tp, type):

@@ -1,12 +1,12 @@
 """Prove that a function returns the same result as its model."""
 
-import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import z3
 
+from pyfv.annotations import function_types, item_type, signature
 from pyfv.solve import Check, Status, solve
 from pyfv.source import Untranslatable
 from pyfv.translate import (
@@ -17,9 +17,7 @@ from pyfv.translate import (
     Term,
     Translator,
     Value,
-    check_annotations,
     fresh,
-    item_type,
 )
 
 
@@ -54,8 +52,8 @@ def prove(
 
 
 def goals_for(code: Function, model: Function, rules: Function | None) -> list[Goal]:
-    types = check_annotations(model)
-    same_types = list(types.items()) == list(check_annotations(code).items())
+    types = function_types(model)
+    same_types = list(types.items()) == list(function_types(code).items())
     if not same_types or kinds(code) != kinds(model):
         raise Untranslatable(f"{code.__name__} and {model.__name__} have different signatures")
     translator = Translator()
@@ -75,7 +73,7 @@ def goals_for(code: Function, model: Function, rules: Function | None) -> list[G
 
 def kinds(function: Function) -> list[Any]:
     """Return how a caller can pass each parameter: by position, by name, or both."""
-    return [parameter.kind for parameter in inspect.signature(function).parameters.values()]
+    return [parameter.kind for parameter in signature(function).parameters.values()]
 
 
 def lockstep(t: Translator, code: Loop, model: Loop, rules: Function | None, inputs: Env) -> None:
@@ -103,7 +101,7 @@ def lockstep(t: Translator, code: Loop, model: Loop, rules: Function | None, inp
 def require_rules(t: Translator, rules: Function | None, result: Value, inputs: Env) -> None:
     if rules is None:
         return
-    first, *others = inspect.signature(rules).parameters
+    first, *others = signature(rules).parameters
     if unknown := [name for name in others if name not in inputs]:
         raise Untranslatable(f"{rules.__name__}: unknown parameters {', '.join(unknown)}")
     claim = t.call(rules, {first: result, **{name: inputs[name] for name in others}})

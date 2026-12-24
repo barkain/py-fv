@@ -111,7 +111,7 @@ def test_code_and_model_weakened_together(project: Project) -> None:
     assert "billing: PROVED" in output  # the normal check does not see the problem
     assert code == 3
     assert "models/billing.py" in output
-    assert "The new code does not agree with the old model:" in output
+    assert "The new code does not agree with the old specification:" in output
     assert "refuted: result equals the model" in output
 
 
@@ -137,7 +137,7 @@ def test_equivalent_model_change_tells_the_reviewer(project: Project) -> None:
     project.edit("models/billing.py", "max(price - paid, 0)", "price - min(price, paid)")
     code, output = project.check()
     assert code == 3
-    assert "The new code still agrees with the old model." in output
+    assert "The new code agrees with the old specification." in output
 
 
 def test_comment_in_the_model_passes(project: Project) -> None:
@@ -239,16 +239,6 @@ def test_model_that_uses_the_code(project: Project) -> None:
     assert code == 3
 
 
-LIMIT = """
-import json
-from pathlib import Path
-from typing import Annotated
-from annotated_types import Ge
-
-FILE = Path(__file__).parents[1] / "limits.json"
-type Cents = Annotated[int, Ge(json.loads(FILE.read_text()))]
-"""
-
 FIND = """
 import sys
 from pathlib import Path
@@ -293,7 +283,7 @@ def test_shared_code_outside_the_project(
     code, output = project.check(base="HEAD")
     assert code == 3, output
     assert "billing: PROVED" in output  # the code and the model use the same wrong rule
-    assert "agrees with the old model if it uses the old ../common/prices.py" in output
+    assert "The new code agrees with the old specification." in output
 
 
 def test_shared_code_outside_the_repository(
@@ -341,104 +331,98 @@ def test_a_new_path_to_shared_code(project: Project, monkeypatch: pytest.MonkeyP
     assert project.check("--accept-model-changes", base="HEAD")[0] == 0
 
 
-def test_data_that_a_type_reads(project: Project) -> None:
-    project.add("limits.json", "0")
-    project.add("shop/limits.py", LIMIT)
-    project.edit("shop/billing.py", "import Cents, discount", "import discount")
-    for file in ("shop/billing.py", "models/billing.py"):
-        text = (project.path / file).read_text().replace("from shop.domain import Cents\n", "")
-        project.add(file, "from shop.limits import Cents\n" + text)
-    project.git("add", "-A")
-    project.git("commit", "-qm", "limits")
-    assert project.check(base="HEAD")[0] == 0
-    project.add("limits.json", "7")
-    code, output = project.check(base="HEAD")
-    assert code != 0
-    assert "billing: MODEL CHANGED\n  limits.json" in output
-
-
-HEAD = """
-import mmap
-import os
-import subprocess
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-from typing import Annotated
-from annotated_types import Ge
-
-FILE = Path(__file__).parents[1] / "data" / "0"
-"""
-
-READ = {
-    "flags": "FD = os.open(FILE, os.O_RDWR)\nLIMIT = int(os.read(FD, 9))\n",
-    "thread": "with ThreadPoolExecutor(1) as pool:\n"
-    "    LIMIT = int(pool.submit(FILE.read_text).result())\n",
-    "names": "LIMIT = int(next(FILE.parent.iterdir()).name)\n",
-    "program": "LIMIT = int(subprocess.check_output(['cat', FILE]))\n",
+DATA = {
+    "file": "type Cents = Annotated[int, Ge(int(FILE.read_text()))]",
+    "constant": "LIMIT = int(FILE.read_text())\ntype Cents = Annotated[int, Ge(LIMIT)]",
+    "old alias": "Cents = Annotated[int, Ge(int(FILE.read_text()))]",
+    "program": "type Cents = Annotated[int, Ge(int(check_output(['cat', FILE])))]",
+    "exists": "type Cents = Annotated[int, Ge(0 if FILE.exists() else 1)]",
+    "variable": "LIMIT = int(os.environ.get('LIMIT', 0))\ntype Cents = Annotated[int, Ge(LIMIT)]",
 }
 
 
-def use_data(project: Project, source: str) -> None:
-    """Read the limit of a type from a file."""
-    project.add("data/0", "0")
-    project.add("shop/limits.py", source)
-    for name in ("shop", "models"):
-        project.add(
-            f"{name}/billing.py",
-            "from shop.limits import Types\n\n"
-            "def charge(price: Types.Cents) -> int:\n    return price\n",
-        )
-    case = FILES["pyproject.toml"].partition("[tool.pyfv.systems")[0]
-    project.add("pyproject.toml", case.replace('rules = "models.billing:rules"\n', ""))
+@pytest.mark.parametrize("way", DATA)
+def test_a_type_must_be_text(project: Project, way: str) -> None:
+    """A change of the data would change the type, but no file of the model."""
+    old = FILES["shop/domain.py"]
+    head = "import os\nfrom pathlib import Path\nfrom subprocess import check_output\n"
+    head += 'FILE = Path(__file__).parents[1] / "limit"\n'
+    project.add("limit", "0")
+    project.add(
+        "shop/domain.py", head + old.replace("type Cents = Annotated[int, Ge(0)]", DATA[way])
+    )
     project.git("add", "-A")
     project.git("commit", "-qm", "data")
-
-
-ALIAS = "class Types:\n    type Cents = Annotated[int, Ge(LIMIT)]\n"
-
-
-@pytest.mark.parametrize("way", ["flags", "thread", "names"])
-def test_other_ways_to_read_data(project: Project, way: str) -> None:
-    use_data(project, HEAD + READ[way] + ALIAS)
-    assert project.check(base="HEAD")[0] == 0
-    (project.path / "data/0").rename(project.path / "data/7")
-    if way != "names":
-        project.add("data/0", "7")
-    code, output = project.check(base="HEAD")
-    assert code == 3, output
-    assert "billing: MODEL CHANGED\n  data" in output
-
-
-def test_data_that_a_type_in_a_class_reads(project: Project) -> None:
-    use_data(project, HEAD + ALIAS.replace("LIMIT", "int(FILE.read_text())"))
-    assert project.check(base="HEAD")[0] == 0
-    project.add("data/0", "7")
-    code, output = project.check(base="HEAD")
-    assert code == 3, output
-    assert "billing: MODEL CHANGED\n  data/0" in output
-
-
-def test_a_model_that_starts_a_program(project: Project) -> None:
-    use_data(project, HEAD + READ["program"] + ALIAS)
     code, output = project.check(base="HEAD")
     assert code == 2, output
-    assert "a model uses subprocess.Popen" in output
-
-
-def test_data_outside_the_repository(project: Project, tmp_path: Path) -> None:
-    outside = tmp_path / "limit"
-    outside.write_text("0")
-    source = HEAD + READ["flags"] + ALIAS
-    file = 'Path(__file__).parents[1] / "data" / "0"'
-    use_data(project, source.replace(file, f"Path({str(outside)!r})"))
-    code, output = project.check(base="HEAD")
-    assert code == 2, output
-    assert f"is not in this git repository: {outside}" in output
+    assert "billing: NOT TRANSLATABLE" in output
+    assert "py-fv cannot read models.billing:charge" in output
     # A pull request can correct this, but a person must approve it.
-    project.add("shop/limits.py", source)
+    project.add("shop/domain.py", old)
     code, output = project.check(base="HEAD")
     assert code == 3, output
-    assert "MODEL CHANGED" in output
+    assert "billing: MODEL CHANGED\n  shop/domain.py" in output
+
+
+def test_an_unused_import_does_not_make_the_model_dependent(project: Project) -> None:
+    """The model imports a module of the package `shop`. Python runs `shop/__init__.py` too."""
+    project.add("shop/__init__.py", "from shop.billing import charge as charge\n")
+    code, output = project.check()
+    assert code == 0, output
+    assert "billing: MODEL UNCHANGED" in output
+
+
+@pytest.mark.parametrize("file", ["models/domain.py", "models/rules/__init__.py"])
+def test_every_import_of_the_model_is_compared(project: Project, file: str) -> None:
+    """The model finds a type through another module, with a relative import."""
+    name = "rules" if "rules" in file else "domain"
+    dots = ".." if "rules" in file else "."
+    project.add("models/cents.py", "from shop.domain import Cents as Money\n")
+    project.add(file, f"from {dots}cents import Money as Cents\n")
+    project.edit("models/billing.py", "from shop.domain", f"from .{name}")
+    project.git("add", "-A")
+    project.git("commit", "-qm", "import")
+    assert project.check(base="HEAD")[0] == 0
+    project.add(
+        "models/cents.py",
+        "from typing import Annotated\nfrom annotated_types import Ge\n"
+        "from shop.domain import Cents as Old\n\nMoney = Old\n",
+    )
+    code, output = project.check(base="HEAD")
+    assert code == 3, output
+    assert "billing: MODEL CHANGED\n  models/cents.py" in output
+    assert "The new code agrees with the old specification." in output
+
+
+def test_a_module_needs_an_import_in_the_model(project: Project) -> None:
+    """Without this rule, py-fv would not compare `shop/domain.py`."""
+    project.edit("models/billing.py", "from shop.domain import Cents", "import shop")
+    text = (project.path / "models/billing.py").read_text()
+    project.add("models/billing.py", text.replace("Cents", "shop.domain.Cents"))
+    code, output = project.check()
+    assert code == 2, output
+    assert "models.billing uses shop.domain without an import of this module" in output
+
+    project.edit("models/billing.py", "import shop\n", "import shop.domain\n")
+    code, output = project.check()
+    assert code == 3, output
+    assert "billing: PROVED" in output
+
+
+def test_a_deleted_file_that_was_first(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The old model used another file with the same module name."""
+    root = project.path.parent
+    share_code(project, "PYTHONPATH", monkeypatch)
+    project.add("common/prices.py", "def discount(price: int) -> int:\n    return 0\n")
+    project.git("add", "-A")
+    project.git("commit", "-qm", "own prices")
+    assert project.check(base="HEAD")[0] == 0
+    shutil.rmtree(project.path / "common")
+    code, output = project.check(base="HEAD")
+    assert (root / "common/prices.py").exists()
+    assert code == 3, output
+    assert "billing: MODEL CHANGED\n  ../common/prices.py\n  common/prices.py" in output
+    assert "The new code agrees with the old specification." in output
 
 
 def test_model_that_uses_the_code_with_another_name(

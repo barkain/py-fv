@@ -1,0 +1,224 @@
+"""Read types as text.
+
+py-fv never evaluates an annotation, because an annotation can run any code. It reads a small
+language: `int`, `bool`, `Literal`, `Annotated` with limits, `tuple[X, ...]`, frozen dataclasses,
+and names for these. Then it compares the result with the type that Python stores.
+"""
+
+import ast
+import inspect
+import operator
+import typing
+from collections.abc import Callable
+from functools import cache
+from types import FunctionType, GenericAlias
+from typing import Annotated, Any, ForwardRef, Literal, TypeAliasType
+
+from annotated_types import Ge, Gt, Le, Lt
+
+from pyfv.source import (
+    Definition,
+    Module,
+    Untranslatable,
+    class_module,
+    class_node,
+    find,
+    function_node,
+    member,
+    object_of,
+    reject,
+)
+
+LIMITS: dict[type, str] = {Ge: "ge", Gt: "gt", Le: "le", Lt: "lt"}
+ARITHMETIC: dict[type[ast.operator], Callable[[int, int], Any]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Pow: operator.pow,
+}
+
+
+def read_type(node: ast.expr, module: Module) -> Any:
+    """Return a type without other names in it, for example `Annotated[int, Ge(0)]`."""
+    match node:
+        case ast.Constant(value=str() as text):
+            return read_type(parse(text), module)
+        case ast.Name() | ast.Attribute():
+            found = find(node, module)
+            if found is int or found is bool:
+                return found
+            if isinstance(found, Definition):
+                return defined_type(found)
+        case ast.Subscript(value=value, slice=part):
+            parts = part.elts if isinstance(part, ast.Tuple) else [part]
+            found = find(value, module)
+            texts = [p.value for p in parts if isinstance(p, ast.Constant)]
+            if found is tuple and len(parts) == 2 and texts == [...]:
+                return GenericAlias(tuple, (read_type(parts[0], module), ...))
+            is_text = len(texts) == len(parts) and all(type(text) is str for text in texts)
+            if found is Literal and is_text:
+                return Literal[*texts]
+            if found is Annotated and len(parts) > 1:
+                limits = [read_limit(p, module) for p in parts[1:]]
+                return Annotated[read_type(parts[0], module), *limits]
+    raise reject(node, module, "this type is not supported")
+
+
+def parse(text: str) -> ast.expr:
+    try:
+        return ast.parse(text.strip(), mode="eval").body
+    except SyntaxError as error:
+        raise Untranslatable(f"the type {text!r} is not supported") from error
+
+
+def defined_type(found: Definition) -> Any:
+    match found.node:
+        case ast.ClassDef():
+            cls = object_of(found)
+            class_node(cls)
+            return cls
+        case ast.TypeAlias(value=value, type_params=[]):
+            # Python evaluates the value later, so there is nothing more to compare.
+            alias = found.value
+            if type(alias) is TypeAliasType and alias.__module__ == found.module.name:
+                return read_type(value, found.module)
+        case ast.Assign(value=value) | ast.AnnAssign(value=ast.expr() as value):
+            tp = read_type(value, found.module)
+            if as_text(found.value, found.module) == tp:
+                return tp
+    raise reject(found.node, found.module, "this type is not supported, or Python uses another one")
+
+
+def read_limit(node: ast.expr, module: Module) -> Any:
+    """Return a limit, for example `Ge(0)`."""
+    match node:
+        case ast.Call(func=function, args=[value], keywords=[]):
+            name = None
+        case ast.Call(func=function, args=[], keywords=[ast.keyword(arg=name, value=value)]):
+            pass
+        case _:
+            raise reject(node, module, "this limit is not supported")
+    kind = find(function, module)
+    if kind not in LIMITS or name not in (None, LIMITS[kind]):
+        raise reject(node, module, "this limit is not supported")
+    return kind(read_number(value, module))
+
+
+def read_number(node: ast.expr, module: Module) -> int:
+    match node:
+        case ast.Constant(value=int() as number) if type(number) is int:
+            return number
+        case ast.UnaryOp(op=ast.USub(), operand=operand):
+            return -read_number(operand, module)
+        case ast.BinOp(left=left, op=op, right=right) if type(op) in ARITHMETIC:
+            result = ARITHMETIC[type(op)](read_number(left, module), read_number(right, module))
+            if type(result) is int:
+                return result
+        case ast.Name() | ast.Attribute():
+            match find(node, module):
+                case (
+                    Definition(
+                        module=owner, node=ast.Assign(value=value) | ast.AnnAssign(value=value)
+                    ) as found
+                ) if value is not None:
+                    number = read_number(value, owner)
+                    if type(found.value) is int and found.value == number:
+                        return number
+    raise reject(node, module, "a limit must be a number, or a name with one definition")
+
+
+def as_text(live: Any, module: Module) -> Any:
+    """Return a type that Python stores, in the form of `read_type`. This runs no other code."""
+    kind = type(live)
+    if live is int or live is bool:
+        return live
+    if kind is str or kind is ForwardRef:
+        return read_type(parse(live if kind is str else live.__forward_arg__), module)
+    if kind is TypeAliasType:
+        found = member(Module(live.__module__), live.__name__, Module(live.__module__))
+        if isinstance(found, Definition) and found.value is live:
+            return defined_type(found)
+    if kind is type:
+        class_node(live)
+        return live
+    if kind is GenericAlias and live.__origin__ is tuple:
+        item, *rest = live.__args__ or (None,)
+        if len(rest) == 1 and rest[0] is ...:
+            return GenericAlias(tuple, (as_text(item, module), ...))
+    if kind is type(Literal[""]) and all(type(text) is str for text in live.__args__):
+        return live
+    if kind is type(Annotated[int, 0]):
+        for limit in live.__metadata__:
+            if type(limit) not in LIMITS or type(getattr(limit, LIMITS[type(limit)])) is not int:
+                raise Untranslatable(f"a limit of type {type(limit).__name__} is not supported")
+        return Annotated[as_text(live.__origin__, module), *live.__metadata__]
+    raise Untranslatable("Python stores a type that is different from the source file")
+
+
+def read_all(
+    texts: dict[str, ast.expr], stored: Callable[[], dict[str, Any]], module: Module, owner: str
+) -> dict[str, Any]:
+    """Read annotations. They must be the same as the ones that Python stores.
+
+    Python 3.14 evaluates an annotation when `stored` reads it. At that time, py-fv has accepted
+    the text, so there are only names, limits and brackets in it.
+    """
+    types = {name: read_type(node, module) for name, node in texts.items()}
+    live = stored()
+    for name, tp in types.items():
+        if name not in live or as_text(live[name], module) != tp:
+            raise Untranslatable(f"{owner}: Python uses another type for {name}")
+    return types
+
+
+@cache
+def function_types(function: Any) -> dict[str, Any]:
+    """Return the type of each parameter, and of `return`."""
+    node = function_node(function)
+    args = node.args
+    texts = {a.arg: a.annotation for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    found = {name: text for name, text in (*texts.items(), ("return", node.returns)) if text}
+    if missing := [name for name in (*texts, "return") if name not in found]:
+        raise Untranslatable(f"{function.__name__}: no type for {', '.join(missing)}")
+    module = Module(function.__module__)
+    return read_all(found, lambda: function.__annotations__, module, function.__name__)
+
+
+@cache
+def field_types(cls: type) -> dict[str, Any]:
+    """Return the type of each field of a frozen dataclass."""
+    texts = {
+        item.target.id: item.annotation
+        for item in class_node(cls).body
+        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)
+    }
+    fields = vars(cls)["__dataclass_fields__"]
+    stored = {name: field.type for name, field in fields.items()}
+    return read_all(texts, lambda: stored, class_module(cls), cls.__name__)
+
+
+def signature(target: Any) -> inspect.Signature:
+    """Return how to call a function or a dataclass, from the source."""
+    if type(target) is FunctionType:
+        args = function_node(target).args
+        kinds = {
+            **{a.arg: inspect.Parameter.POSITIONAL_ONLY for a in args.posonlyargs},
+            **{a.arg: inspect.Parameter.POSITIONAL_OR_KEYWORD for a in args.args},
+            **{a.arg: inspect.Parameter.KEYWORD_ONLY for a in args.kwonlyargs},
+        }
+    else:  # `class_node` compared the options of the dataclass with the source
+        is_keyword = class_node(target) and vars(target)["__dataclass_params__"].kw_only
+        normal = inspect.Parameter.POSITIONAL_OR_KEYWORD
+        kind = inspect.Parameter.KEYWORD_ONLY if is_keyword else normal
+        kinds = dict.fromkeys(field_types(target), kind)
+    return inspect.Signature([inspect.Parameter(name, kind) for name, kind in kinds.items()])
+
+
+def item_type(tp: Any) -> Any | None:
+    """Return X for `tuple[X, ...]`, else None."""
+    return typing.get_args(tp)[0] if typing.get_origin(tp) is tuple else None
+
+
+def is_record(tp: Any) -> bool:
+    """Return True for a dataclass. All other types in the form of `read_type` are known."""
+    return type(tp) is type and tp is not int and tp is not bool

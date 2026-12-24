@@ -222,7 +222,7 @@ def f(xs: tuple[int, ...]) -> int:
             "    return A\n"
             "A = make()\n"
             "def f(n: int) -> A:\n    return A(n)",
-            "top level",
+            "`make()`: this type is not supported",
         ),
         (
             "class Meta(type):\n    def __call__(cls, n):\n        return super().__call__(n + 1)\n"

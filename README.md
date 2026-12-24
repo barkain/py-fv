@@ -265,7 +265,9 @@ Exit code 0 means that all cases are `PROVED`. With `--tla`, all systems must al
 - **Statements:** assignment, `if`, `return`, `continue`, and one `for` loop.
 - **Operators:** `+`, `-`, `*`, comparisons, `min` and `max`. Also `//` and `%`, if the divisor is a positive constant.
 
-`float`, `Decimal`, `while`, `break`, methods, lists and dictionaries are not supported. The [design document](docs/DESIGN.md) gives the full list and explains the proof method.
+This is a small part of Python. We examined 52 public packages. They contain 25,134 functions with type hints, a result, and decisions or arithmetic. py-fv can read less than 1% of them. The section [How general is the subset?](docs/DESIGN.md#101-how-general-is-the-subset) gives the details.
+
+Free `str` values, `None`, `float`, `Decimal`, `while`, `break`, methods, lists and dictionaries are not supported. The [design document](docs/DESIGN.md) gives the full list and explains the proof method.
 
 ## Development
 

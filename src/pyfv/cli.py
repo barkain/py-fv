@@ -1,12 +1,14 @@
 """Command line: check every case and system that `pyproject.toml` registers."""
 
 import argparse
+import importlib
 import sys
 from pathlib import Path
 
 from pyfv.base import BaseError, compare_with_base
-from pyfv.config import load, read_cases, read_systems, unknown_tables
+from pyfv.config import Case, read_cases, read_systems, unknown_tables
 from pyfv.prove import Report, prove
+from pyfv.source import Untranslatable, load
 from pyfv.tla import ToolsError, check_system
 
 EXIT_CODES = (
@@ -23,6 +25,14 @@ def hidden_modules(project: Path) -> list[str]:
     names = {name.partition(".")[0] for name in sys.modules}
     files = [f"{name}{end}" for name in names for end in (".py", "/__init__.py")]
     return sorted(file for file in files if (project / file).exists())
+
+
+def check_case(case: Case) -> Report:
+    try:
+        rules = load(case.rules) if case.rules else None
+        return prove(load(case.code), load(case.model), rules)
+    except Untranslatable as error:
+        return Report((), str(error))
 
 
 def show(name: str, report: Report) -> None:
@@ -85,10 +95,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"These files hide an installed module: {', '.join(hidden)}", file=sys.stderr)
         return 2
     sys.path.insert(0, str(project))
+    # Import everything first, because one module can change another one. The comparison with a
+    # base version always reads all cases.
+    used = read_cases(project) if options.base else cases
+    models = read_systems(project) if options.base else systems
+    references = [reference for case in used.values() for reference in case.references]
+    references += [reference for item in models.values() for reference in item.operators.values()]
+    for reference in references:
+        importlib.import_module(reference.partition(":")[0])
     passed = True
     for name, case in cases.items():
-        rules = load(case.rules) if case.rules else None
-        report = prove(load(case.code), load(case.model), rules)
+        report = check_case(case)
         show(name, report)
         passed &= report.ok
 

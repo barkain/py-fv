@@ -1,6 +1,7 @@
 """Cases from an external review of pull request 7.
 
-They use the command line, the real solvers and TLC, so they do not depend on internal names.
+They use the command line, the real solvers and TLC, so they do not depend on internal names. The
+review expected that py-fv sees a change in a data file. Now it rejects a type that reads data.
 """
 
 import subprocess
@@ -151,11 +152,8 @@ type Amount = Annotated[int, Ge(minimum)]
     git(repo, "commit", "-qm", "Baseline with a negative lower bound")
     (repo / "impl.py").write_text(signature + "    return n\n")
     status, output = check(repo)
-    assert status == 1 and "refuted" in output, output
+    assert status == 1 and "NOT TRANSLATABLE" in output, output
 
     limits.write_text("0")
     status, output = check(repo, "--base", "HEAD")
-    if reader == "external":
-        assert status == 2 and "limits.json" in output, output
-    else:
-        assert status == 3 and "MODEL CHANGED" in output and "limits.json" in output, output
+    assert status == 2 and "UNCHANGED" not in output, output

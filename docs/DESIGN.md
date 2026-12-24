@@ -155,7 +155,18 @@ A refuted goal inside a loop needs care. Its example starts from arbitrary total
 | Expressions | `+ - *`, comparisons, `and or not`, conditional expressions, `min` and `max` of two values, field access | Attribute assignment, comprehensions, lambdas |
 | Division | `//` and `%` by a positive constant | `/`, and division by a variable |
 | Calls | Plain, typed, non-recursive functions without decorators, and dataclass constructors | Methods, generators, all other library calls, a function with the name of a local variable |
-| Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro`, `InitVar`, `ClassVar`, a class that the module changes later |
+| Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro`, `InitVar`, `ClassVar`, a class that the program changes later |
+| Limits of a type | A number, a name for a number, and `+ - * **` | All other calls and values, for example a limit from a data file |
+
+### 5.1 Text and program
+
+A proof is about text. It is true for the program only if Python runs exactly this text. py-fv uses three rules for this:
+
+1. **After the import, py-fv runs no code of the project.** It does not evaluate annotations or class bodies, because they can change the program. It reads types as a small language.
+2. **Each name has one meaning.** A name needs exactly one definition, at the top level of its file. Python must use the object from this definition. If another module replaces a function, py-fv rejects the case.
+3. **A file can use another file only through its own `import` statements.** So these statements lead to every file that a model consists of.
+
+These rules protect against errors, not against attacks. py-fv imports the project, so a hostile project could change py-fv itself.
 
 `int` is unbounded in Python, so it maps exactly to ℤ. z3 division is Euclidean and Python's is floor division. They agree for a positive divisor, which is why other divisors are rejected.
 
@@ -167,16 +178,16 @@ Use integer minor units, such as cents, for money.
 - **The policy changes.** The model and the code both change. Reviewers read the model change.
 - **Protection of the model.** `pyfv PROJECT --base REF` compares the specification of each case with the base version. The [CI guide](CI.md) explains the setup.
 
-The specification is the registration and every file of the git repository that the model and the rules load. This includes files outside the project folder and data files. A file must belong to the compared version or to an installed package. If it does not, the check stops. Shared types belong to it: a pull request that limits `Cents` to zero would make almost every proof pass.
+The specification is the registration and every file of the git repository that the model and the rules import. This includes files outside the project folder. A file must belong to the compared version or to an installed package. If it does not, the check stops. Shared types belong to it: a pull request that limits `Cents` to zero would make almost every proof pass.
 
 There are two situations:
 
 1. **The specification is the same.** Then the normal check has already proved the new code against the base model.
-2. **The specification is different.** Then a person must approve it, and the exit code is 3. For the reviewer, the checker also proves the new code against the old model and shows any difference.
+2. **The specification is different.** Then a person must approve it, and the exit code is 3. For the reviewer, the checker also checks the new code with the old files of the specification, and shows any difference.
 
-A changed specification always needs approval, even if the new code agrees with the old model. The reason is that this second proof uses the old types and helpers, so it is not a proof about the exact new code.
+A changed specification always needs approval, even if the new code agrees with the old specification. The reason is that this second proof uses the old types and helpers, so it is not a proof about the exact new code.
 
-The checker finds the files in a separate process, which loads and translates the model as the proof does. It records every file that Python opens. It therefore also notices a new file that hides an old one. A model that imports the production code is reported, because the two are then not independent.
+The checker finds the files through the `import` statements. Section 5.1 explains why this list is complete. For the base version, it searches the folders in the same order as Python. It therefore also notices a new file that hides an old one. A model that imports the production code is reported, because the two are then not independent.
 
 ### 6.1 Concurrency
 
@@ -191,8 +202,9 @@ So the production code equals the model, and TLC examines the same model in the 
 
 A run without errors is not enough for the verdict `CHECKED`. py-fv also requires all of these:
 
-- The `.cfg` file has an invariant or a property. It can contain only `\*` comments.
-- The checked formulas use every generated operator. py-fv follows the definitions from the names in the `.cfg` file. It uses the parsed specification from SANY, the parser of TLC. The specification must load the module with `EXTENDS`.
+- The `.cfg` file has an invariant or a property.
+- py-fv can read the complete `.cfg` file. It accepts sections with names, `Name = value`, `Name <- Operator` and `\*` comments.
+- The checked formulas use every generated operator. py-fv follows the definitions from the names in the `.cfg` file. It uses the parsed specification from SANY, the parser of TLC. The specification must load the module with `EXTENDS`. py-fv does not prove that TLC reaches each use.
 - The `.cfg` file does not replace a generated operator.
 - TLC finds at least one state.
 
@@ -218,7 +230,7 @@ A proof makes example tests of the same calculation unnecessary. These tests sta
 1. **The model** expresses what the business wants. Only people can check this.
 2. **The translation** from Python to z3 is correct. It is tested, not proved. The test suite runs the translated function and the real function on random inputs and compares the results. It also writes 500 random programs, and checks that each program with the verdict "proved" gives the same result as its model in Python. Version 0.1.0 accepted some incorrect programs. `tests/test_soundness.py` contains each known case.
 3. **The solvers** do not both make the same mistake. A single wrong "proved" from z3 or cvc5 cannot pass a goal. The two solvers do share the translation in point 2, so they cannot find a mistake there. This is the largest risk.
-4. **The interpreter** follows the Python language reference for the subset. CPython is not required. Numba and C-typed Cython are not covered, because their integers can overflow.
+4. **The interpreter** follows the Python language reference for the subset. Production does not need CPython, but py-fv itself needs it, because it compares the source with the bytecode. Numba and C-typed Cython are not covered, because their integers can overflow.
 5. **Callers respect the types.** Python does not check `Annotated` limits at run time. Validate data at the system boundary, for example with Pydantic.
 6. **Python runs the `assert` lines.** The options `-O` and `-OO` remove them. py-fv rejects a dataclass with an `assert` if it runs with such an option itself. It cannot see how production runs. If production uses `-O`, validate the same rules in the callers, also if CI runs without it.
 7. **Nothing replaces functions at run time**, such as monkeypatching.
@@ -249,8 +261,38 @@ The prototype covers sections 3 to 6 with z3 and cvc5. It proves the checkout an
 | Step | Content | Why |
 | --- | --- | --- |
 | 1 | Translation tests as a command for the user's own cases | Section 8, point 2 should hold for every project, not only for the examples. |
-| 2 | More of the subset: `break`, methods, several loops, module constants | Real code needs them. |
+| 2 | More of the subset, in the order of section 10.1 | Real code needs it. |
 | 3 | IR and a Lean 4 backend | For goals that the solvers leave open, such as harder nonlinear arithmetic. |
+
+### 10.1 How general is the subset?
+
+The examples in this repository were written for py-fv. So they cannot show how general it is. We examined 52 public packages from PyPI, such as Django, Home Assistant, Stripe, Beancount and Pydantic. This analysis read the syntax only, and it did not run the packages.
+
+| Functions with a result, and with decisions or arithmetic | Number | Inside the subset |
+| --- | --- | --- |
+| With type hints | 25,134 | 18 to 78 (0.07% to 0.3%) |
+| With type hints, and without side effects | 12,430 | 18 to 78 (0.1% to 0.6%) |
+
+The syntax alone does not show whether py-fv supports a class or a function of another module. So the table gives a lower and an upper limit.
+
+The second group is the target of py-fv. This table shows a good order for the next features. The last column is the share of the second group that needs only the features up to this line. Each package has the same weight. The real share is smaller, because each feature has parts that are difficult, and the solvers can also fail on a goal.
+
+| Order | Feature | Complete |
+| --- | --- | --- |
+| 1 | Methods, properties, normal classes | 3% |
+| 2 | `str` | 7% |
+| 3 | Calls through a dot, such as `text.lower()` and `module.function()` | 11% |
+| 4 | Tuples, lists and `in` | 19% |
+| 5 | `None` and `Optional` | 27% |
+| 6 | All loops and comprehensions | 33% |
+| 7 | Default arguments, `x: int = 1`, `:=`, `match` | 40% |
+| 8 | `raise`, `try`, `assert` in a function | 48% |
+| 9 | Unknown types, such as `Any` | 57% |
+| 10 | `Union` and `isinstance` | 73% |
+| 11 | `float` and `Decimal` | 84% |
+| 12 | Dates, dictionaries, sets | 97% |
+
+The rules of section 5.1 do not have this problem. In the same packages, 95% of the names that functions use have one definition or belong to Python itself. We also compared 4,394 functions of loaded modules with their bytecode. This comparison rejected 20 functions. All of them belong to two modules that replace themselves during the import.
 
 Open questions:
 

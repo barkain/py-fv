@@ -16,17 +16,19 @@ from models import checkout as checkout_model
 from models import job as job_model
 from shop import billing, checkout
 
-from pyfv.translate import (
-    Env,
-    Record,
-    Translator,
-    Value,
-    hints,
-    item_type,
-    resolve,
-    text_of,
-    text_term,
-)
+from pyfv.annotations import item_type
+from pyfv.translate import Env, Record, Translator, Value, text_of, text_term
+
+
+def hints(obj: Any) -> dict[str, Any]:
+    """Ask Python for the types. py-fv reads them in another way."""
+    return typing.get_type_hints(obj, include_extras=True)
+
+
+def resolve(tp: Any) -> Any:
+    while isinstance(tp, typing.TypeAliasType):
+        tp = tp.__value__
+    return tp
 
 
 def values(tp: Any) -> Any:
