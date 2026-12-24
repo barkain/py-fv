@@ -55,6 +55,10 @@ INFIX = {
 }
 
 
+# In TLA+ and in Python, a backslash in a text starts a special character.
+ESCAPES = {"\\": r"\\", '"': r"\"", "\n": r"\n", "\t": r"\t", "\r": r"\r", "\f": r"\f"}
+
+
 class ToolsError(Exception):
     """TLC cannot run."""
 
@@ -69,6 +73,13 @@ class Result:
 # --- Python model to TLA+ --------------------------------------------------------------------
 
 
+def quote(text: str | None) -> str:
+    """Write a text as TLA+. Reject a character if it is not sure that TLC reads the same one."""
+    if text is None or any(c not in ESCAPES and not c.isprintable() for c in text):
+        raise Untranslatable(f"the text {text!r} has no TLA+ form")
+    return '"' + "".join(ESCAPES.get(c, c) for c in text) + '"'
+
+
 def expression(value: Value) -> str:
     """Write a symbolic value as TLA+. The names of the inputs are TLA+ names already."""
     if isinstance(value, Record):
@@ -76,7 +87,7 @@ def expression(value: Value) -> str:
     if z3.is_int_value(value):
         return str(value) if value.as_long() >= 0 else f"({value})"
     if z3.is_bv_value(value):
-        return f'"{text_of(value)}"'
+        return quote(text_of(value))
     kind = value.decl().kind()
     parts = [expression(child) for child in value.children()]
     match kind:
@@ -121,6 +132,8 @@ def operator(name: str, target: Any) -> str:
 
 def generate(module: str, operators: dict[str, Any]) -> str:
     body = "\n\n".join(operator(name, target) for name, target in operators.items())
+    if not body.isascii():
+        raise Untranslatable("TLA+ supports only ASCII characters in names and texts")
     return f"---- MODULE {module} ----\nEXTENDS Integers\n\n{body}\n====\n"
 
 
@@ -153,6 +166,16 @@ def spec_files(project: Path, system: System) -> list[Path]:
     return sorted([*folder.glob("*.tla"), *folder.glob("*.cfg")])
 
 
+def tlc(module: str, folder: Path) -> list[str]:
+    """Return the command that checks one module.
+
+    TLC writes its standard modules to the temporary folder of Java. With a shared folder, two
+    TLC processes can disturb each other.
+    """
+    options = ["-XX:+UseParallelGC", f"-Djava.io.tmpdir={folder}"]
+    return ["java", *options, "-cp", str(tools()), "tlc2.TLC", module]
+
+
 def check_system(project: Path, system: System, load: Callable[[str], Any]) -> Result:
     """Generate the operators and explore every state of the specification."""
     spec = project / system.spec
@@ -175,10 +198,13 @@ def check_system(project: Path, system: System, load: Callable[[str], Any]) -> R
         for file in spec_files(project, system):
             shutil.copy(file, directory)
         Path(directory, f"{module}.tla").write_text(text)
-        command = ["java", "-XX:+UseParallelGC", "-cp", str(tools()), "tlc2.TLC", spec.stem]
         try:
             run = subprocess.run(
-                command, cwd=directory, capture_output=True, text=True, timeout=TIMEOUT_S
+                tlc(spec.stem, Path(directory)),
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                timeout=TIMEOUT_S,
             )
         except subprocess.TimeoutExpired:
             return Result(False, "OPEN", (f"TLC did not finish in {TIMEOUT_S} seconds",))
@@ -189,6 +215,8 @@ def read_output(code: int, output: str) -> Result:
     """Accept only a complete run without errors. Anything else is a failure."""
     states = re.findall(r"([\d,]+) distinct states found, 0 states left on queue", output)
     finished = "Model checking completed. No error has been found." in output
+    if states and states[-1] == "0":
+        return Result(False, "FAILED", ("no state was found, so nothing was checked",))
     if code == 0 and finished and states:
         return Result(True, f"CHECKED (all {states[-1]} states)")
     lines = output[output.find("Error:") :].splitlines() if "Error:" in output else ["no result"]

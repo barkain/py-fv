@@ -18,7 +18,7 @@ def make_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MakeModule:
 
     def make(source: str) -> ModuleType:
         name = f"generated_{next(_numbers)}"
-        (tmp_path / f"{name}.py").write_text(source)
+        (tmp_path / f"{name}.py").write_text(source, encoding="utf-8")
         importlib.invalidate_caches()
         return importlib.import_module(name)
 

@@ -16,7 +16,7 @@ from models.job import step
 
 from pyfv.config import System, read_systems
 from pyfv.source import Untranslatable
-from pyfv.tla import Result, check_system, generate, read_output, tools
+from pyfv.tla import Result, check_system, generate, read_output, tlc
 
 
 def load(reference: str) -> Any:
@@ -33,7 +33,11 @@ def literal(value: Any) -> str:
         )
     if isinstance(value, bool):
         return str(value).upper()
-    return f'"{value}"' if isinstance(value, str) else f"({value})"
+    if isinstance(value, str):
+        special = {"\n": "\\n", "\t": "\\t", "\r": "\\r", "\f": "\\f"}
+        text = value.replace("\\", "\\\\").replace('"', '\\"')
+        return '"' + text.translate(str.maketrans(special)) + '"'
+    return f"({value})"
 
 
 def assumptions(folder: Path, name: str, function: Callable[..., Any], cases: list[Any]) -> str:
@@ -47,7 +51,7 @@ def assumptions(folder: Path, name: str, function: Callable[..., Any], cases: li
         "---- MODULE Test ----\nEXTENDS Integers, Generated\n" + "\n".join(lines) + "\n====\n"
     )
     (folder / "Test.cfg").write_text("")
-    command = ["java", "-cp", str(tools()), "tlc2.TLC", "Test"]
+    command = tlc("Test", folder)
     return subprocess.run(command, cwd=folder, capture_output=True, text=True, check=False).stdout
 
 
@@ -92,6 +96,32 @@ def test_arithmetic_matches_python(tmp_path: Path, make_module: MakeModule) -> N
     assert "No error has been found" in output, output[-2000:]
 
 
+TEXTS = ["", "a b", "a\\nb", "a\nb", "a\\b", "\\", 'q"q', "\t\r\f", "(* c *)", '" \\/ TRUE \\/ "']
+
+
+def test_texts_match_python(tmp_path: Path, make_module: MakeModule) -> None:
+    lines = [f"    if s == {text!r}:\n        return {i}\n" for i, text in enumerate(TEXTS)]
+    source = f"from typing import Literal\n\ndef f(s: Literal[{str(TEXTS)[1:-1]}]) -> int:\n"
+    f = make_module(source + "".join(lines) + "    return -1\n").f
+    assert [f(text) for text in TEXTS] == list(range(len(TEXTS)))
+    output = assumptions(tmp_path, "F", f, [(text,) for text in TEXTS])
+    assert "No error has been found" in output, output[-2000:]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f(s: Literal['a\\x00b']) -> int:\n    return 1 if s == 'a\\x00b' else 0",
+        "def f(s: Literal['caf\\xe9']) -> int:\n    return 1 if s == 'caf\\xe9' else 0",
+        "def f(\xe9: int) -> int:\n    return \xe9",
+    ],
+)
+def test_unclear_characters_are_rejected(make_module: MakeModule, source: str) -> None:
+    f = make_module("from typing import Literal\n\n" + source).f
+    with pytest.raises(Untranslatable):
+        generate("M", {"F": f})
+
+
 def test_a_different_result_is_noticed(tmp_path: Path) -> None:
     def wrong(job: Job, event: Event) -> Job:
         return dataclasses.replace(step(job, event), attempts=0)
@@ -101,7 +131,7 @@ def test_a_different_result_is_noticed(tmp_path: Path) -> None:
     assumptions(tmp_path, "Step", step, [])
     module = tmp_path / "Test.tla"
     module.write_text(module.read_text().replace("\n====", f"{text}\n===="))
-    command = ["java", "-cp", str(tools()), "tlc2.TLC", "Test"]
+    command = tlc("Test", tmp_path)
     run = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
     assert run.returncode != 0
     assert "is false" in run.stdout
@@ -239,6 +269,7 @@ FINISHED = "Model checking completed. No error has been found.\n"
         (1, FINISHED + "5 distinct states found, 0 states left on queue."),
         (0, FINISHED + "5 distinct states found, 2 states left on queue."),
         (0, "5 distinct states found, 0 states left on queue."),
+        (0, FINISHED + "0 distinct states found, 0 states left on queue."),
     ],
 )
 def test_unclear_output_is_never_a_pass(code: int, output: str) -> None:
