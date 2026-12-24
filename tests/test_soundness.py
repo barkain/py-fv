@@ -108,7 +108,7 @@ def test_a_valid_constructor_inside_an_assert_is_proved(
             "@dataclass(frozen=True)\nclass A:\n    n: int\n"
             "A.__post_init__ = lambda self: helper('')\n"
             "def f(n: int) -> A:\n    return A(n)",
-            "different __post_init__",
+            "different class",
         ),
         (
             "@dataclass(frozen=True)\nclass A:\n    n: int\n"
@@ -327,6 +327,53 @@ def test_a_field_name_that_python_uses_is_rejected(
         f"def f(n: int) -> int:\n    return {call}.{name}\n"
     ).f
     assert f"already uses the field name {name}" in (prove(f, f).untranslatable or "")
+
+
+@pytest.mark.parametrize("kind", ["InitVar", "ClassVar", "KW_ONLY"])
+@pytest.mark.parametrize("annotation", ["KIND[int]", "'KIND if False else int'"])
+def test_a_name_that_is_not_a_field_is_rejected(
+    make_module: MakeModule, kind: str, annotation: str
+) -> None:
+    if "[" in annotation and kind == "KW_ONLY":
+        annotation = "KIND"
+    f = make_module(
+        "from dataclasses import KW_ONLY, InitVar\nfrom typing import ClassVar\n"
+        + HEADER
+        + f"@dataclass(frozen=True)\nclass A:\n    n: {annotation.replace('KIND', kind)}\n"
+        "def f(n: int) -> int:\n    return A(n).n\n"
+    ).f
+    with pytest.raises((AttributeError, TypeError)):
+        f(1)
+    assert prove(f, f).untranslatable
+
+
+PLAIN = (
+    HEADER + "@dataclass(frozen=True)\nclass A:\n    n: int\n\n"
+    "    def __post_init__(self) -> None:\n        assert self.n >= 0\n\n"
+    "def f(n: int) -> int:\n    return A(n if n > 0 else 0).n\n\n"
+    "def m(n: int) -> int:\n    return n if n > 0 else 0\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "A.n = property(lambda self: 7, lambda self, n: None)",
+        "A.__init__ = lambda self, n: object.__setattr__(self, 'n', 7)",
+        "get = object.__getattribute__\n"
+        "A.__getattribute__ = lambda self, name: 7 if name == 'n' else get(self, name)",
+        "A.__post_init__ = lambda self: object.__setattr__(self, 'n', 7)",
+        "def change(new: object) -> None:\n    setattr(A, 'n', new)\n\n"
+        "change(property(lambda self: 7, lambda self, n: None))",
+    ],
+)
+def test_a_changed_class_is_rejected(make_module: MakeModule, change: str) -> None:
+    module = make_module(PLAIN)
+    assert module.f(3) == 3
+    assert prove(module.m, module.f).ok
+    changed = make_module(PLAIN + change)
+    assert changed.f(3) == 7
+    assert "different class" in (prove(changed.m, changed.f).untranslatable or "")
 
 
 @pytest.mark.parametrize("name", ["self", "cls", "object", "type", "_A__n"])

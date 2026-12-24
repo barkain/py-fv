@@ -155,7 +155,7 @@ A refuted goal inside a loop needs care. Its example starts from arbitrary total
 | Expressions | `+ - *`, comparisons, `and or not`, conditional expressions, `min` and `max` of two values, field access | Attribute assignment, comprehensions, lambdas |
 | Division | `//` and `%` by a positive constant | `/`, and division by a variable |
 | Calls | Plain, typed, non-recursive functions without decorators, and dataclass constructors | Methods, generators, all other library calls, a function with the name of a local variable |
-| Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro` |
+| Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro`, `InitVar`, `ClassVar`, a class that the module changes later |
 
 `int` is unbounded in Python, so it maps exactly to ℤ. z3 division is Euclidean and Python's is floor division. They agree for a positive divisor, which is why other divisors are rejected.
 
@@ -188,6 +188,14 @@ models/job.py: step ─▶ z3 terms ─┬─▶ goals: jobs/machine.py gives th
 ```
 
 So the production code equals the model, and TLC examines the same model in the system. Both paths use the same translation. A test compares the generated operators with real Python.
+
+A run without errors is not enough for the verdict `CHECKED`. py-fv also requires all of these:
+
+- The `.cfg` file has an invariant or a property. It can contain only `\*` comments.
+- The specification uses the generated module, and the `.cfg` file does not replace a generated operator.
+- TLC finds at least one state.
+
+If the `.cfg` file limits the states, for example with `CONSTRAINT`, the output shows it.
 
 Two gaps stay open:
 

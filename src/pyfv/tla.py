@@ -13,8 +13,9 @@ import shutil
 import subprocess
 import tempfile
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,31 @@ INFIX = {
 ESCAPES = {"\\": r"\\", '"': r"\"", "\n": r"\n", "\t": r"\t", "\r": r"\r", "\f": r"\f"}
 
 
+# The words that start a section of a .cfg file, from the class ModelConfig of TLC.
+KEYWORDS = frozenset(
+    [
+        "ACTION_CONSTRAINT",
+        "ACTION_CONSTRAINTS",
+        "CHECK_DEADLOCK",
+        "CONSTANT",
+        "CONSTANTS",
+        "CONSTRAINT",
+        "CONSTRAINTS",
+        "INIT",
+        "INVARIANT",
+        "INVARIANTS",
+        "NEXT",
+        "PROPERTIES",
+        "PROPERTY",
+        "SPECIFICATION",
+        "SYMMETRY",
+        "TYPE",
+        "TYPE_CONSTRAINT",
+        "VIEW",
+    ]
+)
+
+
 class ToolsError(Exception):
     """TLC cannot run."""
 
@@ -75,7 +101,7 @@ class Result:
 
 def quote(text: str | None) -> str:
     """Write a text as TLA+. Reject a character if it is not sure that TLC reads the same one."""
-    if text is None or any(c not in ESCAPES and not c.isprintable() for c in text):
+    if text is None or any(c == "`" or not (c in ESCAPES or c.isprintable()) for c in text):
         raise Untranslatable(f"the text {text!r} has no TLA+ form")
     return '"' + "".join(ESCAPES.get(c, c) for c in text) + '"'
 
@@ -176,15 +202,44 @@ def tlc(module: str, folder: Path) -> list[str]:
     return ["java", *options, "-cp", str(tools()), "tlc2.TLC", module]
 
 
+def sections(settings: str) -> dict[str, list[str]]:
+    """Return the words in each section of a .cfg file, without the comments."""
+    found: dict[str, list[str]] = {}
+    words: list[str] = []
+    for line in settings.split("\n"):
+        for word in re.findall(r'"(?:\\.|[^"\\])*"|<-|\w+|\S', line.split("\\*")[0]):
+            if word in KEYWORDS:
+                words = found.setdefault(word, [])
+            else:
+                words.append(word)
+    return found
+
+
+def settings_error(settings: str, operators: Iterable[str]) -> str | None:
+    """Return the reason why a run with this .cfg file would not check the Python model."""
+    if "(*" in settings or not all(c in "\n\t" or c.isprintable() for c in settings):
+        return r"the .cfg file can contain only plain text and `\*` comments"
+    found = sections(settings)
+    checks = ("INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES")
+    if not any(found.get(keyword) for keyword in checks):
+        return "the .cfg file has no INVARIANT and no PROPERTY"
+    for keyword in ("CONSTANT", "CONSTANTS"):
+        for name, sign in pairwise(found.get(keyword, [])):
+            if name in operators and sign in ("<-", "="):
+                return f"the .cfg file replaces {name}, which comes from the Python model"
+    return None
+
+
 def check_system(project: Path, system: System, load: Callable[[str], Any]) -> Result:
     """Generate the operators and explore every state of the specification."""
     spec = project / system.spec
     module = f"{spec.stem}Python"
     if not spec.with_suffix(".cfg").exists() or not spec.exists():
         return Result(False, "FAILED", (f"{system.spec} or its .cfg file does not exist",))
-    settings = re.sub(r"\\\*.*", "", spec.with_suffix(".cfg").read_text())
-    if not re.search(r"\b(INVARIANTS?|PROPERTY|PROPERTIES)\s+\w", settings):
-        return Result(False, "FAILED", ("the .cfg file has no INVARIANT and no PROPERTY",))
+    content = spec.with_suffix(".cfg").read_bytes().decode(errors="replace")
+    settings = content.replace("\r\n", "\n")
+    if error := settings_error(settings, system.operators):
+        return Result(False, "FAILED", (error,))
     if (spec.parent / f"{module}.tla").exists():
         return Result(False, "FAILED", (f"{module}.tla must not exist: py-fv generates it",))
     try:
@@ -208,17 +263,22 @@ def check_system(project: Path, system: System, load: Callable[[str], Any]) -> R
             )
         except subprocess.TimeoutExpired:
             return Result(False, "OPEN", (f"TLC did not finish in {TIMEOUT_S} seconds",))
-    return read_output(run.returncode, run.stdout)
+    limits = [k for k in sections(settings) if "CONSTRAINT" in k or k in ("SYMMETRY", "VIEW")]
+    result = read_output(run.returncode, run.stdout, limits)
+    if result.ok and not re.search(rf"^Parsing file .*\b{module}\.tla$", run.stdout, re.MULTILINE):
+        return Result(False, "FAILED", (f"the specification does not use the module {module}",))
+    return result
 
 
-def read_output(code: int, output: str) -> Result:
+def read_output(code: int, output: str, limits: Sequence[str] = ()) -> Result:
     """Accept only a complete run without errors. Anything else is a failure."""
     states = re.findall(r"([\d,]+) distinct states found, 0 states left on queue", output)
     finished = "Model checking completed. No error has been found." in output
-    if states and states[-1] == "0":
-        return Result(False, "FAILED", ("no state was found, so nothing was checked",))
     if code == 0 and finished and states:
-        return Result(True, f"CHECKED (all {states[-1]} states)")
+        if states[-1] == "0":
+            return Result(False, "FAILED", ("no state was found, so nothing was checked",))
+        size = f"{states[-1]} states, limited by {', '.join(limits)}" if limits else ""
+        return Result(True, f"CHECKED ({size or f'all {states[-1]} states'})")
     lines = output[output.find("Error:") :].splitlines() if "Error:" in output else ["no result"]
     errors = [line for line in lines if line.startswith("Error:") and "behavior" not in line]
     return Result(False, "FAILED", (*(errors or lines[:20]), *steps("\n".join(lines))))

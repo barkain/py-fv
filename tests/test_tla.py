@@ -97,6 +97,7 @@ def test_arithmetic_matches_python(tmp_path: Path, make_module: MakeModule) -> N
 
 
 TEXTS = ["", "a b", "a\\nb", "a\nb", "a\\b", "\\", 'q"q', "\t\r\f", "(* c *)", '" \\/ TRUE \\/ "']
+TEXTS.append("".join(c for c in map(chr, range(32, 127)) if c != "`"))
 
 
 def test_texts_match_python(tmp_path: Path, make_module: MakeModule) -> None:
@@ -112,6 +113,7 @@ def test_texts_match_python(tmp_path: Path, make_module: MakeModule) -> None:
     "source",
     [
         "def f(s: Literal['a\\x00b']) -> int:\n    return 1 if s == 'a\\x00b' else 0",
+        "def f(s: Literal['`']) -> int:\n    return 1 if s == '`' else 0",
         "def f(s: Literal['caf\\xe9']) -> int:\n    return 1 if s == 'caf\\xe9' else 0",
         "def f(\xe9: int) -> int:\n    return \xe9",
     ],
@@ -179,6 +181,84 @@ def test_error_is_found(
     result = run_example(tmp_path, make_module, file, old, new)
     assert not result.ok
     assert message in "\n".join(result.details)
+
+
+ROW = """
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Row:
+    n: int
+
+    def __post_init__(self) -> None:
+        assert self.n >= 1
+"""
+
+ROWS = """---- MODULE Rows ----
+EXTENDS Integers, RowsPython
+CONSTANT Text
+VARIABLE row
+Init == row \\in {r \\in [n: 0..3] : Valid(r)}
+Next == UNCHANGED row
+NotTwo == row.n # 2
+Known == row.n < 9
+Any(value) == TRUE
+====
+"""
+
+START = 'INIT Init\nNEXT Next\nCONSTANT Text = "a"\n'
+
+
+def check_rows(folder: Path, make_module: MakeModule, settings: str, rows: str = ROWS) -> Result:
+    (folder / "Rows.tla").write_text(rows)
+    (folder / "Rows.cfg").write_bytes(settings.encode())
+    row = make_module(ROW).Row
+    return check_system(folder, System("Rows.tla", {"Valid": "target"}), lambda _: row)
+
+
+@pytest.mark.parametrize(
+    ("settings", "reason"),
+    [
+        (START + "\\* INVARIANT NotTwo\n", "no INVARIANT"),
+        (START + "(* INVARIANT NotTwo *)\n", "plain text"),
+        (START + "(* (* a *) INVARIANT NotTwo *)\n", "plain text"),
+        (START + "\\* a\x0cINVARIANT NotTwo\n", "plain text"),
+        (START + "\\* a\rINVARIANT NotTwo\n", "plain text"),
+        ("INVARIANT\n" + START, "no INVARIANT"),
+        ("PROPERTIES INVARIANTS\n" + START, "no INVARIANT"),
+        (START.replace('"a"', '"INVARIANT NotTwo"'), "no INVARIANT"),
+        (START.replace('"a"', '"a\\" INVARIANT NotTwo"'), "no INVARIANT"),
+        (START + "INVARIANT Known\nCONSTANT Valid <- Any\n", "replaces Valid"),
+        (START + "INVARIANT Known\nCONSTANTS Valid<-Any\n", "replaces Valid"),
+    ],
+)
+def test_a_run_that_checks_nothing_fails(
+    tmp_path: Path, make_module: MakeModule, settings: str, reason: str
+) -> None:
+    result = check_rows(tmp_path, make_module, settings)
+    assert not result.ok
+    assert reason in "\n".join(result.details)
+
+
+def test_a_specification_must_use_the_python_model(tmp_path: Path, make_module: MakeModule) -> None:
+    alone = ROWS.replace(", RowsPython", "").replace("Valid(r)", "r.n = 1")
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", alone)
+    assert result.details == ("the specification does not use the module RowsPython",)
+
+
+def test_a_limit_is_a_part_of_the_result(tmp_path: Path, make_module: MakeModule) -> None:
+    settings = START + "INVARIANT \\* first\r\n  Known \\* second\r\n"
+    result = check_rows(tmp_path, make_module, settings)
+    assert result == Result(True, "CHECKED (all 3 states)")
+    result = check_rows(tmp_path, make_module, settings + "CONSTRAINT Known\n")
+    assert result == Result(True, "CHECKED (3 states, limited by CONSTRAINT)")
+
+
+def test_the_error_of_tlc_is_shown(tmp_path: Path, make_module: MakeModule) -> None:
+    wrong = ROWS.replace("[n: 0..3]", '[n: {"a"}]')
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", wrong)
+    assert not result.ok
+    assert "should be an integer" in "\n".join(result.details)
 
 
 def test_specification_without_properties_fails(tmp_path: Path, make_module: MakeModule) -> None:

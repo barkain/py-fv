@@ -6,6 +6,7 @@ A proof is about a syntax tree. It is true for the program only if both have the
 import ast
 import dataclasses
 import inspect
+import sys
 from collections.abc import Iterator
 from functools import cache
 from pathlib import Path
@@ -68,6 +69,7 @@ def function_node(function: Any) -> ast.FunctionDef:
         for node in tree.body
         if isinstance(node, ast.FunctionDef)
         and node.name == name
+        and node.name == code.co_qualname
         and node.lineno == code.co_firstlineno  # different if the function has a decorator
     ]
     if len(nodes) != 1 or nodes[0].decorator_list or function.__closure__:
@@ -105,20 +107,24 @@ def class_asserts(cls: type) -> tuple[ast.expr, ...]:
     params = getattr(cls, "__dataclass_params__", None)
     if params is None or not params.frozen or not params.init or len(cls.__mro__) != 2:
         raise Untranslatable(f"{name} must be a frozen dataclass without base classes")
-    tree, compiled = source_of(cls)
+    tree, _ = source_of(cls)
     nodes = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == name]
     if len(nodes) != 1 or nodes[0] not in tree.body:
         raise Untranslatable(f"{name} must be defined once, at the top level of its module")
     node = nodes[0]
+    names = vars(sys.modules[cls.__module__])
     if type(cls) is not type or node.keywords:
         raise Untranslatable(f"{name} must not have a metaclass or other class arguments")
-    if not is_only_dataclass(node.decorator_list, vars(inspect.getmodule(cls))):
+    if not is_only_dataclass(node.decorator_list, names):
         raise Untranslatable(f"{name} must have only the decorator @dataclass")
 
-    for field in dataclasses.fields(cls):
+    annotated = list(inspect.get_annotations(cls))
+    for used in annotated:
         # For example, `__class__` cannot store a number, and `mro` has a method as its default.
-        if field.name.startswith("__") or hasattr(type, field.name):
-            raise Untranslatable(f"{name}: Python already uses the field name {field.name}")
+        if used.startswith("__") or hasattr(type, used):
+            raise Untranslatable(f"{name}: Python already uses the field name {used}")
+    if annotated != [field.name for field in dataclasses.fields(cls)]:
+        raise Untranslatable(f"{name}: InitVar, ClassVar and KW_ONLY are not supported")
 
     asserts: list[ast.expr] = []
     methods: list[ast.FunctionDef] = []
@@ -137,24 +143,35 @@ def class_asserts(cls: type) -> tuple[ast.expr, ...]:
             case _:
                 raise reject(item, cls, "only plain fields and __post_init__ are supported")
     for part in (n for test in asserts for n in ast.walk(test)):
-        used = part.id if isinstance(part, ast.Name) else getattr(part, "attr", "")
-        if used.startswith("__"):
+        word = part.id if isinstance(part, ast.Name) else getattr(part, "attr", "")
+        if word.startswith("__"):
             raise reject(part, cls, "Python renames a private name inside a class")
-    post_init = vars(cls).get("__post_init__")
-    if len(methods) != (post_init is not None) or not is_plain(post_init, compiled):
-        raise Untranslatable(f"{name}: Python runs a different __post_init__ than its source file")
-    if post_init is not None:
-        check_whole_body(methods[0], post_init.__code__, cls)
+    if contents(cls) != contents(create_again(node, tree, names)):
+        raise Untranslatable(f"{name}: Python uses a different class than its source file")
+    for method in methods:
+        check_whole_body(method, vars(cls)["__post_init__"].__code__, cls)
     if asserts and not __debug__:
         raise Untranslatable(f"{name}: Python removes `assert` with the option -O")
     return tuple(asserts)
 
 
-def is_plain(function: Any, compiled: frozenset[CodeType]) -> bool:
-    if function is None:
-        return True
-    is_function = isinstance(function, FunctionType) and function.__closure__ is None
-    return is_function and function.__code__ in compiled
+def create_again(node: ast.ClassDef, tree: ast.Module, names: dict[str, Any]) -> type:
+    """Run the class statement again. A module can change a class after its first creation."""
+    future = [n for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "__future__"]
+    code = compile(ast.Module([*future, node], []), "source", "exec", dont_inherit=True)
+    created: dict[str, type] = {}
+    exec(code, names, created)
+    return created[node.name]
+
+
+def contents(cls: type) -> dict[str, Any]:
+    """Return a value for each attribute of a class. Equal values have the same behavior."""
+    return {
+        key: (value.__code__, value.__defaults__, value.__kwdefaults__)
+        if isinstance(value, FunctionType)
+        else repr(value)
+        for key, value in vars(cls).items()
+    }
 
 
 def is_only_dataclass(decorators: list[ast.expr], names: dict[str, Any]) -> bool:
