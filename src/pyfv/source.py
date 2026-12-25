@@ -334,7 +334,6 @@ def is_from_source(function: Any, name: str, node: ast.stmt, module: Module) -> 
     """
     if type(function) is not FunctionType:
         return False
-    own_builtins = function.__builtins__  # type: ignore[attr-defined]
     code, decorators = function.__code__, getattr(node, "decorator_list", ())
     line = min(part.lineno for part in (node, *decorators))
     return (
@@ -342,7 +341,7 @@ def is_from_source(function: Any, name: str, node: ast.stmt, module: Module) -> 
         and code in module.source.code
         and (code.co_qualname, code.co_firstlineno) == (name, line)
         and function.__globals__ is module.names
-        and own_builtins is vars(builtins)
+        and function.__builtins__ is vars(builtins)
         and (function.__closure__ is None or isinstance(node, ast.ClassDef))
         and all(has_no_names(cell.cell_contents) for cell in function.__closure__ or ())
     )
