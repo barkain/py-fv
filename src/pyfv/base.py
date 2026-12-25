@@ -56,6 +56,15 @@ class OldModel:
     files: tuple[str, ...] = ()  # the old files that the new code also uses
     report: Report | None = None  # None if this check is not possible
 
+    @property
+    def agrees(self) -> bool | None:
+        """Tell if the new code and the old model agree. None means that this is not certain."""
+        if self.report is None or self.files:  # an old file is not a part of the new code
+            return None
+        if self.report.ok:
+            return True
+        return False if self.report.has_other_result else None
+
 
 @dataclass(frozen=True, slots=True)
 class Comparison:
@@ -336,12 +345,19 @@ def check_old_model(
     if after.code in replaced or used[f"case {name}"].code != after.code:
         reason = f"The old specification contains {after.code}, the file of the code"
         return OldModel(f"{reason}. So it cannot check the new code.")
-    condition = f", if it uses the old version of {', '.join(sorted(replaced))}" if replaced else ""
-    report = decide(answer.cases[name])
-    text = f"The new code agrees with the old specification{condition}."
-    if not report.ok:
+    return old_model_of(decide(answer.cases[name]), tuple(sorted(replaced)))
+
+
+def old_model_of(report: Report, old_files: tuple[str, ...]) -> OldModel:
+    condition = f", if it uses the old version of {', '.join(old_files)}" if old_files else ""
+    if report.ok:
+        text = f"The new code agrees with the old specification{condition}."
+    elif report.has_other_result:
         text = f"The new code does not agree with the old specification{condition}:"
-    return OldModel(text, tuple(sorted(replaced)), report)
+    else:
+        start = "py-fv does not know whether the new code agrees with the old specification"
+        text = f"{start}{condition}:"
+    return OldModel(text, old_files, report)
 
 
 def place(tree: Tree, path: str) -> Path:

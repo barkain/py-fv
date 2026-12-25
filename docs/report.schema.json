@@ -440,7 +440,7 @@
           }
         },
         "is_inside_loop": {
-          "description": "True if the values describe an unfinished loop. Real inputs perhaps never reach them.",
+          "description": "True if the goal is about one step of a loop, or about the end of it. Such a goal starts from any loop totals and any loop item. So its values are not a complete input, and real inputs perhaps never reach them.",
           "type": "boolean"
         }
       }
@@ -608,7 +608,7 @@
       ],
       "properties": {
         "agrees": {
-          "description": "Null if this check is not possible.",
+          "description": "True: every goal is proved. False: the results are different for real inputs. Null: this is not certain, for example because a goal is open or not translatable, because only a goal inside a loop is refuted, or because `old_files` is not empty.",
           "type": [
             "boolean",
             "null"

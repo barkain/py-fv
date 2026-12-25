@@ -35,11 +35,8 @@ class Check:
     status: Status
     answers: dict[str, Answer]
     example: dict[str, str]  # values that break the claim
-
-    @property
-    def is_inside_loop(self) -> bool:
-        """Return True if the example describes an unfinished loop, and not only the inputs."""
-        return any(name.startswith("total ") for name in self.example)
+    is_inside_loop: bool = False
+    is_result: bool = False
 
 
 # The solvers look for values that break the claim, so "unsat" means proved.
@@ -53,6 +50,8 @@ class Problem:
     name: str
     where: str
     text: str  # "unsat" means proved
+    is_inside_loop: bool = False
+    is_result: bool = False
 
 
 def problem_of(goal: Goal) -> Problem:
@@ -68,7 +67,7 @@ def problem_of(goal: Goal) -> Problem:
     check.add(z3.Or(z3.BoolVal(False, state()), *(a != b for a, b in pairs if not a.eq(b))))
     if len(again) != len(terms) or check.check() != z3.unsat:
         raise Untranslatable(f"z3 cannot write this goal as text: {goal.name}")
-    return Problem(goal.name, goal.where, text)
+    return Problem(goal.name, goal.where, text, goal.is_inside_loop, goal.is_result)
 
 
 def solve_all(problems: Sequence[Problem], texts: Sequence[str], timeout_ms: int) -> list[Check]:
@@ -96,7 +95,9 @@ def solve(
         example = {shown_name(d): show(found[d], texts) for d in sorted(found.decls(), key=str)}
     other = other or ask_cvc5(problem.text, timeout_ms)
     answers = {"z3": first, "cvc5": other}
-    return Check(problem.name, problem.where, combine(first, other), answers, example)
+    status = combine(first, other)
+    parts = (problem.is_inside_loop, problem.is_result)
+    return Check(problem.name, problem.where, status, answers, example, *parts)
 
 
 def show(value: Term, texts: Sequence[str]) -> str:

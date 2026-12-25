@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import replace as replace_in
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ import pytest
 from conftest import EXAMPLES
 from jsonschema import Draft202012Validator
 
-from pyfv.base import Comparison, OldModel, Summary
+from pyfv.base import Comparison, OldModel, Summary, old_model_of
 from pyfv.config import Case, System
 from pyfv.proving import Report
 from pyfv.reporting import LONGEST, MOST, Compared, Issue, Options, Run, Subject, as_json
@@ -295,14 +296,137 @@ def test_the_text_form(
     assert pyfv(project, *options, "--format", "text").stdout == run.stdout
 
 
+# --- What a failure shows ----------------------------------------------------------------------
+
+
+LOOP = (
+    "def f(xs: tuple[int, ...]) -> int:\n    {} = {}\n    for x in xs:\n        {}\n    return {}\n"
+)
+FLAT = "def f(x: int) -> int:\n    return {}\n"
+
+
+def write_case(folder: Path, code: str, model: str) -> Path:
+    folder.mkdir(exist_ok=True)
+    case = 'f = { code = "implementation:f", model = "reference:f" }'
+    (folder / "pyproject.toml").write_text(f"[tool.pyfv.cases]\n{case}\n")
+    (folder / "implementation.py").write_text(code)
+    (folder / "reference.py").write_text(model)
+    return folder
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "agrees", "verdict"),
+    [
+        (FLAT.format("x"), FLAT.format("x + 0"), True, "PROVED"),
+        (FLAT.format("x"), FLAT.format("x + 1"), False, "FAILED"),
+        # From here on, the old and the new function always return the same.
+        (
+            LOOP.format("a", 0, "a += x", "a"),
+            LOOP.format("b", 0, "b += x", "b"),
+            None,
+            "NOT TRANSLATABLE",
+        ),
+        (  # the step is different, but only for a total that no input reaches
+            LOOP.format("n", 0, "n = n", "n"),
+            LOOP.format("n", 0, "n = n + 1 if n < 0 else n", "n"),
+            None,
+            "FAILED",
+        ),
+        (  # the same after the loop
+            LOOP.format("n", 0, "n = n", "n"),
+            LOOP.format("n", 0, "n = n", "n if n >= 0 else 1"),
+            None,
+            "FAILED",
+        ),
+        (  # the start is different, but the result does not use it
+            LOOP.format("n", 0, "n = 1", "7"),
+            LOOP.format("n", 5, "n = 1", "7"),
+            None,
+            "FAILED",
+        ),
+    ],
+    ids=["equal", "different", "new name", "other step", "other end", "other start"],
+)
+def test_agreement_with_the_old_model(
+    tmp_path: Path, old: str, new: str, agrees: bool | None, verdict: str
+) -> None:
+    """A failed goal alone does not show that the results are different."""
+    project = write_case(tmp_path / "project", old, old)
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+        git(project, *command)
+    write_case(project, new, new)
+    report = report_of(project, "--base", "HEAD")
+    [item] = report["comparison"]["items"]
+    assert prove(report, "f")["summary"] == "PROVED"
+    assert (item["old_model"]["agrees"], item["old_model"]["prove"]["summary"]) == (agrees, verdict)
+    start = {
+        True: "The new code agrees with",
+        False: "The new code does not agree with",
+        None: "py-fv does not know whether the new code agrees with",
+    }[agrees]
+    assert item["old_model"]["message"].startswith(f"{start} the old specification")
+    assert item["old_model"]["message"] in pyfv(project, "--base", "HEAD").stdout
+    assert (item["needs_approval"], report["exit_code"]) == (True, 3)
+
+
+@pytest.mark.parametrize(
+    ("off", "body"),
+    [
+        (1, "x - off(x)"),  # agrees only with the old helper: the real results are different
+        (1, "x - off(x) + 1"),  # agrees only with the new helper: the real results are equal
+    ],
+)
+def test_an_old_helper_is_not_the_new_code(tmp_path: Path, off: int, body: str) -> None:
+    text = "from helper import off\n\n\n" + FLAT
+    helper = "def off(x: int) -> int:\n    return {}\n"
+    project = write_case(tmp_path / "project", *[text.format("x - off(x)")] * 2)
+    (project / "helper.py").write_text(helper.format(0))
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+        git(project, *command)
+    write_case(project, *[text.format(body)] * 2)
+    (project / "helper.py").write_text(helper.format(off))
+    [item] = report_of(project, "--base", "HEAD")["comparison"]["items"]
+    assert (item["old_model"]["agrees"], item["old_model"]["old_files"]) == (None, ["helper.py"])
+    assert "if it uses the old version of helper.py" in item["old_model"]["message"]
+
+
+def test_the_values_of_a_loop_are_not_a_complete_input(tmp_path: Path) -> None:
+    """The values contain no `total`, so their names alone do not show this."""
+    project = write_case(
+        tmp_path / "project",
+        LOOP.format("n", 0, "n = -x", "n"),
+        LOOP.format("n", 0, "n = x", "n"),
+    )
+    goals = {goal["name"]: goal for goal in prove(report_of(project), "f")["goals"]}
+    failed = goals["each item: n equals the model"]
+    assert (failed["status"], set(failed["display_values"])) == ("refuted", {"loop item"})
+    assert {name: goal["is_inside_loop"] for name, goal in goals.items()} == {
+        "before the loop: n equals the model": False,
+        "each item: n equals the model": True,
+        "result equals the model": True,
+    }
+    assert "Real inputs may never reach these values." in pyfv(project).stdout
+
+
+def test_the_values_of_a_function_without_a_loop_are_an_input(tmp_path: Path) -> None:
+    text = "def f(x: int, y: int) -> int:\n    return {}\n"
+    project = write_case(tmp_path / "project", text.format("x - y"), text.format("y - x"))
+    [failed] = prove(report_of(project), "f")["goals"]
+    assert (failed["status"], failed["is_inside_loop"]) == ("refuted", False)
+    values = {name: int(value) for name, value in failed["display_values"].items()}
+    assert values.get("x", 0) != values.get("y", 0)
+    assert "Real inputs may never reach" not in pyfv(project).stdout
+
+
 # --- Results that a project cannot easily cause ----------------------------------------------
 
 
 CASE, SYSTEM = Case("a:f", "b:f"), System("a.tla", {"F": "b:f"})
 
 
-def goal(status: Status, z3: Answer, cvc5: Answer, **example: str) -> Check:
-    return Check("result equals the model", "", status, {"z3": z3, "cvc5": cvc5}, example)
+def goal(status: Status, z3: Answer, cvc5: Answer, *, is_inside_loop: bool = False) -> Check:
+    answers = {"z3": z3, "cvc5": cvc5}
+    return Check("result equals the model", "", status, answers, {}, is_inside_loop, is_result=True)
 
 
 def json_of(run: Run) -> Json:
@@ -316,8 +440,8 @@ def test_solvers_without_a_common_answer() -> None:
         goal(Status.PROVED, Answer.PROVED, Answer.PROVED),
         goal(Status.CONFLICT, Answer.PROVED, Answer.REFUTED),
         goal(Status.OPEN, Answer.UNKNOWN, Answer.PROVED),
-        goal(Status.REFUTED, Answer.REFUTED, Answer.UNKNOWN, **{"total x": "1"}),
-        goal(Status.REFUTED, Answer.REFUTED, Answer.UNKNOWN, **{"total x": "1"}),
+        goal(Status.REFUTED, Answer.REFUTED, Answer.UNKNOWN),
+        goal(Status.REFUTED, Answer.REFUTED, Answer.UNKNOWN, is_inside_loop=True),
     )
     run = Run(Options("."), [Subject("a", CASE, Report(checks))], is_planned=True)
     report = json_of(run)
@@ -325,7 +449,7 @@ def test_solvers_without_a_common_answer() -> None:
     assert [g["status"] for g in goals] == ["proved", "conflict", "open", "refuted", "refuted"]
     assert goals[1]["answers"] == {"z3": "proved", "cvc5": "refuted"}
     assert goals[2]["answers"] == {"z3": "no answer", "cvc5": "proved"}
-    assert [g["is_inside_loop"] for g in goals] == [False, False, False, True, True]
+    assert [g["is_inside_loop"] for g in goals] == [False, False, False, False, True]
     assert (report["exit_code"], report["next_action"]) == (1, "investigate")
 
 
@@ -456,6 +580,36 @@ def test_the_examples_in_the_documents(
     example = json.loads((DOCS / f"reports/{name}.json").read_text())
     VALIDATOR.validate(example)
     assert comparable(example) == comparable(report_of(project, *options))
+
+
+PASSED = goal(Status.PROVED, Answer.PROVED, Answer.PROVED)
+DIFFERENT = goal(Status.REFUTED, Answer.REFUTED, Answer.REFUTED)
+CONFLICT = goal(Status.CONFLICT, Answer.PROVED, Answer.REFUTED)
+OPEN = goal(Status.OPEN, Answer.UNKNOWN, Answer.PROVED)
+IN_LOOP = goal(Status.REFUTED, Answer.REFUTED, Answer.REFUTED, is_inside_loop=True)
+RULE = replace_in(DIFFERENT, name="model rules", is_result=False)
+
+
+@pytest.mark.parametrize(
+    ("report", "agrees"),
+    [
+        (Report((PASSED,)), True),
+        (Report((PASSED, DIFFERENT)), False),
+        (Report((OPEN, DIFFERENT)), False),
+        (Report((PASSED, OPEN)), None),
+        (Report((PASSED, CONFLICT)), None),
+        (Report((PASSED, IN_LOOP)), None),
+        (Report((PASSED, RULE)), None),
+        (Report(()), None),
+        (Report((), untranslatable="a reason"), None),
+        (Report((), depends_on_code="the model uses a.f"), None),
+    ],
+)
+def test_only_a_certain_answer_is_true_or_false(report: Report, agrees: bool | None) -> None:
+    assert old_model_of(report, ()).agrees is agrees
+    assert old_model_of(report, ("helper.py",)).agrees is None
+    message = old_model_of(report, ()).message
+    assert message.startswith("py-fv does not know") is (agrees is None)
 
 
 def test_an_old_model_that_does_not_run() -> None:

@@ -76,6 +76,8 @@ class Goal:
     premises: tuple[Term, ...]
     claim: Term
     origin: Origin = Origin.INNER
+    is_inside_loop: bool = False  # it starts from any loop totals, also from impossible ones
+    is_result: bool = False  # it compares the results of the code and the model
 
     @property
     def formula(self) -> Term:
@@ -249,6 +251,7 @@ class Translator:
     premises: list[Term] = field(default_factory=list)
     claimed: list[Term] = field(default_factory=list)  # goals that later goals may assume
     active: list[Any] = field(default_factory=list)
+    is_inside_loop: bool = False  # for the goals that come next
 
     @contextmanager
     def assuming(self, *conditions: Term) -> Iterator[None]:
@@ -282,7 +285,15 @@ class Translator:
                     self.require(f"{name}: {rule.name}", "", rule.claim)
             yield
 
-    def require(self, name: str, where: str, claim: Term, origin: Origin = Origin.INNER) -> None:
+    def require(
+        self,
+        name: str,
+        where: str,
+        claim: Term,
+        origin: Origin = Origin.INNER,
+        *,
+        is_result: bool = False,
+    ) -> None:
         """Add a goal. Later goals in the same scope may assume it.
 
         This is sound because a case passes only if every goal is proved.
@@ -290,7 +301,8 @@ class Translator:
         known = (*self.premises, *self.claimed)
         if any(claim.eq(other) for other in known):
             return
-        self.goals.append(Goal(name, where, known, claim, origin))
+        goal = Goal(name, where, known, claim, origin, self.is_inside_loop, is_result)
+        self.goals.append(goal)
         self.claimed.append(claim)
 
     def require_type(self, name: str, where: str, tp: Any, value: Value) -> None:

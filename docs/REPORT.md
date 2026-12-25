@@ -39,7 +39,7 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 | Did TLC check the system? | `methods.tlc.summary` is `CHECKED`. `SKIPPED` means that `--tla` is missing. |
 | Did a check not run? | The summary is `NOT RUN`. |
 | Did the specification change? | `comparison.needs_approval` is `true`. This does not depend on `--accept-model-changes`. |
-| Does the new code agree with the old model? | `old_model.agrees` in `comparison.items`. This does not replace the approval. |
+| Does the new code agree with the old model? | `old_model.agrees` in `comparison.items`: `true`, `false`, or `null` if this is not certain. It does not replace the approval. |
 
 `next_action` is a suggestion:
 
@@ -70,7 +70,8 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 
 - **The report is not a permission to merge.** A program can write any JSON file. A CI system must run py-fv itself, and decide with its own rules.
 - **The report does not name the checked commit.** `head` and `dirty` are always `null`. The runner knows them, and must add them.
-- **`display_values` are texts for a person.** They are not Python code, so do not evaluate them. If `is_inside_loop` is `true`, they describe an unfinished loop, and perhaps no input reaches them. z3 can also give no values, and then the object is empty.
+- **`display_values` are texts for a person.** They are not Python code, so do not evaluate them. If `is_inside_loop` is `true`, the goal starts from any loop totals and any loop item. Then the values are not a complete input, and perhaps no input reaches them. z3 can also give no values, and then the object is empty.
+- **`old_model.agrees` is `null` in many cases.** It is `false` only if a goal about the results is refuted outside a loop. It is also `null` if the check used an old file for the new code. `message` and `prove` contain the details.
 - **Another run can show other values** for the same failure.
 - **`where` contains only the name of a file**, and not its folder.
 - **Long texts are shorter in the report.** After 10,000 characters, a text ends with the number of the missing ones. `omitted_details` counts the missing lines.

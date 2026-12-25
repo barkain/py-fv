@@ -255,7 +255,7 @@ def comparison_as_json(run: Run) -> dict[str, Any] | None:
 
 def old_model_as_json(old: OldModel) -> dict[str, Any]:
     return {
-        "agrees": old.report.ok if old.report else None,
+        "agrees": old.agrees,
         "message": short(old.message),
         "old_files": list(old.files),
         "prove": report_as_json(old.report) if old.report else None,
