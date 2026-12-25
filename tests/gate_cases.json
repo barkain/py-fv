@@ -1,0 +1,1158 @@
+{
+  "fixture_version": 1,
+  "purpose": "Decisions of the strict rules on simplified facts. No project runs. docs/GATE.md describes the rules.",
+  "cases": [
+    {
+      "id": "G01",
+      "scenario": "Proof-only case",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 0,
+        "action": "eligible"
+      }
+    },
+    {
+      "id": "G02",
+      "scenario": "Explicit test-only case",
+      "input": {
+        "required": [
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.test",
+            "status": "TESTED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 0,
+        "action": "eligible"
+      }
+    },
+    {
+      "id": "G03",
+      "scenario": "Both methods required and present",
+      "input": {
+        "required": [
+          "billing.prove",
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          },
+          {
+            "key": "billing.test",
+            "status": "TESTED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 0,
+        "action": "eligible"
+      }
+    },
+    {
+      "id": "G04",
+      "scenario": "Transition and system both covered",
+      "input": {
+        "required": [
+          "job.prove",
+          "job_queue.tlc"
+        ],
+        "results": [
+          {
+            "key": "job.prove",
+            "status": "PROVED"
+          },
+          {
+            "key": "job_queue.tlc",
+            "status": "CHECKED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 0,
+        "action": "eligible"
+      }
+    },
+    {
+      "id": "G05",
+      "scenario": "Independent system with no production claim",
+      "input": {
+        "required": [
+          "job_queue.tlc"
+        ],
+        "results": [
+          {
+            "key": "job_queue.tlc",
+            "status": "CHECKED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 0,
+        "action": "eligible"
+      }
+    },
+    {
+      "id": "G06",
+      "scenario": "Tests supplied in place of required proof",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.test",
+            "status": "TESTED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G07",
+      "scenario": "Proof supplied in place of required tests",
+      "input": {
+        "required": [
+          "billing.prove",
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G08",
+      "scenario": "Required system omitted",
+      "input": {
+        "required": [
+          "job.prove",
+          "job_queue.tlc"
+        ],
+        "results": [
+          {
+            "key": "job.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G09",
+      "scenario": "Required system skipped",
+      "input": {
+        "required": [
+          "job.prove",
+          "job_queue.tlc"
+        ],
+        "results": [
+          {
+            "key": "job.prove",
+            "status": "PROVED"
+          },
+          {
+            "key": "job_queue.tlc",
+            "status": "NOT_CHECKED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G10",
+      "scenario": "Empty plan",
+      "input": {
+        "required": [],
+        "results": [],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G11",
+      "scenario": "Duplicate result",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          },
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G12",
+      "scenario": "Unknown method outcome",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PASS"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G13",
+      "scenario": "Positive verdict belongs to another method",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "TESTED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G14",
+      "scenario": "Wrong revision",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "stale",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G15",
+      "scenario": "Focused run offered as a full run",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "partial",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G16",
+      "scenario": "Truncated report",
+      "input": {
+        "required": [
+          "billing.prove",
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "incomplete",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G17",
+      "scenario": "Unexpected additional result",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          },
+          {
+            "key": "job_queue.tlc",
+            "status": "CHECKED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G18",
+      "scenario": "No valid base comparison",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "unavailable",
+        "approval": "owner",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G19",
+      "scenario": "A required solver could not start",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "ERROR"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G20",
+      "scenario": "A worker crashed after another case passed",
+      "input": {
+        "required": [
+          "billing.prove",
+          "job.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          },
+          {
+            "key": "job.prove",
+            "status": "ERROR"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G21",
+      "scenario": "Refutation with a confirmed typed input",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "REFUTED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "confirmed"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "repair"
+      }
+    },
+    {
+      "id": "G22",
+      "scenario": "Unreachable loop total or missing input",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "REFUTED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "unavailable"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G23",
+      "scenario": "A solver left a goal open and every trial passed",
+      "input": {
+        "required": [
+          "billing.prove",
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "OPEN"
+          },
+          {
+            "key": "billing.test",
+            "status": "TESTED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G24",
+      "scenario": "Unsupported syntax with mandatory proof",
+      "input": {
+        "required": [
+          "billing.prove",
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "UNSUPPORTED"
+          },
+          {
+            "key": "billing.test",
+            "status": "TESTED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G25",
+      "scenario": "The solvers contradict each other",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "CONFLICT"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G26",
+      "scenario": "A runtime mismatch contradicts the proof",
+      "input": {
+        "required": [
+          "billing.prove",
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          },
+          {
+            "key": "billing.test",
+            "status": "MISMATCH"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "confirmed"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G27",
+      "scenario": "A test-only difference reproduces",
+      "input": {
+        "required": [
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.test",
+            "status": "MISMATCH"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "confirmed"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "repair"
+      }
+    },
+    {
+      "id": "G28",
+      "scenario": "A test-only difference is unstable",
+      "input": {
+        "required": [
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.test",
+            "status": "MISMATCH"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "unstable"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G29",
+      "scenario": "Sample quota exhausted before completion",
+      "input": {
+        "required": [
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.test",
+            "status": "EXHAUSTED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G30",
+      "scenario": "Model raises unexpectedly",
+      "input": {
+        "required": [
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.test",
+            "status": "MODEL_ERROR"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G31",
+      "scenario": "TLC reports a temporal violation",
+      "input": {
+        "required": [
+          "job.prove",
+          "job_queue.tlc"
+        ],
+        "results": [
+          {
+            "key": "job.prove",
+            "status": "PROVED"
+          },
+          {
+            "key": "job_queue.tlc",
+            "status": "VIOLATION"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G32",
+      "scenario": "TLC emits a disqualifying warning",
+      "input": {
+        "required": [
+          "job_queue.tlc"
+        ],
+        "results": [
+          {
+            "key": "job_queue.tlc",
+            "status": "WARNING"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G33",
+      "scenario": "TLC explores zero states",
+      "input": {
+        "required": [
+          "job_queue.tlc"
+        ],
+        "results": [
+          {
+            "key": "job_queue.tlc",
+            "status": "ZERO_STATES"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G34",
+      "scenario": "Equivalent model edit still requires approval",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "changed",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 3,
+        "action": "review"
+      }
+    },
+    {
+      "id": "G35",
+      "scenario": "Owner approved this exact model change",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "changed",
+        "approval": "owner",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 3,
+        "action": "eligible"
+      }
+    },
+    {
+      "id": "G36",
+      "scenario": "Persistent label without a matching approval",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "changed",
+        "approval": "label",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 3,
+        "action": "review"
+      }
+    },
+    {
+      "id": "G37",
+      "scenario": "Approval refers to an older diff",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "changed",
+        "approval": "stale",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 3,
+        "action": "review"
+      }
+    },
+    {
+      "id": "G38",
+      "scenario": "New case with reviewed initial baseline",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "bootstrap",
+        "approval": "owner",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 3,
+        "action": "eligible"
+      }
+    },
+    {
+      "id": "G39",
+      "scenario": "Proposed removal of a proof obligation",
+      "input": {
+        "required": [
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.test",
+            "status": "TESTED"
+          }
+        ],
+        "comparison": "weakened",
+        "approval": "owner",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 3,
+        "action": "review"
+      }
+    },
+    {
+      "id": "G40",
+      "scenario": "Explicit reduction approved for this exact diff",
+      "input": {
+        "required": [
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.test",
+            "status": "TESTED"
+          }
+        ],
+        "comparison": "weakened",
+        "approval": "reduction",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 3,
+        "action": "eligible"
+      }
+    },
+    {
+      "id": "G41",
+      "scenario": "Approval cannot excuse a current failure",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "OPEN"
+          }
+        ],
+        "comparison": "changed",
+        "approval": "owner",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G42",
+      "scenario": "Missing evidence outranks review and refutation",
+      "input": {
+        "required": [
+          "billing.prove",
+          "job_queue.tlc"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "REFUTED"
+          }
+        ],
+        "comparison": "changed",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "confirmed"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G43",
+      "scenario": "No automatic patch on a pending specification change",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "REFUTED"
+          }
+        ],
+        "comparison": "changed",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "confirmed"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G44",
+      "scenario": "Proof and tests agree a candidate is wrong",
+      "input": {
+        "required": [
+          "billing.prove",
+          "billing.test"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "REFUTED"
+          },
+          {
+            "key": "billing.test",
+            "status": "MISMATCH"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "confirmed"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "repair"
+      }
+    },
+    {
+      "id": "G45",
+      "scenario": "Repair is unsafe when another case is inconclusive",
+      "input": {
+        "required": [
+          "billing.prove",
+          "job.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "REFUTED"
+          },
+          {
+            "key": "job.prove",
+            "status": "OPEN"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "confirmed"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    },
+    {
+      "id": "G46",
+      "scenario": "Reviewed removal still leaves the plan empty",
+      "input": {
+        "required": [],
+        "results": [],
+        "comparison": "weakened",
+        "approval": "reduction",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 2,
+        "action": "hold"
+      }
+    },
+    {
+      "id": "G47",
+      "scenario": "First registration without owner review",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "bootstrap",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "none"
+      },
+      "expected": {
+        "effective_exit": 3,
+        "action": "review"
+      }
+    },
+    {
+      "id": "G48",
+      "scenario": "Proof was contradicted by a saved regression",
+      "input": {
+        "required": [
+          "billing.prove"
+        ],
+        "results": [
+          {
+            "key": "billing.prove",
+            "status": "PROVED"
+          }
+        ],
+        "comparison": "unchanged",
+        "approval": "none",
+        "integrity": "valid",
+        "replay": "contradicts_proof"
+      },
+      "expected": {
+        "effective_exit": 1,
+        "action": "investigate"
+      }
+    }
+  ]
+}

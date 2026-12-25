@@ -26,7 +26,7 @@ Read the fields in this order:
 1. **`schema_version`** must be `1`. Reject another version.
 2. **`exit_code`** is the same as the exit code of the process. `0` is the only success.
 3. **`complete`** is `false` if a selected check has no result, or if the comparison did not run. `issues` gives the reason.
-4. **`scope`** is `local` if the run included each registered case and system. It is `partial` with `--only`, and also if a system was skipped because `--tla` is missing.
+4. **`scope`** is `local` if the run included each registered case and system. It is `partial` if `--only` left out a case or a system, and also if a system was skipped because `--tla` is missing. So `--only` can also give `local`, if it selects everything.
 5. **`subjects`** contains each selected case and system with its result.
 6. **`comparison`** contains the result of `--base`. It is `null` without this option.
 
@@ -38,7 +38,8 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 | Which goal failed? | The entries of `methods.prove.goals` with a `status` other than `proved`. The text form shows equal failures only one time, but this list contains all of them. |
 | Did TLC check the system? | `methods.tlc.summary` is `CHECKED`. `SKIPPED` means that `--tla` is missing. |
 | Did a check not run? | The summary is `NOT RUN`. |
-| Did the specification change? | `comparison.needs_approval` is `true`. This does not depend on `--accept-model-changes`. |
+| Did the specification change? | `comparison.status` is `changed`. |
+| Must a person approve this change? | `comparison.needs_approval` is `true`. This does not depend on `--accept-model-changes`. A new case changes the specification, but does not need an approval. |
 | Does the new code agree with the old model? | `old_model.agrees` in `comparison.items`: `true`, `false`, or `null` if this is not certain. It does not replace the approval. |
 
 `next_action` is a suggestion:
@@ -68,7 +69,7 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 
 ## Limits of version 1
 
-- **The report is not a permission to merge.** A program can write any JSON file. A CI system must run py-fv itself, and decide with its own rules.
+- **The report is not a permission to merge.** A program can write any JSON file. A CI system must run py-fv itself, and decide with its own rules. [GATE.md](GATE.md) describes strict rules for this, but the command does not use them yet.
 - **The report does not name the checked commit.** `head` and `dirty` are always `null`. The runner knows them, and must add them.
 - **`display_values` are texts for a person.** They are not Python code, so do not evaluate them. If `is_inside_loop` is `true`, the goal starts from any loop totals and any loop item. Then the values are not a complete input, and perhaps no input reaches them. z3 can also give no values, and then the object is empty.
 - **`old_model.agrees` is `null` in many cases.** It is `false` only if a goal about the results is refuted outside a loop. It is also `null` if the check used an old file for the new code. `message` and `prove` contain the details.
