@@ -8,6 +8,7 @@ import argparse
 import signal
 import sys
 from pathlib import Path
+from subprocess import SubprocessError
 
 from pyfv.base import BaseError, compare_with_base, in_repository
 from pyfv.config import ProgramError, read_cases, read_systems
@@ -25,7 +26,7 @@ EXIT_CODES = (
 
 def show_verdicts(project: Path, answer: Answer, systems: Systems, *, tla: bool) -> bool:
     """Print the verdict of each case and system. Return True if all of them passed."""
-    passed, trivial = True, []
+    passed, trivial, errors = True, [], []
     for name, translation in answer.cases.items():
         report = decide(translation)
         print(*report.lines(name), sep="\n", flush=True)
@@ -37,13 +38,16 @@ def show_verdicts(project: Path, answer: Answer, systems: Systems, *, tla: bool)
             continue
         try:
             result = check_system(project, system, answer.systems[name])
-        except ToolsError as error:
-            raise ProgramError(f"Cannot check {name}: {error}") from error
+        except (ToolsError, OSError, ValueError, SubprocessError) as error:
+            errors.append(f"Cannot check {name}: {error}")
+            continue
         print(f"{name}: {result.summary}", *(f"  {line}" for line in result.details), sep="\n")
         passed &= result.ok
     if trivial:
         names = ", ".join(trivial)
-        raise ProgramError(f"The code and the model must be independent: {names}")
+        errors.append(f"The code and the model must be independent: {names}")
+    if errors:
+        raise ProgramError("\n".join(errors))
     return passed
 
 

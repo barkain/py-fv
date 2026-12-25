@@ -300,7 +300,12 @@ def load(reference: str) -> Any:
 @fact
 def function_node(function: Any) -> ast.FunctionDef:
     """Return the source of a function, if the source is all there is to it."""
-    if type(function) is not FunctionType or "__wrapped__" in plain(vars(function), dict):
+    # Python reads the types in another way with `__wrapped__` or `__no_type_check__`, for example.
+    is_special = type(function) is FunctionType and (
+        any(name.startswith("__") for name in plain(vars(function), dict))
+        or function.__type_params__ != ()
+    )
+    if type(function) is not FunctionType or is_special:
         raise Untranslatable(f"a {type(function).__name__} is not a plain Python function")
     name, module = plain(function.__name__, str), Module(plain(function.__module__, str))
     if plain(function.__qualname__, str) != name:
@@ -327,15 +332,25 @@ def is_from_source(function: Any, name: str, node: ast.stmt, module: Module) -> 
 
     Python also makes functions for a lazy type alias and for lazy annotations.
     """
-    code = function.__code__
+    if type(function) is not FunctionType:
+        return False
+    own_builtins = function.__builtins__  # type: ignore[attr-defined]
+    code, decorators = function.__code__, getattr(node, "decorator_list", ())
+    line = min(part.lineno for part in (node, *decorators))
     return (
         is_plain(code)
         and code in module.source.code
-        and (code.co_qualname, code.co_firstlineno) == (name, node.lineno)
+        and (code.co_qualname, code.co_firstlineno) == (name, line)
         and function.__globals__ is module.names
-        and function.__builtins__ is vars(builtins)
-        and function.__closure__ is None
+        and own_builtins is vars(builtins)
+        and (function.__closure__ is None or isinstance(node, ast.ClassDef))
+        and all(has_no_names(cell.cell_contents) for cell in function.__closure__ or ())
     )
+
+
+def has_no_names(namespace: Any) -> bool:
+    """Return True if the names in the body of a class cannot change its annotations."""
+    return all(name.startswith("__") for name in plain(namespace, dict))
 
 
 def check_whole_body(node: ast.FunctionDef, function: Any, module: Module) -> None:
@@ -431,6 +446,9 @@ def class_node(cls: Any) -> ast.ClassDef:
     is_equal = has_no_base and new.keys() - TEXTS == own.keys() - TEXTS
     if not is_equal or not all(is_same(own[k], new[k], twins) for k in new.keys() - TEXTS):
         raise Untranslatable(f"{name}: Python uses a different class than its source file")
+    ours, theirs = (getattr(part["__init__"], "__annotate__", None) for part in (own, new))
+    if not is_same(ours, theirs, twins):
+        raise Untranslatable(f"{name}: Python uses other types than the source file")
     if methods:
         check_whole_body(methods[0], own["__post_init__"], module)
         if not __debug__:
@@ -518,7 +536,7 @@ def is_same(value: Any, expected: Any, twins: dict[int, Any]) -> bool:
     match expected:
         case FunctionType():
             parts = ("__defaults__", "__kwdefaults__", "__closure__", "__globals__", "__builtins__")
-            return same("__code__", *parts, "__dict__")
+            return same("__code__", *parts, "__dict__", "__type_params__")
         case CellType():
             return same("cell_contents")
         case MemberDescriptorType() | GetSetDescriptorType():
@@ -533,13 +551,13 @@ def is_same(value: Any, expected: Any, twins: dict[int, Any]) -> bool:
             return bool(value == expected)
         case set() | frozenset():
             return all(type(item) is str for item in value) and value == expected
-        case tuple():
+        case tuple() | list():
             pairs = zip(value, expected, strict=False)
             return len(value) == len(expected) and all(is_same(a, b, twins) for a, b in pairs)
         case dict():
             return list(plain(value, dict)) == list(expected) and all(
                 is_same(value[key], expected[key], twins) for key in expected
             )
-    # The options and the fields of a dataclass. `field_types` compares the type of a field.
+    # The options and the fields of a dataclass. `field_types` compares all types.
     slots = [key for key in getattr(type(expected), "__slots__", ()) if key != "type"]
     return bool(slots) and same(*slots)

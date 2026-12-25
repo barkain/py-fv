@@ -84,7 +84,7 @@ Comments and formatting are not a change. An `import` that the model does not us
 | --- | --- | --- |
 | `MODEL UNCHANGED` | The proof uses the same model as the base version. | No |
 | `NEW CASE` | The base version does not have this case. Review the model. | No |
-| `MODEL CHANGED` | The specification is different. | Yes |
+| `MODEL CHANGED` | The specification is different. The message names the files. A file can also have the same content in another package. Then its relative imports can have another meaning. | Yes |
 | `CASE REMOVED` | py-fv no longer checks this function. | Yes |
 | `SPECIFICATION CHANGED` | The TLA+ files, the registration or the Python models of a system are different. | Yes |
 | `SYSTEM REMOVED` | py-fv no longer checks this system. | Yes |
@@ -116,7 +116,7 @@ If py-fv cannot do the check, the exit code is 2:
 
 If the folder of the shared code moves, py-fv reports `MODEL CHANGED`.
 
-py-fv does not compare the types and functions of installed packages. The lock file protects their versions. But the model and the rules themselves must be files of the repository.
+The model can use types and functions of an installed package. py-fv reports `MODEL CHANGED` if the new version selects another installed file for them, for example with a change of `sys.path`. Both versions use the installed packages of the present CI job. So py-fv does not notice a new version of a package. The lock file shows this change, so code owners must review it. The model and the rules themselves must be files of the repository.
 
 ### The old model
 

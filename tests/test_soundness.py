@@ -580,3 +580,87 @@ def code(a: Inner) -> int:
     if is_known:
         assert program.code(program.Special(-1, 5)) != program.model(program.Special(-1, 5))
         assert report.untranslatable == "Inner has the subclass Special, which can break its rules"
+
+
+AMOUNT = """
+from dataclasses import dataclass
+from typing import Annotated, get_type_hints
+from annotated_types import Ge
+
+@dataclass(frozen=True)
+class Amount:
+    n: Annotated[int, Ge(0)]
+
+{change}
+
+def code(a: Amount) -> int:
+    return a.n
+
+def model(a: Amount) -> int:
+    return max(a.n, 0)
+"""
+
+
+@pytest.mark.parametrize("future", ["", "from __future__ import annotations\n"])
+@pytest.mark.parametrize(
+    ("change", "is_correct"),
+    [
+        ("", True),
+        ("get_type_hints(Amount), get_type_hints(Amount.__init__)", True),
+        ("Amount.__annotations__ = get_type_hints(Amount, include_extras=True)", True),
+        ("Amount.__annotations__ = get_type_hints(Amount)", False),
+        ("Amount.__annotations__['n'] = int", False),
+        ("Amount.__annotations__['m'] = int", False),
+        ("Amount.__annotations__ = {}", False),
+        ("Amount.__init__.__annotations__ = {'n': int, 'return': None}", False),
+        ("Amount.__init__.__annotations__['n'] = int", False),
+        ("Amount.__init__.__annotations__['return'] = int", False),
+        ("Amount.__dataclass_fields__['n'].type = int", False),
+    ],
+)
+def test_each_place_with_the_types_of_a_class_agrees(
+    make_module: MakeModule, change: str, is_correct: bool, future: str
+) -> None:
+    """A library for data validation can read the types from each of these places."""
+    program = make_module(future + AMOUNT.format(change=change))
+    assert (program.code(program.Amount(-5)), program.model(program.Amount(-5))) == (-5, 0)
+    report = prove(program.code, program.model)
+    assert report.ok == is_correct, report
+    assert is_correct or report.untranslatable, report
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="Python has no such function")
+@pytest.mark.parametrize(
+    "change",
+    [
+        "Amount.__annotate__ = lambda _: {'n': int}",
+        "Amount.__annotate__.__closure__[0].cell_contents['Annotated'] = dict",
+        "Amount.__init__.__annotate__ = lambda _: {'n': int, 'return': None}",
+        "Amount.__init__.__annotate__.__closure__[1].cell_contents.clear()",
+    ],
+)
+def test_the_functions_that_compute_the_types_of_a_class(
+    make_module: MakeModule, change: str
+) -> None:
+    program = make_module(AMOUNT.format(change=change))
+    assert prove(program.code, program.model).untranslatable
+
+
+@pytest.mark.parametrize("future", ["", "from __future__ import annotations\n"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "{}.__wrapped__ = get_type_hints",
+        "{}.__no_type_check__ = True",
+        "{}.__signature__ = 5",
+        "{}.__type_params__ = (TypeVar('Amount'),)",
+    ],
+)
+@pytest.mark.parametrize("target", ["code", "Amount.__init__"])
+def test_an_attribute_that_changes_the_types_of_a_function(
+    make_module: MakeModule, change: str, target: str, future: str
+) -> None:
+    line = f"from typing import TypeVar\n{change.format(target)}"
+    text = AMOUNT.format(change="") + (line if target == "code" else "")
+    program = make_module(future + (text if target == "code" else AMOUNT.format(change=line)))
+    assert prove(program.code, program.model).untranslatable

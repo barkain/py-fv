@@ -120,6 +120,65 @@ def test_a_module_that_is_a_link(make: Make, link: str, target: str, source: str
     assert prices in repository.changed()
 
 
+RATES = """
+from ..pricing import calc
+from shops.pricing import calc as global_rate
+from shops.local.pricing import calc as local_rate
+
+def charge(n: int) -> int:
+    if n == 1:
+        return global_rate(n)
+    if n == 2:
+        return local_rate(n)
+    return calc(n)
+"""
+
+
+@pytest.mark.parametrize("extra", ["", "OTHER = 1\n"], ids=["same text", "other text"])
+def test_the_same_file_in_another_package(make: Make, extra: str) -> None:
+    """The link has another place, so the relative import has another meaning."""
+    calc = "def calc(n: int) -> int:\n    return {}\n"
+    code = "def charge(n: int) -> int:\n    return {}\n"
+    files = {f"{name}/__init__.py": "" for name in ("shops", "shops/local")}
+    files |= {"shops/pricing.py": calc.format("max(n, 0)"), "shared/policy.py": RATES}
+    files |= {"shops/local/pricing.py": calc.format("n")}
+    files |= {"impl.py": code.format("n if n == 2 else max(n, 0)")}
+    repository = make(files, "shops.local.policy")
+    repository.link("shops/local/policy.py", "../../shared/policy.py")
+    repository.commit()
+    repository.unchanged()
+    (repository.root / "shops/local/policy.py").unlink()
+    repository.link("shops/local/policy/__init__.py", "../../../shared/policy.py")
+    repository.commit({"impl.py": code.format("n"), "shared/policy.py": RATES + extra})
+    output = repository.changed(base="HEAD^")
+    assert "shared/policy.py: the module shops.local.policy is in another package" in output
+    assert "The new code does not use the files of the old specification." in output
+
+
+@pytest.mark.parametrize("part", ["helper", "type"])
+def test_the_code_chooses_an_installed_file(make: Make, tmp_path: Path, part: str) -> None:
+    """Both versions have the same environment, but not the same `sys.path`."""
+    fee = "from typing import Annotated\nfrom annotated_types import Ge\n"
+    fee += "Fee = Annotated[int, Ge({})]\ndef fee(n: int) -> int:\n    return {}\n"
+    for name, low, value in (("old", 0, "max(n, 0)"), ("new", -9, "n")):
+        folder = tmp_path / name / "site-packages"
+        folder.mkdir(parents=True)
+        (folder / "fees.py").write_text(fee.format(low, value))
+    kind, call = ("int", "fee(n)") if part == "helper" else ("Fee", "n")
+    policy = f"from fees import Fee, fee\n\ndef charge(n: {kind}) -> int:\n    return {call}\n"
+    path = f"import sys\nsys.path.insert(0, {str(tmp_path)!r} + '/{{}}/site-packages')\n"
+    impl = f"{path}from fees import Fee\n\ndef charge(n: {kind}) -> int:\n    return {{}}\n"
+    repository = make({"impl.py": impl.format("old", "max(n, 0)"), "policy.py": policy})
+    repository.commit()
+    repository.unchanged()
+    repository.add({"impl.py": impl.format("new", "n")})
+    code, output = repository.check()
+    assert code == 3, output
+    assert "c: PROVED" in output
+    assert f"  {tmp_path}/new/site-packages/fees.py\n" in output
+    assert "The new code agrees" not in output
+
+
 def test_files_that_an_archive_leaves_out(make: Make) -> None:
     repository = make(
         {

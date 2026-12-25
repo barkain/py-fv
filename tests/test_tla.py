@@ -551,6 +551,45 @@ def test_an_unused_part_of_an_instance_does_not_count(
     assert result.ok, result
 
 
+TWO = """
+A == INSTANCE Limit WITH N <- 9
+B == INSTANCE Limit WITH N <- IF Valid(row) THEN 9 ELSE 9
+C == INSTANCE Outer WITH M <- IF Valid(row) THEN 9 ELSE 9
+NotTwo =="""
+
+
+@pytest.mark.parametrize(
+    ("formula", "is_used"),
+    [
+        ("A!Small(row.n) /\\ B!Free(row.n)", False),
+        ("B!Free(row.n) /\\ A!Small(row.n)", False),
+        ("A!Small(row.n) /\\ B!Small(row.n)", True),
+        ("A!Both(row.n) /\\ B!Free(row.n)", False),
+        ("A!Free(row.n) /\\ B!Both(row.n)", True),
+        ("C!Fixed!Small(row.n) /\\ C!Own!Free(row.n)", False),
+        ("C!Fixed!Small(row.n) /\\ C!Own!Small(row.n)", True),
+        ("C!Sum(row.n)", True),
+        ("LET D == INSTANCE Limit WITH N <- 9 IN D!Small(row.n) /\\ B!Free(row.n)", False),
+    ],
+)
+def test_each_instance_has_its_own_formulas(
+    tmp_path: Path, make_module: MakeModule, formula: str, is_used: bool
+) -> None:
+    """One instance needs `N`, and only the other one calls the operator from Python for it."""
+    head = "---- MODULE {} ----\nEXTENDS Integers\nCONSTANT {}\n{}\n====\n"
+    limit = "Small(n) == n < N\nFree(n) == n < 9\nBoth(n) == Free(n) /\\ Small(n)"
+    (tmp_path / "Limit.tla").write_text(head.format("Limit", "N", limit))
+    outer = "Fixed == INSTANCE Limit WITH N <- 9\nOwn == INSTANCE Limit WITH N <- M\n"
+    outer += "Sum(n) == Own!Both(n)"
+    (tmp_path / "Outer.tla").write_text(head.format("Outer", "M", outer))
+    rows = ROWS.replace(": Valid(r)", ": TRUE").replace("\nNotTwo ==", TWO)
+    rows = rows.replace("row.n < 9", formula)
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", rows)
+    assert result.ok == is_used, result
+    unused = ("the checked formulas do not use Valid from EXTENDS RowsPython",)
+    assert is_used or result.details == unused
+
+
 def test_a_warning_of_tlc_is_an_error(tmp_path: Path, make_module: MakeModule) -> None:
     rows = ROWS.replace("row.n < 9", "[row EXCEPT !.m = 1].n < 9")  # the field is `n`
     result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", rows)

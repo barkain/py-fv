@@ -281,6 +281,38 @@ def test_an_error_in_one_case_keeps_the_other_verdicts(
     assert not base or "Cannot compare with HEAD: " in result.stderr, result
 
 
+@pytest.mark.parametrize("error", ["in the worker", "in the checker"])
+def test_an_error_in_one_system_keeps_the_other_verdicts(tmp_path: Path, error: str) -> None:
+    case = CASE.format("policy")
+    systems = "".join(
+        f'[tool.pyfv.systems.{name}]\nspec = "{name}/{name}.tla"\n'
+        f'operators = {{ F = "{name}:charge" }}\n'
+        for name in ("bad", "good")
+    )
+    head = "from typing import Annotated\nfrom annotated_types import Le\n"
+    bad = f"{head}def charge(n: Annotated[int, Le(10**5000)]) -> int:\n    return n + 1\n"
+    files = {"pyproject.toml": case + systems, "impl.py": charge(1), "policy.py": charge(1)}
+    write(tmp_path, {**files, "bad.py": bad, "good.py": charge(1)})
+    for name in ("bad", "good"):
+        rows = f"---- MODULE {name} ----\nEXTENDS Integers, {name}Python\nVARIABLE x\n"
+        rows += "Init == x = 0\nNext == x' = x\nOk == F(x) = 1\n====\n"
+        settings = "INIT Init\nNEXT Next\nINVARIANT Ok\n"
+        write(tmp_path, {f"{name}/{name}.tla": rows, f"{name}/{name}.cfg": settings})
+    if error == "in the checker":
+        (tmp_path / "bad/bad.cfg").unlink()
+        (tmp_path / "bad/bad.cfg").mkdir()
+    command = [sys.executable, "-B", "-m", "pyfv.cli", ".", "--tla"]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    if error == "in the checker":
+        assert result.returncode == 2, result
+        assert "Cannot check bad: " in result.stderr
+    else:
+        assert result.returncode == 1, result
+        assert "\nbad: NOT TRANSLATABLE\n  py-fv stops" in result.stdout
+    assert result.stdout.startswith("c: PROVED (1/1 goals)\n")
+    assert "\ngood: CHECKED (all 1 states)" in result.stdout
+
+
 # --- The registration ------------------------------------------------------------------------
 
 

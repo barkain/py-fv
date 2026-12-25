@@ -14,7 +14,7 @@ import tempfile
 import urllib.request
 import zipfile
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import cache
 from itertools import takewhile
@@ -366,6 +366,10 @@ def settings_error(settings: Settings, operators: Iterable[str]) -> str | None:
     return None
 
 
+# What the names of a module mean in one of its instances: a formula, and the scope around it.
+type Scope = dict[str, tuple[ElementTree.Element, "Scope"]]
+
+
 @dataclass(slots=True)
 class Specification:
     """The definitions of a specification, as TLC reads them.
@@ -389,24 +393,21 @@ class Specification:
             for name, other in constants.items()
             if name in names
         }
-        found, new = set[str](), set(start)
-        substitutes: dict[str, set[str]] = {}  # name in the module of an instance -> definitions
-        while new:
-            found |= new
-            more = set[str]()
-            for number in new:
-                if number in replaced:
-                    more |= replaced[number]
-                elif self.origin(number) not in standard():
-                    entry = self.entries[number]
-                    more |= references(entry)
-                    for target, formula in entry.iter("Subst"):
-                        uses = substitutes.setdefault(target.findtext("UID", ""), set())
-                        uses |= references(formula)
-            for name in substitutes.keys() & (found | more):
-                more |= substitutes[name]
-            new = more - found
-        return found
+        everywhere: Scope = {}
+        scopes: dict[tuple[int, int], Scope] = {}
+        work, seen = [(number, everywhere) for number in start], set[tuple[str, int]]()
+        while work:
+            number, scope = work.pop()
+            if (number, id(scope)) in seen:
+                continue
+            seen.add((number, id(scope)))
+            if number in scope:
+                work += references(*scope[number], scopes)
+            elif number in replaced:
+                work += [(other, everywhere) for other in replaced[number]]
+            elif self.origin(number) not in standard():
+                work += references(self.entries[number], scope, scopes)
+        return {number for number, _ in seen}
 
     def origin(self, number: str) -> str:
         """Return the file that contains the definition, without `.tla`.
@@ -482,15 +483,26 @@ def reason_against(found: Specification, system: System, settings: Settings) -> 
     return None
 
 
-def references(element: ElementTree.Element) -> set[str]:
-    """Return the numbers in a definition.
+def references(
+    element: ElementTree.Element, scope: Scope, scopes: dict[tuple[int, int], Scope]
+) -> Iterator[tuple[str, Scope]]:
+    """Return the numbers in a definition, each with the scope that gives its meaning.
 
-    A local definition counts only where it is used. For an instance, see `Specification.used`.
+    A local definition counts only where it is used. An instance gives formulas to the names of
+    its module, and another instance of the same module can give other ones. Such a formula
+    counts only if the instance uses the name. `scopes` contains each scope one time.
     """
-    if element.tag in ("opDefs", "substs", "instFrom", "instTo"):
-        return set()
-    own = {element.findtext("UID", "")} if element.tag.endswith("Ref") else set()
-    return own.union(*(references(child) for child in element))
+    if element.tag in ("SubstInNode", "APSubstInNode"):
+        pairs = element.iterfind("substs/Subst")
+        inner = {name.findtext("UID", ""): (formula, scope) for name, formula in pairs}
+        scope = scopes.setdefault((id(element), id(scope)), {**scope, **inner})
+        for formula in element.iterfind("body/*"):
+            yield from references(formula, scope, scopes)
+    elif element.tag.endswith("Ref"):
+        yield element.findtext("UID", ""), scope
+    elif element.tag != "opDefs":
+        for child in element:
+            yield from references(child, scope, scopes)
 
 
 def check_system(project: Path, system: System, operators: Operators) -> Result:

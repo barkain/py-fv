@@ -11,6 +11,7 @@ import gc
 import subprocess
 import sys
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from types import FunctionType
 from typing import Any
@@ -199,10 +200,13 @@ def test_the_guard_stops_each_way_to_run_code(
     program = make_module(PROGRAM)
     next(program.started)
     text = f"try:\n    {way}\nexcept Exception:\n    pass" if is_hidden else way
-    action = compile(text, isolation.OWN, "exec")  # it looks like a part of py-fv
+    action, started = compile(f"start()\n{text}", isolation.OWN, "exec"), list[bool]()
     capsys.readouterr()
-    with pytest.raises(Untranslatable, match="the proof would run"), one_proof():
-        exec(action, {"p": program})
+    with pytest.raises(Untranslatable, match="the proof would run") as error, one_proof() as proof:
+        proof.compiled.append(action)  # so the guard stops only the code of the program
+        exec(action, {"p": program, "start": partial(started.append, True)})
+    assert started == [True]
+    assert f"from {program.__file__}" in str(error.value) or "from <string>" in str(error.value)
     assert capsys.readouterr().out == ""
 
 

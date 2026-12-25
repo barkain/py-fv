@@ -25,9 +25,20 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
-from pyfv.source import Module
+from pyfv.source import Module, package_of
 
-type Snapshot = dict[str, tuple[str, str]]  # module or file -> (path from the project, hash)
+
+@dataclass(frozen=True, slots=True)
+class File:
+    """A file of a specification."""
+
+    path: str  # from the project. An installed file has a complete path
+    digest: str
+    package: str = ""  # a relative import starts here, and one file can be in two packages
+    is_installed: bool = False
+
+
+type Snapshot = dict[str, File]  # module or file -> file
 
 # This takes the place of a hash, if the version has no file of its own.
 MISSING = "this version does not have the file"
@@ -156,20 +167,25 @@ def fingerprint(content: bytes, *, is_python: bool) -> str:
 
 
 def take(tree: Tree, modules: Iterable[str]) -> Snapshot:
-    """Return the repository files of modules. This process must have imported this version."""
-    found: Snapshot = {}
-    for name in modules:
-        if path := file_of(tree, name):
-            is_own = path.is_relative_to(tree.root)
-            digest = fingerprint(path.read_bytes(), is_python=True) if is_own else MISSING
-            found[name] = (shown(tree, path), digest)
-    return found
+    """Return the files of modules. This process must have imported this version."""
+    found = {name: file_of(tree, name) for name in modules}
+    return {name: file for name, file in found.items() if file}
 
 
-def file_of(tree: Tree, module: str) -> Path | None:
-    """Return the file of a loaded module, if a pull request can change it. Else return None."""
-    file = Module(module).path
-    return repository_file(tree, module, file) if file else None
+def file_of(tree: Tree, name: str) -> File | None:
+    """Return the file of a loaded module, or None if it has no file."""
+    module = Module(name)
+    if module.path is None:
+        return None
+    path, package = repository_file(tree, name, module.path), package_of(module)
+    if path is None:
+        # The code of a project can choose between two installed files, for example in `sys.path`.
+        path = module.path.resolve()
+        digest = fingerprint(path.read_bytes(), is_python=False)
+        return File(str(path), digest, package, is_installed=True)
+    is_own = path.is_relative_to(tree.root)
+    digest = fingerprint(path.read_bytes(), is_python=True) if is_own else MISSING
+    return File(shown(tree, path), digest, package)
 
 
 def shown(tree: Tree, path: Path) -> str:

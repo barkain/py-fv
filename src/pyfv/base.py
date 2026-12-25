@@ -19,7 +19,7 @@ from pathlib import Path
 from pyfv.config import Case, ProgramError, System, read_cases, read_systems
 from pyfv.git import checkout, files, git, link_other_files
 from pyfv.proving import decide
-from pyfv.snapshot import MISSING, Snapshot, Tree, fingerprint
+from pyfv.snapshot import MISSING, File, Snapshot, Tree, fingerprint
 from pyfv.tla import spec_files
 from pyfv.worker import Cases, Described, Specification, Systems, run
 
@@ -153,9 +153,9 @@ def compare_system(
         return not_compared(name, "SPECIFICATION", before)
     earlier = before[f"system {name}"]
     changes = [] if old == new else ["registration"]
-    changes += changed_files(
-        earlier.files | tla_files(base, old), current.files | tla_files(tree, new)
-    )
+    files_before = earlier.files | tla_files(base, old)
+    files_after = current.files | tla_files(tree, new)
+    changes += sorted(changed_files(files_before, files_after).values())
     changes += [earlier.problem] if earlier.problem else []
     if not changes:
         return Comparison(name, "SPECIFICATION UNCHANGED")
@@ -169,7 +169,8 @@ def tla_files(tree: Tree, system: System) -> Snapshot:
         is_own = file.resolve().is_relative_to(tree.root)
         if not is_own and not tree.new:
             raise RuntimeError(f"{name} is not in this git repository")
-        found[name] = (name, fingerprint(file.read_bytes(), is_python=False) if is_own else MISSING)
+        digest = fingerprint(file.read_bytes(), is_python=False) if is_own else MISSING
+        found[name] = File(name, digest)
     return found
 
 
@@ -201,7 +202,7 @@ def compare_case(
     tree: Tree,
 ) -> Comparison:
     # Compare the paths too, because one file can have two module names.
-    if after.code in {path for path, _ in after.files.values()}:
+    if after.code in {file.path for file in after.files.values()}:
         details = (f"the model uses {after.code}, so the model is not independent",)
         return Comparison(name, "MODEL DEPENDS ON THE CODE", details, needs_approval=True)
     readable(after)
@@ -214,27 +215,28 @@ def compare_case(
 
     earlier = before[f"case {name}"]
     changes = [f"registration: {k}" for k in ("code", "model", "rules") if old[k] != new[k]]
-    changes += changed_files(earlier.files, after.files)
+    changes += sorted(changed_files(earlier.files, after.files).values())
     if not changes and not earlier.problem:
         return Comparison(name, "MODEL UNCHANGED")
     if earlier.problem:
         changes.append(f"The old model is not complete: {earlier.problem}")
-    elif any(digest == MISSING for _, digest in earlier.files.values()):
+    elif any(file.digest == MISSING for file in earlier.files.values()):
         changes.append("The old model needs files that are not in the base version.")
     elif old.code == new.code:
         changes += check_old_model(name, earlier.files, after, base, tree)
     return Comparison(name, "MODEL CHANGED", tuple(changes), needs_approval=True)
 
 
-def changed_files(before: Snapshot, after: Snapshot) -> list[str]:
-    different = {
-        entry[0]
-        for module in before.keys() | after.keys()
-        if before.get(module) != after.get(module)
-        for entry in (before.get(module), after.get(module))
-        if entry
-    }
-    return sorted(different)
+def changed_files(before: Snapshot, after: Snapshot) -> dict[str, str]:
+    """Return the path of each different file, with a description of the change."""
+    different: dict[str, str] = {}
+    for module in sorted(before.keys() | after.keys()):
+        old, new = before.get(module), after.get(module)
+        if old and new and old.path == new.path and old.package != new.package:
+            different[new.path] = f"{new.path}: the module {module} is in another package"
+        elif old != new:
+            different |= {file.path: file.path for file in (old, new) if file}
+    return different
 
 
 def check_old_model(
@@ -252,10 +254,12 @@ def check_old_model(
             if is_real and (source.is_symlink() or source.is_file()):
                 put(copy, Path(file), source)
         link_other_files(new.root, copy.root)
-        for module, (path, _) in after.files.items():
-            if module in before and before[module][0] != path:  # it can hide the old file
-                put(copy, place(new, path), None)
-        for path in ("pyproject.toml", *(path for path, _ in before.values())):
+        for module, own in after.files.items():
+            is_moved = module in before and before[module].path != own.path
+            if is_moved and not own.is_installed:  # it can hide the old file
+                put(copy, place(new, own.path), None)
+        old_files = [file.path for file in before.values() if not file.is_installed]
+        for path in ("pyproject.toml", *old_files):
             put(copy, place(base, path), base.root / place(base, path))
         try:
             answer = run(copy, {name: read_cases(copy.project)[name]}, {}, compare=True)
@@ -273,7 +277,7 @@ def check_old_model(
     if after.code in replaced or used[f"case {name}"].code != after.code:
         reason = f"The old specification contains {after.code}, the file of the code"
         return [f"{reason}. So it cannot check the new code."]
-    condition = f", if it uses the old version of {', '.join(replaced)}" if replaced else ""
+    condition = f", if it uses the old version of {', '.join(sorted(replaced))}" if replaced else ""
     report = decide(answer.cases[name])
     if report.ok:
         return [f"The new code agrees with the old specification{condition}."]

@@ -125,16 +125,43 @@ def stored_annotations(
     Since Python 3.14, a function computes them later, as for a `type` statement.
     """
     compute = getattr(function, "__annotate__", None)
-    if compute is None:
-        return plain(function.__annotations__, dict)
-    is_own = type(compute) is FunctionType and is_from_source(compute, "__annotate__", node, module)
-    if not is_own:
+    if compute is not None and not is_from_source(compute, "__annotate__", node, module):
         raise Untranslatable(f"{node.name}: Python uses other types than the source file")
+    return computed_annotations(function)
+
+
+def computed_annotations(function: Any) -> dict[str, Any] | None:
+    if getattr(function, "__annotate__", None) is None:
+        return plain(function.__annotations__, dict)
     known = [vars(function), function.__globals__, function.__builtins__, function.__kwdefaults__]
     for part in gc.get_referents(function):
         if isinstance(part, dict) and not any(part is other for other in known):
             return plain(part, dict)
     return None
+
+
+def annotations_of_class(cls: Any, module: Module) -> list[dict[str, Any] | None]:
+    """Return all places where a dataclass stores the types of its fields.
+
+    Each reader can use another place. For example, `typing.get_type_hints` uses the class, and a
+    library for data validation can use the fields.
+    """
+    parts, name = vars(cls), cls.__name__
+    in_fields = {key: item.type for key, item in parts["__dataclass_fields__"].items()}
+    # Since Python 3.14, the class also has a function that computes its types.
+    compute = parts.get("__annotate_func__")
+    keys = [key for key in ("__annotations__", "__annotations_cache__") if key in parts]
+    in_class = [plain(parts[key], dict) for key in keys]
+    if compute is None:
+        in_class = in_class or [{}]
+    elif not is_from_source(compute, f"{name}.__annotate__", class_node(cls), module):
+        raise Untranslatable(f"{name}: Python uses other types than the source file")
+    in_init = computed_annotations(parts["__init__"])  # `class_node` compares its function
+    if in_init is not None:
+        in_init = dict(in_init)
+        if in_init.pop("return", None) is not None:
+            raise Untranslatable(f"{name}: Python uses other types than the source file")
+    return [in_fields, *in_class, in_init]
 
 
 def read_limit(node: ast.expr, module: Module) -> Any:
@@ -226,18 +253,20 @@ def limit_as_text(live: Any, module: Module) -> Any:
 
 
 def read_all(
-    texts: dict[str, ast.expr], stored: dict[str, Any] | None, module: Module, owner: str
+    texts: dict[str, ast.expr], places: list[dict[str, Any] | None], module: Module, owner: str
 ) -> dict[str, Any]:
-    """Read annotations. They must be the same as the ones that Python stores.
+    """Read annotations. They must be the same as in each place where Python stores them.
 
-    `stored` is None if Python did not compute them yet.
+    A place is None if Python did not compute the types yet.
     """
     types = {name: read_annotation(node, module) for name, node in texts.items()}
-    if stored is None:
-        return types
-    for name, tp in types.items():
-        if name not in stored or as_text(stored[name], module) != tp:
-            raise Untranslatable(f"{owner}: Python uses another type for {name}")
+    for stored in places:
+        if stored is None:
+            continue
+        for name in (*types, *stored):
+            is_known = name in types and name in stored
+            if not is_known or as_text(stored[name], module) != types[name]:
+                raise Untranslatable(f"{owner}: Python uses another type for {name}")
     return types
 
 
@@ -251,7 +280,7 @@ def function_types(function: Any) -> dict[str, Any]:
     if missing := [name for name in (*texts, "return") if name not in found]:
         raise Untranslatable(f"{function.__name__}: no type for {', '.join(missing)}")
     module = Module(function.__module__)
-    return read_all(found, stored_annotations(function, node, module), module, function.__name__)
+    return read_all(found, [stored_annotations(function, node, module)], module, node.name)
 
 
 @fact
@@ -262,9 +291,8 @@ def field_types(cls: type) -> dict[str, Any]:
         for item in class_node(cls).body
         if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)
     }
-    fields = vars(cls)["__dataclass_fields__"]
-    stored = {name: field.type for name, field in fields.items()}
-    return read_all(texts, stored, class_module(cls), cls.__name__)
+    module = class_module(cls)
+    return read_all(texts, annotations_of_class(cls, module), module, cls.__name__)
 
 
 def signature(target: Any) -> inspect.Signature:

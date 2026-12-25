@@ -188,6 +188,8 @@ A type in quotes needs more care. Python looks for its names in the module that 
 
 py-fv reads the names, the namespaces and the annotations of the program only if they have the exact types of Python, such as `dict` and `str`. A subclass can have its own methods, and these could give each reader another answer.
 
+Python stores the types of a dataclass in more than one place: in the class, in its fields and in its `__init__`. Each library can read another one of them. For example, a library for data validation can use `typing.get_type_hints`. So all these places must agree with the source file. If they do not, a proof could be about fewer inputs than the program accepts. For the same reason, py-fv rejects a function with a special attribute such as `__no_type_check__`.
+
 These rules protect against errors, not against attacks. A worker imports the project (section 5.3), so a hostile project could change the translation in this worker.
 
 `int` is unbounded in Python, so it maps exactly to ℤ. z3 division is Euclidean and Python's is floor division. They agree for a positive divisor, which is why other divisors are rejected.
@@ -246,6 +248,8 @@ Two limits stay:
 
 The specification is the registration and every file of the git repository that py-fv reads for the model and the rules. This includes files outside the project folder. A file must belong to the compared version or to an installed package. If it does not, the check stops. Shared types belong to it: a pull request that limits `Cents` to zero would make almost every proof pass.
 
+The text of a file does not give its complete meaning. The meaning of `from ..prices import rate` also depends on the package of the module, and one file can be in two packages through links. So py-fv compares the package too. It also compares the path and the content of each installed file that the model uses. The code of the project can choose between two copies of a package, for example with `sys.path`.
+
 There are two situations:
 
 1. **The specification is the same.** Then the normal check has already proved the new code against the base model.
@@ -283,7 +287,7 @@ A run without errors is not enough for the verdict `CHECKED`. py-fv also require
 - The `.cfg` file has an invariant or a property.
 - py-fv can read the complete `.cfg` file. It accepts sections with names, `Name = value`, `Name <- Operator` and `\*` comments.
 - Each input of a generated operator is valid for its Python type. For any other input, the operator has no value, and TLC stops with an error.
-- The checked formulas use every generated operator. py-fv follows the definitions from the names in the `.cfg` file. It uses the parsed specification from SANY, the parser of TLC. The specification must load the module with `EXTENDS`. py-fv does not prove that TLC reaches each use.
+- The checked formulas use every generated operator. py-fv follows the definitions from the names in the `.cfg` file. It uses the parsed specification from SANY, the parser of TLC. Each `INSTANCE` of a module has its own values for the constants of this module, so py-fv follows each instance separately. The specification must load the module with `EXTENDS`. py-fv does not prove that TLC reaches each use.
 - TLC looks at all states. The `.cfg` file has no `CONSTRAINT`, `ACTION_CONSTRAINT`, `SYMMETRY` or `VIEW`, because an error can stay in a state that TLC then leaves out. Write a limit in the specification, for example in the next-state action. Then it is a visible part of the system.
 - The `.cfg` file gives values only to a declared `CONSTANT`. TLC can also replace a definition, for example an invariant or `Nat`.
 - In `Name <- Operator`, the specification contains the operator, and its value cannot change between states. No module of TLC has another operator with this name, because TLC would use that one.

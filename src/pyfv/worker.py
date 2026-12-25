@@ -24,9 +24,9 @@ from pyfv.config import Case, ProgramError, System, import_program, read_cases, 
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.proving import Translation, goals_for, translation_of
-from pyfv.snapshot import Snapshot, Tree, enter, file_of, shown, take
+from pyfv.snapshot import File, Snapshot, Tree, enter, file_of, take
 from pyfv.solve import Problem
-from pyfv.source import Module, load
+from pyfv.source import load
 from pyfv.tla import Operators, operators_of
 from pyfv.translate import fresh, rules_of
 
@@ -111,7 +111,7 @@ def with_problems(content: dict[str, Any]) -> dict[str, Any]:
 
 def read_specification(content: dict[str, Any]) -> Specification:
     files, of_code = (
-        {name: (path, digest) for name, (path, digest) in content[key].items()}
+        {name: File(**file) for name, file in content[key].items()}
         for key in ("files", "files_of_code")
     )
     return Specification(
@@ -147,7 +147,7 @@ def answer_for(tree: Tree, cases: Cases, systems: Systems, compare: bool) -> dic
     if os.getpid() != process:  # `os.fork` made a second process, and nobody reads its answer
         os._exit(1)
     translations = {name: asdict(translate_case(case)) for name, case in cases.items()}
-    operators = {name: asdict(operators_of(system, load)) for name, system in systems.items()}
+    operators = {name: asdict(translate_system(system)) for name, system in systems.items()}
     described: dict[str, Any] | str = {}
     try:
         described = describe(tree, *registered) if compare else {}
@@ -164,8 +164,15 @@ def translate_case(case: Case) -> Translation:
         return Translation(untranslatable=reason_for(error))
 
 
+def translate_system(system: System) -> Operators:
+    try:
+        return operators_of(system, load)
+    except Exception as error:
+        return Operators(untranslatable=reason_for(error))
+
+
 def reason_for(error: Exception) -> str:
-    """Describe an error in one case, because the other cases must keep their verdicts."""
+    """Describe an error in one case or system. The other ones must keep their verdicts."""
     if isinstance(error, Untranslatable):
         return str(error)
     traceback.print_exception(error)
@@ -199,13 +206,14 @@ def description_of(tree: Tree, references: list[str], code: str | None) -> Speci
             modules_of_code = proof.modules
             problem_of(code)
     file = file_of(tree, module_of(code)) if code else None
-    outside = [name for name in references if not file_of(tree, module_of(name))]
+    places = {reference: file_of(tree, module_of(reference)) for reference in references}
+    outside = {name: file for name, file in places.items() if not file or file.is_installed}
     return Specification(
         take(tree, modules),
         problem=problem,
-        code=shown(tree, file) if file else None,
+        code=file.path if file else None,
         files_of_code=files_of_code(tree, modules_of_code),
-        installed=tuple(f"{name} in {Module(module_of(name)).path}" for name in outside),
+        installed=tuple(f"{name} in {file and file.path}" for name, file in outside.items()),
     )
 
 
