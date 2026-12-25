@@ -1,14 +1,25 @@
 import importlib
 import itertools
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
+
+from pyfv import Report, Untranslatable
+from pyfv.proving import decide, translation_of
 
 EXAMPLES = Path(__file__).parent.parent / "examples"
 type MakeModule = Callable[[str], ModuleType]
 _numbers = itertools.count()
+
+
+@pytest.fixture(autouse=True)
+def no_shared_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test and no proof may use the z3 state that all threads share."""
+    monkeypatch.setattr("z3.z3.main_ctx", lambda: pytest.fail("a term is in the shared state"))
 
 
 @pytest.fixture
@@ -23,3 +34,15 @@ def make_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MakeModule:
         return importlib.import_module(name)
 
     return make
+
+
+def prove_alone(function: Callable[..., Any], rules: Callable[..., bool] | None = None) -> Report:
+    """Prove the goals of one function: its types, its asserts and its rules.
+
+    `prove` rejects a function that is its own model.
+    """
+    try:
+        translation = translation_of(function, function, rules)
+    except Untranslatable as error:
+        return Report((), str(error))
+    return decide(replace(translation, depends_on_code=None))

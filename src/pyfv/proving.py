@@ -1,0 +1,286 @@
+"""Prove that a function returns the same result as its model."""
+
+import ast
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
+from itertools import zip_longest
+from types import FunctionType
+from typing import Any
+
+import z3
+
+from pyfv.annotations import field_types, function_types, is_record, item_type, signature
+from pyfv.isolation import Untranslatable, find_generated, one_proof
+from pyfv.solve import Check, Problem, Status, problem_of, solve_all
+from pyfv.source import Module, class_node, find, function_node, location, object_of
+from pyfv.translate import (
+    Env,
+    Goal,
+    Loop,
+    Record,
+    Term,
+    Translator,
+    Value,
+    all_texts,
+    fresh,
+)
+
+type Function = Callable[..., Any]
+type Place = tuple[tuple[int, int] | None, str]  # the file and the name of a function
+
+
+@dataclass(frozen=True, slots=True)
+class Translation:
+    """Everything that a verdict needs. It has no object of the project."""
+
+    problems: tuple[Problem, ...] = ()
+    texts: tuple[str, ...] = ()  # the texts that have numbers in the problems
+    untranslatable: str | None = None
+    shared: tuple[str, ...] = ()  # functions that both sides call, so nothing compares them
+    depends_on_code: str | None = None  # why a proof is trivial, if it is
+
+
+@dataclass(frozen=True, slots=True)
+class Report:
+    checks: tuple[Check, ...]
+    untranslatable: str | None = None
+    shared: tuple[str, ...] = ()
+    depends_on_code: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        is_complete = self.untranslatable is None and self.depends_on_code is None
+        # Without any check, nothing was proved.
+        return is_complete and {c.status for c in self.checks} == {Status.PROVED}
+
+    @property
+    def failures(self) -> tuple[Check, ...]:
+        return tuple(c for c in self.checks if c.status is not Status.PROVED)
+
+    def lines(self, name: str) -> list[str]:
+        """Describe the verdict about a case for a person."""
+        if self.untranslatable:
+            return [f"{name}: NOT TRANSLATABLE", f"  {self.untranslatable}"]
+        if self.depends_on_code:
+            return [f"{name}: NOT CHECKED", f"  {self.depends_on_code}, so the proof is trivial"]
+        proved = len(self.checks) - len(self.failures)
+        verdict = "PROVED" if self.ok else "FAILED"
+        found = [f"{name}: {verdict} ({proved}/{len(self.checks)} goals)"]
+        if self.shared:
+            found.append(f"  Not compared, because both sides use it: {', '.join(self.shared)}")
+        first = {(check.name, check.where): check for check in reversed(self.failures)}
+        for check in reversed(first.values()):
+            place = f" [{check.where}]" if check.where else ""
+            answers = ", ".join(f"{solver}: {answer}" for solver, answer in check.answers.items())
+            found.append(f"  {check.status}: {check.name}{place} ({answers})")
+            if check.example:
+                found.append("    " + ", ".join(f"{k}={v}" for k, v in check.example.items()))
+        if any(key.startswith("total ") for c in self.failures for key in c.example):
+            found.append(
+                "  Note: `total` values describe an unfinished loop. "
+                "Real inputs may never reach them."
+            )
+        return found
+
+
+def prove(
+    code: Function, model: Function, rules: Function | None = None, *, timeout_ms: int = 20_000
+) -> Report:
+    """Prove that `code` and `model` agree on every input, and that `rules` hold."""
+    try:
+        with one_proof():  # also during the work of the solvers
+            return decide(translation_of(code, model, rules), timeout_ms)
+    except Untranslatable as error:
+        return Report((), str(error))
+
+
+def decide(translation: Translation, timeout_ms: int = 20_000) -> Report:
+    """Ask the solvers. This does not need the program."""
+    found = translation
+    is_useful = found.untranslatable is None and found.depends_on_code is None
+    problems = found.problems if is_useful else ()
+    checks = solve_all(problems, found.texts, timeout_ms)
+    return Report(tuple(checks), found.untranslatable, found.shared, found.depends_on_code)
+
+
+def translation_of(code: Function, model: Function, rules: Function | None) -> Translation:
+    with one_proof():
+        problems = tuple(problem_of(goal) for goal in goals_for(code, model, rules))
+        by_code, by_model = used_functions(code), used_functions(model)
+        by_rules = used_functions(rules) if rules else {}
+        shared = tuple(sorted(by_code[place] for place in by_code.keys() & by_model.keys()))
+        reasons = [
+            f"{user} {target.__module__}.{target.__name__}"
+            for user, used, target in (
+                ("the model uses", by_model, code),
+                ("a rule uses", by_rules, code),
+                ("the code uses its own model", by_code, model),
+            )
+            if place_of(target) in used
+        ]
+        reason = next(iter(reasons), None)
+        return Translation(problems, all_texts(), shared=shared, depends_on_code=reason)
+
+
+def place_of(function: Function) -> Place:
+    """Return the place of the source. One file can have two names, also in the file system."""
+    path = Module(function.__module__).path
+    file = path.stat() if path else None
+    return (file.st_dev, file.st_ino) if file else None, function.__name__
+
+
+def used_functions(function: Function) -> dict[Place, str]:
+    """Return the function and all functions that it can call, with their names.
+
+    The `assert` of a dataclass can call a function too. So look also at the types.
+    """
+    found: dict[Place, str] = {}
+    seen, new = set[Place](), [function]
+    while new:
+        current = new.pop()
+        module = Module(current.__module__)
+        if (place := place_of(current)) in seen:
+            continue
+        seen.add(place)
+        node: ast.AST
+        if is_record(current):
+            node, types = class_node(current), field_types(current)
+        else:
+            node, types = function_node(current), function_types(current)
+            found[place] = f"{module.name}.{current.__name__}"
+        new += [tp for tp in (item_type(tp) or tp for tp in types.values()) if is_record(tp)]
+        for call in (part for part in ast.walk(node) if isinstance(part, ast.Call)):
+            with suppress(Untranslatable):  # the proof has read each call that can run
+                target = object_of(find(call.func, module))
+                new += [target] if type(target) is FunctionType or is_record(target) else []
+    return found
+
+
+def goals_for(code: Function, model: Function, rules: Function | None) -> list[Goal]:
+    with one_proof():
+        return translate(code, model, rules)
+
+
+def translate(code: Function, model: Function, rules: Function | None) -> list[Goal]:
+    types = function_types(model)
+    for ours, theirs in zip_longest(parameters(code), parameters(model)):
+        if ours != theirs:
+            found = " and ".join(p[0] if p else "nothing" for p in (ours, theirs))
+            reason = f"the first difference is {found}"
+            if ours and theirs and ours[0] == theirs[0]:
+                reason = f"{ours[0]} has another type or another kind"
+            names = f"{code.__name__} and {model.__name__}"
+            raise Untranslatable(f"{names} have different signatures: {reason}")
+    translator = Translator()
+    inputs = {n: fresh(t, n) for n, t in types.items() if n != "return" and not item_type(t)}
+    with translator.given("the inputs", *[(n, types[n], value) for n, value in inputs.items()]):
+        a, b = translator.split_loop(code, inputs), translator.split_loop(model, inputs)
+        if a is None and b is None:
+            expected = translator.call(model, inputs)
+            compare(translator, "result", translator.call(code, inputs), expected)
+            require_rules(translator, rules, expected, inputs)
+        elif a is not None and b is not None:
+            lockstep(translator, a, b, rules, inputs)
+        else:
+            raise Untranslatable("only one of the code and the model has a loop")
+    return translator.goals
+
+
+def parameters(function: Function) -> list[tuple[str, Any, Any]]:
+    """Return the name and the type of each parameter, and how a caller can pass it.
+
+    A caller can use the position, the name, or both. The last item is the result.
+    """
+    kinds = signature(function).parameters
+    types = function_types(function).items()
+    return [(name, tp, kinds[name].kind if name in kinds else None) for name, tp in types]
+
+
+def lockstep(t: Translator, code: Loop, model: Loop, rules: Function | None, inputs: Env) -> None:
+    """Prove equality by induction over the items, with both loops side by side."""
+    if code.iterable != model.iterable:
+        raise Untranslatable("the loops go over different parameters")
+    compare_state(t, "before the loop", code.start, model.start)
+
+    state = {name: like(value, name) for name, value in model.start.items()}
+    # Each constructor call has the rules of its class as goals, so the totals keep the rules.
+    known = [(f"total {n}", v.cls, v) for n, v in state.items() if isinstance(v, Record)]
+    totals = flatten(state)
+    code_state = {name: rebuild(value, name, totals) for name, value in code.start.items()}
+
+    # The space makes the name different from every parameter. Equal names are one variable.
+    item = fresh(model.item_type, "loop item")
+    with t.given("the loop", *known, ("loop item", model.item_type, item)):
+        compare_state(t, "each item", code.step(code_state, item), model.step(state, item))
+    with t.given("the loop totals", *known):
+        expected = model.finish(state)
+        compare(t, "result", code.finish(code_state), expected)
+        require_rules(t, rules, expected, inputs)
+
+
+def require_rules(t: Translator, rules: Function | None, result: Value, inputs: Env) -> None:
+    if rules is None:
+        return
+    names = list(signature(rules).parameters)
+    if not names:
+        raise Untranslatable(f"{rules.__name__} needs a parameter for the result")
+    first, *others = names
+    if unknown := [name for name in others if name not in inputs]:
+        raise Untranslatable(f"{rules.__name__}: unknown parameters {', '.join(unknown)}")
+    values = {first: result, **{name: inputs[name] for name in others}}
+    where = location(function_node(rules), Module(rules.__module__))
+    claim = t.checked_call(rules, values, where, rules.__name__)
+    if isinstance(claim, Record) or not z3.is_bool(claim):
+        raise Untranslatable(f"{rules.__name__} must return a bool")
+    t.require("model rules", rules.__name__, claim)
+
+
+def like(value: Value, name: str) -> Value:
+    """Create an unknown value with the same type as a loop total."""
+    if isinstance(value, Record):
+        return fresh(value.cls, f"total {name}")
+    return z3.Const(f"total {name}", value.sort())
+
+
+def flatten(state: Env) -> dict[str, Term]:
+    """Name each loop total, with the fields of a dataclass as separate totals."""
+    flat: dict[str, Term] = {}
+    for name, value in state.items():
+        parts = value.fields if isinstance(value, Record) else {name: value}
+        for key, part in parts.items():
+            if key in flat or isinstance(part, Record):
+                raise Untranslatable(f"loop total {key} is nested or used twice")
+            flat[key] = part
+    return flat
+
+
+def rebuild(value: Value, name: str, totals: dict[str, Term]) -> Value:
+    names = list(value.fields) if isinstance(value, Record) else [name]
+    if missing := [n for n in names if n not in totals]:
+        raise Untranslatable(f"the model has no loop total named {', '.join(missing)}")
+    if isinstance(value, Record):
+        return Record(value.cls, {n: totals[n] for n in names})
+    return totals[name]
+
+
+def compare_state(t: Translator, name: str, code: Env, model: Env) -> None:
+    a, b = flatten(code), flatten(model)
+    if a.keys() != b.keys():
+        names = ", ".join(sorted(a.keys() ^ b.keys()))
+        raise Untranslatable(f"the loop totals differ between the code and the model: {names}")
+    for key in b:
+        compare(t, f"{name}: {key}", a[key], b[key])
+
+
+def compare(t: Translator, name: str, code: Value, model: Value) -> None:
+    if isinstance(code, Record) and isinstance(model, Record) and code.cls is model.cls:
+        for key in model.fields:
+            compare(t, f"{name}.{key}", code.fields[key], model.fields[key])
+    elif isinstance(code, Record) or isinstance(model, Record) or code.sort() != model.sort():
+        raise Untranslatable(f"{name}: the code and the model have different types")
+    else:
+        t.require(f"{name} equals the model", "", code == model)
+
+
+find_generated()

@@ -76,22 +76,72 @@ py-fv compares your files with the last common commit of `HEAD` and `origin/main
 The **specification** of a case has these parts:
 
 - The registration in `pyproject.toml`.
-- The files of the model and the rules.
-- All project files that these files import. This includes the shared types, because a proof assumes them.
+- Each file of the git repository that py-fv reads for the model and the rules. This includes the shared types, because a proof assumes them.
 
-Comments and formatting are not a change.
+Comments and formatting are not a change. An `import` that the model does not use is not a part of the specification.
 
 | Message | Meaning | Approval necessary |
 | --- | --- | --- |
 | `MODEL UNCHANGED` | The proof uses the same model as the base version. | No |
 | `NEW CASE` | The base version does not have this case. Review the model. | No |
-| `MODEL CHANGED` | The specification is different. | Yes |
+| `MODEL CHANGED` | The specification is different. The message names the files. A file can also have the same content in another package. Then its relative imports can have another meaning. | Yes |
 | `CASE REMOVED` | py-fv no longer checks this function. | Yes |
 | `SPECIFICATION CHANGED` | The TLA+ files, the registration or the Python models of a system are different. | Yes |
 | `SYSTEM REMOVED` | py-fv no longer checks this system. | Yes |
-| `MODEL DEPENDS ON THE CODE` | The model imports the production code. The proof has no value. | Yes. Correct the model. |
+| `PROJECT REMOVED` | Another project of the repository no longer registers a case or a system. Perhaps its cases moved to your project. Then they look new here. Compare the old and the new models. | Yes |
+| `CHANGED IN ANOTHER PROJECT` | Your project has a new case or system. At the same time, another project removed one, or registered it in a different way. Compare the old and the new models. | Yes |
+| `PROJECT NOT COMPARED` | The base registration of another project is not correct, and this registration changed. So its old cases are not known. | Yes |
+| `MODEL NOT COMPARED` | The base version does not run here, for example because the change removes a package or a git submodule. So its meaning is not known. | Yes |
+| `MODEL NOT COMPARED`, with the path of an installed package | Python uses the model or the rules from this package, and not from the repository. So git does not show a change of them. | Yes. Put the model into the repository, or install it as editable. |
+| `MODEL DEPENDS ON THE CODE` | The model uses the file of the production function. So a change of the code can also change the model. | Yes. Correct the model. |
 
-For a changed model, py-fv also checks the new code against the old model. If they do not agree, the message shows values that cause a difference.
+### Shared code in a monorepo
+
+A model can use code outside the project folder, for example with `PYTHONPATH`, a symbolic link or an editable package. py-fv compares these files too.
+
+For the base version, py-fv makes a temporary checkout with `git worktree`, and it removes this checkout at the end. The base version uses the same folders in it, with its own files and links. It also gets the submodules, if they are available. Files that are not in git, such as a virtual environment or a generated file, come from the new version. If the model itself uses such a file, py-fv always reports `MODEL CHANGED`.
+
+If an environment variable contains the path of a file in git, for example `PWD` or `APP_CONFIG`, the base version gets the path of its own file.
+
+> **Limit:** git does not contain the environment of a CI job. So the base version runs with the environment of the new version. py-fv does not notice if a pull request changes this environment, and the model then uses another file. Code owners must review the files that make the environment:
+>
+> - the workflow files, for example with a new value of `PYTHONPATH`
+> - the lock file, and the build settings of a package that is installed as editable, for example the folder of its source code in `pyproject.toml`
+> - a build step that writes a file outside git, if the program uses this file to choose another module
+> - files that Python loads at its start, such as `sitecustomize.py` and `.pth` files
+
+If py-fv cannot do the check, the exit code is 2:
+
+| Message | Correction |
+| --- | --- |
+| `HEAD and REF have 2 common versions` | This occurs after a hotfix that is in both branches. git cannot say in which version your work started. Merge REF into your branch. |
+| `the history is not complete` | The clone is not deep enough. Use `fetch-depth: 0`, or `HEAD^1` on the merge commit of a pull request. |
+| `this is a sparse checkout` | Some files are not on the disk, so another project could lose a case unnoticed. Use a complete checkout. |
+| `X is a submodule of Y` | The base version belongs to the outer repository. Check the submodule in its own clone. |
+| `X.tla does not exist` | The specification of a registered system is not here. Perhaps its submodule is missing. |
+| `the package X is installed as a copy` | Install the package as editable. With uv, use a workspace, or add `editable = true` to the source. |
+| `X is not in this git repository` | Move the file into the repository. If it is a package, you can also install it from a lock file. |
+| `The code and the model must be independent` | The model or a rule uses the production function, or this function uses the model. Write both independently. Otherwise the proof is trivial. |
+| `the program stops its process` | The import of the project ends Python, for example with `os._exit`. Remove this from the import. |
+| `Python imports X from Y, and not from Z` | Another package has the same name as a folder of your project. Rename the folder, or add `__init__.py` to it. This rule is also for the helpers and types of a model. |
+| `py-fv cannot read X` | The model or one of its types is outside the supported subset. For example, a limit comes from a data file or from an environment variable. Write the limit in the Python file. |
+
+If the folder of the shared code moves, py-fv reports `MODEL CHANGED`.
+
+The model can use types and functions of an installed package. py-fv reports `MODEL CHANGED` if the new version selects another installed file for them, for example with a change of `sys.path`. Both versions use the installed packages of the present CI job. So py-fv does not notice a new version of a package. The lock file shows this change, so code owners must review it. The model, the rules and the production function themselves must be files of the repository. If Python loads the production function from an installed package, the verdict is `NOT TRANSLATABLE`, because the package can be an old copy. The verdict is the same if the code or the model uses any other file from an installed copy of the project.
+
+### The old model
+
+To compare the versions, py-fv imports both of them, each in a process of its own. So the top-level code of the base version runs too.
+
+For a changed model, py-fv also checks the new code with the old files of the specification:
+
+| Message | Meaning |
+| --- | --- |
+| `The new code agrees with the old specification` | The change of the model did not change the results. |
+| `The new code agrees with the old specification, if it uses the old version of X` | The code also uses the file X, and this file changed. This is not a proof about the exact new code. |
+| `The new code does not agree with the old specification` | The message shows values that cause a difference. |
+| `The old specification contains X, the file of the code` | This check is not possible, because it would use the old code. |
 
 ## Exit codes
 
@@ -99,7 +149,7 @@ For a changed model, py-fv also checks the new code against the old model. If th
 | --- | --- |
 | 0 | py-fv proved all goals, and no approval is necessary. |
 | 1 | py-fv did not prove a goal. |
-| 2 | The check cannot run. |
+| 2 | The check cannot run, or it checked nothing. |
 | 3 | A person must approve a changed specification. |
 
 ## Set up GitHub Actions
