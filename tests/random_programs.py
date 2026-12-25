@@ -103,6 +103,24 @@ class Programs:
         lines.append(f"    return {self.result(names)}")
         return "\n".join(lines) + "\n"
 
+    def exact(self) -> str:
+        """Write a function with only numbers and a `bool`, and with each kind of parameter."""
+        self.helpers = ["h0"]
+        types = ["int", "int", "Nat", "Small"]
+        a, b, c = names = self.different(3)
+        x, y, z, other, returns = self.random.choices(types, k=5)
+        test = self.pick("flag", "not flag", f"flag and {self.truth(names, 1)}")
+        lines = [
+            "from typing import Annotated\nfrom annotated_types import Ge, Lt\n",
+            "type Nat = Annotated[int, Ge(0)]\ntype Small = Annotated[int, Ge(-3), Lt(4)]\n",
+            f"def h0(a: {other}) -> {self.pick('int', returns)}:",
+            f"    return {self.number(['a'], 1)}\n",
+            f"def f({a}: {x}, /, {b}: {y}, *, flag: bool, {c}: {z}) -> int:",
+            f"    if {test}:\n        return {self.result(names)}",
+            f"    return {self.result(names)}",
+        ]
+        return "\n".join(lines) + "\n"
+
     def loop(self) -> str:
         r = self.random
         other, each, count, box = self.different(4)
@@ -203,7 +221,15 @@ def change(function: ast.FunctionDef, seed: int) -> None:
 
 def pair(seed: int) -> str:
     """Return a module with two similar functions: `model` and `code`."""
-    source = Programs(seed).module()
+    return with_two_versions(Programs(seed).module(), seed)
+
+
+def exact_pair(seed: int) -> str:
+    """Return the same for a function with only numbers and a `bool`."""
+    return with_two_versions(Programs(seed).exact(), seed)
+
+
+def with_two_versions(source: str, seed: int) -> str:
     tree = ast.parse(source)
     for name in ("model", "code"):
         function = ast.parse(source).body[-1]

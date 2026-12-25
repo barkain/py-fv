@@ -386,7 +386,8 @@
         "status",
         "answers",
         "display_values",
-        "is_inside_loop"
+        "is_inside_loop",
+        "witness"
       ],
       "properties": {
         "name": {
@@ -442,6 +443,110 @@
         "is_inside_loop": {
           "description": "True if the goal is about one step of a loop, or about the end of it. Such a goal starts from any loop totals and any loop item. So its values are not a complete input, and real inputs perhaps never reach them.",
           "type": "boolean"
+        },
+        "witness": {
+          "description": "The input for which the goal fails, for a program. It is null if no solver refuted the goal.",
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/witness"
+            }
+          ]
+        }
+      }
+    },
+    "witness": {
+      "description": "What py-fv knows about an input for which the goal fails. py-fv did not run the functions with it.",
+      "type": "object",
+      "required": [
+        "status",
+        "reason",
+        "arguments"
+      ],
+      "properties": {
+        "status": {
+          "description": "`candidate`: a complete and exact input. `intermediate`: the goal starts in the middle of a loop. `incomplete`: a parameter has no exact value. `unavailable`: there are no usable values.",
+          "enum": [
+            "candidate",
+            "intermediate",
+            "incomplete",
+            "unavailable"
+          ]
+        },
+        "reason": {
+          "description": "Why there is no candidate, or null.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "arguments": {
+          "description": "All arguments in the order of the parameters. The list is empty if the status is not `candidate`, and also if the function has no parameters.",
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "name",
+                  "kind",
+                  "type",
+                  "value"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "description": "How a caller passes the argument.",
+                    "enum": [
+                      "positional_only",
+                      "positional_or_keyword",
+                      "keyword_only"
+                    ]
+                  },
+                  "type": {
+                    "const": "int"
+                  },
+                  "value": {
+                    "description": "A decimal number as text, because some JSON readers round a long number.",
+                    "type": "string",
+                    "pattern": "^(0|-?[1-9][0-9]{0,639})$"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "name",
+                  "kind",
+                  "type",
+                  "value"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "description": "How a caller passes the argument.",
+                    "enum": [
+                      "positional_only",
+                      "positional_or_keyword",
+                      "keyword_only"
+                    ]
+                  },
+                  "type": {
+                    "const": "bool"
+                  },
+                  "value": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            ]
+          }
         }
       }
     },

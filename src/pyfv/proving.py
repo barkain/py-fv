@@ -6,11 +6,18 @@ from contextlib import suppress
 from dataclasses import dataclass
 from itertools import zip_longest
 from types import FunctionType
-from typing import Any
+from typing import Annotated, Any, get_args, get_origin
 
 import z3
 
-from pyfv.annotations import field_types, function_types, is_record, item_type, signature
+from pyfv.annotations import (
+    LIMITS,
+    field_types,
+    function_types,
+    is_record,
+    item_type,
+    signature,
+)
 from pyfv.isolation import Untranslatable, find_generated, one_proof
 from pyfv.solve import Check, Problem, Status, problem_of, solve_all
 from pyfv.source import Module, class_node, find, function_node, location, object_of
@@ -24,7 +31,9 @@ from pyfv.translate import (
     Value,
     all_texts,
     fresh,
+    symbol_of,
 )
+from pyfv.witness import Parameter, is_short
 
 type Function = Callable[..., Any]
 type Place = tuple[tuple[int, int] | None, str]  # the file and the name of a function
@@ -39,6 +48,7 @@ class Translation:
     untranslatable: str | None = None
     shared: tuple[str, ...] = ()  # functions that both sides call, so nothing compares them
     depends_on_code: str | None = None  # why a proof is trivial, if it is
+    parameters: tuple[Parameter, ...] | None = None  # to give a refuted goal an exact input
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +134,7 @@ def decide(translation: Translation, timeout_ms: int = 20_000) -> Report:
     found = translation
     is_useful = found.untranslatable is None and found.depends_on_code is None
     problems = found.problems if is_useful else ()
-    checks = solve_all(problems, found.texts, timeout_ms)
+    checks = solve_all(problems, found.texts, timeout_ms, found.parameters)
     return Report(tuple(checks), found.untranslatable, found.shared, found.depends_on_code)
 
 
@@ -144,7 +154,13 @@ def translation_of(code: Function, model: Function, rules: Function | None) -> T
             if place_of(target) in used
         ]
         reason = next(iter(reasons), None)
-        return Translation(problems, all_texts(), shared=shared, depends_on_code=reason)
+        return Translation(
+            problems,
+            all_texts(),
+            shared=shared,
+            depends_on_code=reason,
+            parameters=parameters_of(model),
+        )
 
 
 def place_of(function: Function) -> Place:
@@ -220,6 +236,24 @@ def parameters(function: Function) -> list[tuple[str, Any, Any]]:
     kinds = signature(function).parameters
     types = function_types(function).items()
     return [(name, tp, kinds[name].kind if name in kinds else None) for name, tp in types]
+
+
+def parameters_of(function: Function) -> tuple[Parameter, ...]:
+    """Describe the parameters for another process."""
+    return tuple(
+        Parameter(name, symbol_of(name), kind.name.lower(), *exact_type(tp))
+        for name, tp, kind in parameters(function)
+        if kind is not None
+    )
+
+
+def exact_type(tp: Any) -> tuple[str | None, tuple[tuple[str, int], ...]]:
+    """Return the name of a type and its limits. The name is None without exact values."""
+    base, *found = get_args(tp) if get_origin(tp) is Annotated else (tp,)
+    limits = tuple((LIMITS[type(x)], getattr(x, LIMITS[type(x)])) for x in found)
+    if base is int and all(is_short(number) for _, number in limits):
+        return "int", limits
+    return ("bool", ()) if base is bool and not limits else (None, ())
 
 
 def lockstep(t: Translator, code: Loop, model: Loop, rules: Function | None, inputs: Env) -> None:

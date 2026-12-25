@@ -36,6 +36,7 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 | --- | --- |
 | Is the code proved? | `methods.prove.summary` is `PROVED`. |
 | Which goal failed? | The entries of `methods.prove.goals` with a `status` other than `proved`. The text form shows equal failures only one time, but this list contains all of them. |
+| For which input did the goal fail? | `witness` of this goal. See [The witness of a failed goal](#the-witness-of-a-failed-goal). |
 | Did TLC check the system? | `methods.tlc.summary` is `CHECKED`. `SKIPPED` means that `--tla` is missing. |
 | Did a check not run? | The summary is `NOT RUN`. |
 | Did the specification change? | `comparison.status` is `changed`. |
@@ -51,6 +52,33 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 | `investigate` | A check failed. |
 | `review` | A person must approve a changed specification. |
 | `hold` | The check could not run completely. |
+
+## The witness of a failed goal
+
+`witness` is `null` if no solver refuted the goal. Otherwise it says what py-fv knows about an input for which the goal fails:
+
+| `status` | Meaning | `arguments` |
+| --- | --- | --- |
+| `candidate` | A complete input. Each value has the correct type, and is inside the limits of the model. | All arguments |
+| `intermediate` | The goal starts in the middle of a loop, from any totals and any item. Perhaps no input reaches them. | Empty |
+| `incomplete` | A parameter has no exact value. py-fv has exact values only for `int` and `bool`, and only for numbers with up to 640 digits. | Empty |
+| `unavailable` | There are no usable values. For example, only cvc5 refuted the goal. | Empty |
+
+`reason` explains each status except `candidate`. For the billing example, the arguments are:
+
+```json
+[
+  {"name": "price", "kind": "positional_or_keyword", "type": "int", "value": "2"},
+  {"name": "paid", "kind": "positional_or_keyword", "type": "int", "value": "1"}
+]
+```
+
+- **A number is a text**, because some JSON readers round a long number. A `bool` is `true` or `false`.
+- **py-fv calculates the goal again** with exactly these arguments, and it must fail. If it does not, the status is `unavailable`.
+- **An argument can be missing in `display_values`.** z3 gives no value for a parameter that does not change this failure. The witness then contains `0` or `false` for it. The calculation includes this value too.
+- **Nobody ran the functions.** So a candidate does not confirm a difference, and it never changes the result of the proof.
+- **The results can also be equal.** Some goals are not about the result. For example, the code can give a helper function a number outside of its type.
+- **Check the arguments before you use them.** `arguments_from` in [`witness.py`](../src/pyfv/witness.py) does this. It needs the parameters of the approved model, and rejects each other name, type, order or form.
 
 ## Issues
 
@@ -71,7 +99,8 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 
 - **The report is not a permission to merge.** A program can write any JSON file. A CI system must run py-fv itself, and decide with its own rules. [GATE.md](GATE.md) describes strict rules for this, but the command does not use them yet.
 - **The report does not name the checked commit.** `head` and `dirty` are always `null`. The runner knows them, and must add them.
-- **`display_values` are texts for a person.** They are not Python code, so do not evaluate them. If `is_inside_loop` is `true`, the goal starts from any loop totals and any loop item. Then the values are not a complete input, and perhaps no input reaches them. z3 can also give no values, and then the object is empty.
+- **`display_values` are texts for a person.** They are not Python code, so do not evaluate them. They can also be incomplete or empty. A program must use `witness`.
+- **`witness` supports only `int` and `bool` now.** A parameter with a `Literal`, a dataclass or a tuple gives `incomplete`.
 - **`old_model.agrees` is `null` in many cases.** It is `false` only if a goal about the results is refuted outside a loop. It is also `null` if the check used an old file for the new code. `message` and `prove` contain the details.
 - **Another run can show other values** for the same failure.
 - **`where` contains only the name of a file**, and not its folder.

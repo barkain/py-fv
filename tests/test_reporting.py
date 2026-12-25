@@ -5,7 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import replace as replace_in
 from pathlib import Path
@@ -21,6 +21,7 @@ from pyfv.proving import Report
 from pyfv.reporting import LONGEST, MOST, Compared, Issue, Options, Run, Subject, as_json
 from pyfv.solve import Answer, Check, Status
 from pyfv.tla import Result
+from pyfv.witness import Witness, WitnessStatus
 
 DOCS = Path(__file__).parent.parent / "docs"
 SCHEMA = json.loads((DOCS / "report.schema.json").read_text())
@@ -73,7 +74,23 @@ def report_of(project: Path, *options: str) -> Json:
     VALIDATOR.validate(report)
     assert report["exit_code"] == run.returncode == text.returncode
     assert run.stderr == text.stderr
+    for goal in goals_in(report):
+        witness = goal["witness"]
+        assert (witness is not None) is ("refuted" in goal["answers"].values())
+        if witness:
+            is_candidate = witness["status"] == "candidate"
+            assert (witness["reason"] is None) is is_candidate
+            assert is_candidate or not witness["arguments"]
+            assert (witness["status"] == "intermediate") is goal["is_inside_loop"]
     return report
+
+
+def goals_in(part: Any) -> Iterator[Json]:
+    """Return each goal of a report, also from the proof against the old model."""
+    if isinstance(part, dict):
+        yield from part.get("goals", [])
+    for item in part.values() if isinstance(part, dict) else part if isinstance(part, list) else []:
+        yield from goals_in(item)
 
 
 def replace(file: str, old: str, new: str) -> Edit:
@@ -524,6 +541,11 @@ def test_long_and_strange_texts() -> None:
     assert found["details"][0] == f"{'a' * LONGEST}… (5 more characters)"
     assert (len(found["details"]), found["omitted_details"]) == (MOST, 2)
     assert (case["name"], case["methods"]["prove"]["reason"]) == (strange, strange)
+    witness = Witness(WitnessStatus.INCOMPLETE, long)
+    refuted = replace_in(goal(Status.REFUTED, Answer.REFUTED, Answer.REFUTED), witness=witness)
+    run = Run(Options("."), [Subject("c", CASE, Report((refuted,)))], is_planned=True)
+    [shown] = goals_in(json_of(run))
+    assert shown["witness"]["reason"] == found["details"][0]
 
 
 # --- The documents ---------------------------------------------------------------------------
@@ -570,9 +592,10 @@ def test_the_examples_in_the_documents(
         report["run"]["versions"] = report["comparison"] and dict.fromkeys(["commit"])
         if report["comparison"]:
             report["comparison"]["commit"] = None
-        for subject in report["subjects"]:
-            for found in subject["methods"].get("prove", {}).get("goals", []):
-                found["display_values"] = sorted(found["display_values"])
+        for found in goals_in(report):
+            found["display_values"] = sorted(found["display_values"])
+            for argument in (found["witness"] or {}).get("arguments", []):
+                argument["value"] = None
         return report
 
     if edit:

@@ -15,7 +15,7 @@ A trusted program collects the facts. A change must not be able to edit this pro
 | `integrity` | `valid`, or `partial`, `incomplete` or `stale`. A stale report describes another version. |
 | `comparison` | The specification against the approved one: `unchanged`, `changed`, `weakened`, `bootstrap` (the first version) or `unavailable`. A new case is a change. |
 | `approval` | `owner` approves exactly this change. `reduction` also accepts that a check becomes weaker. `none`, `label` and `stale` approve nothing. |
-| `replay` | `confirmed` only if each difference has an input that gives the same difference again, for this version and this specification. One refuted goal without an input is enough for `unavailable`. The other values are `none`, `unstable` and `contradicts_proof`. |
+| `replay` | `confirmed` only if each difference has an input that gives the same difference again, for this version and this specification. One refuted goal without an input is enough for `unavailable`. Only a [witness](REPORT.md#the-witness-of-a-failed-goal) with the status `candidate` contains an input. The other values are `none`, `unstable` and `contradicts_proof`. |
 
 Each method has its own outcomes:
 

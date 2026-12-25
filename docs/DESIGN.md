@@ -156,6 +156,8 @@ There is no option to accept only one solver. Code outside the subset never reac
 
 A refuted goal inside a loop needs care. Its example starts from arbitrary totals, and real inputs might never reach them. Then the model needs one more `assert` about its totals.
 
+For a program, py-fv also gives the values of a refuted goal in an exact form, the [witness](REPORT.md#the-witness-of-a-failed-goal). It is a candidate only if it is a complete input for the types of the model, and if the goal fails when z3 calculates it with these values.
+
 ## 5. The supported subset
 
 | Area | Supported | Rejected |
@@ -349,6 +351,7 @@ The checker imports the modules that it checks, so their top-level code runs. Wi
 | D11 | The process that imports the project only translates. | Code of the project could otherwise change the verdict or its output. The cost is one more start of Python for each run. |
 | D12 | The text and the JSON report come from the same objects. | Nobody has to read a verdict from printed text. Text of the project could look like a verdict. |
 | D13 | The decision about a merge is a [pure function](GATE.md), separate from the checks. | Its rules can then be tested without a project or a solver. An approval is a fact for the decision, and never changes a result. |
+| D14 | An exact input is separate from the text for a person, and py-fv calculates the goal again with it. | A program must never read a printed value as code. The source of a value is then not important: z3 gives no value for a parameter that does not change the failure. |
 
 D1 to D3 replace the design of draft v0.2, which used annotations in the code and specs in the language of each prover.
 

@@ -39,6 +39,7 @@ from pyfv.solve import Problem
 from pyfv.source import Module, load
 from pyfv.tla import Operators, operators_of
 from pyfv.translate import fresh, rules_of
+from pyfv.witness import Parameter
 
 type Cases = dict[str, Case]
 type Systems = dict[str, System]
@@ -109,10 +110,20 @@ def run(tree: Tree, cases: Cases, systems: Systems, *, compare: bool, show: bool
     if not isinstance(described, str):
         described = {name: read_specification(item) for name, item in described.items()}
     return Answer(
-        {name: Translation(**with_problems(item)) for name, item in content["cases"].items()},
+        {name: read_translation(item) for name, item in content["cases"].items()},
         {name: Operators(**with_problems(item)) for name, item in content["systems"].items()},
         described,
     )
+
+
+def read_translation(content: dict[str, Any]) -> Translation:
+    parameters = content["parameters"]
+    if parameters is not None:
+        parameters = tuple(
+            Parameter(**{**item, "limits": tuple(tuple(limit) for limit in item["limits"])})
+            for item in parameters
+        )
+    return Translation(**{**with_problems(content), "parameters": parameters})
 
 
 def with_problems(content: dict[str, Any]) -> dict[str, Any]:
