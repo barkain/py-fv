@@ -246,6 +246,8 @@ If the code and the model call the same function, the result names it. The proof
 
 Exit code 0 means that all cases are `PROVED`. With `--tla`, all systems must also be `CHECKED`. If py-fv checked nothing, the exit code is 2.
 
+A program can read the same results as JSON with `--format json`. The [report guide](docs/REPORT.md) describes the format.
+
 ## Why you can trust a result
 
 - **Two solvers.** [z3](https://github.com/Z3Prover/z3) and [cvc5](https://cvc5.github.io/) are different programs. py-fv accepts a goal only if both prove it.

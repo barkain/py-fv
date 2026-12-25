@@ -1,0 +1,272 @@
+"""The result of a run: text for a person, and JSON for a program.
+
+`checker` puts each result into a `Run`. Both forms come from these objects, so nothing reads the
+text again. `docs/REPORT.md` describes the JSON form.
+"""
+
+import json
+import platform
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field
+from importlib import metadata
+from typing import Any
+
+from pyfv.base import Comparison, OldModel
+from pyfv.config import Case, System
+from pyfv.proving import Report
+from pyfv.tla import TOOLS_VERSION, Result
+
+SCHEMA_VERSION = 1  # a change that is not only an addition needs a new number
+LONGEST = 10_000  # the characters of one text, because a project can make a text very long
+MOST = 1_000  # the lines of one list of texts
+
+
+# --- The result ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Options:
+    """What the user asked for."""
+
+    project: str
+    only: str | None = None
+    tla: bool = False
+    base: str | None = None
+    accepts_changes: bool = False
+
+
+@dataclass(slots=True)
+class Subject:
+    """A registered case or system that the user selected."""
+
+    name: str
+    registered: Case | System
+    result: Report | Result | None = None  # None if no check ran
+    is_skipped: bool = False  # a system without `--tla`
+
+    @property
+    def kind(self) -> str:
+        return "case" if isinstance(self.registered, Case) else "system"
+
+
+@dataclass(frozen=True, slots=True)
+class Issue:
+    """The reason why a part of the check is not available. The exit code is then 2."""
+
+    code: str
+    message: str
+    subjects: tuple[Subject, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Compared:
+    commit: str
+    items: tuple[Comparison, ...]
+
+    @property
+    def needs_approval(self) -> bool:
+        return any(item.needs_approval for item in self.items)
+
+
+@dataclass(slots=True)
+class Run:
+    options: Options
+    subjects: list[Subject] = field(default_factory=list)
+    is_planned: bool = False  # all selected subjects are in the list
+    is_partial: bool = False  # the run leaves out a registered subject
+    compared: Compared | None = None
+    issues: list[Issue] = field(default_factory=list)
+
+    @property
+    def is_complete(self) -> bool:
+        """Return True if each planned part has a result. The result can be a failure."""
+        has_results = all(subject.result or subject.is_skipped for subject in self.subjects)
+        has_comparison = self.options.base is None or self.compared is not None
+        return self.is_planned and has_results and has_comparison
+
+    @property
+    def exit_code(self) -> int:
+        results = [subject.result for subject in self.subjects if subject.result]
+        needs_approval = self.compared is not None and self.compared.needs_approval
+        if self.issues or not self.is_complete:
+            return 2
+        if not all(result.ok for result in results):
+            return 1
+        if needs_approval and not self.options.accepts_changes:
+            return 3
+        return 0 if results else 2
+
+    @property
+    def next_action(self) -> str:
+        """Suggest a step. This is never a permission to merge."""
+        if self.exit_code == 2:
+            return "hold"
+        if self.exit_code == 1:
+            return "investigate"
+        if self.compared and self.compared.needs_approval:  # also if an option accepts it
+            return "review"
+        return "run_full" if self.is_partial or self.compared is None else "none"
+
+
+# --- Text ------------------------------------------------------------------------------------
+
+
+def lines_of(subject: Subject) -> list[str]:
+    name, result = subject.name, subject.result
+    if subject.is_skipped:
+        return [f"{name}: NOT CHECKED (use --tla)"]
+    if isinstance(result, Report):
+        return result.lines(name)
+    return [f"{name}: {result.summary}", *indented(result.details)] if result else []
+
+
+def lines_of_comparison(ref: str, compared: Compared) -> list[str]:
+    lines = [f"\nSpecification compared with {ref} ({compared.commit[:7]}):"]
+    for item in compared.items:
+        lines += [f"{item.name}: {item.summary}", *indented(item.lines())]
+    if compared.needs_approval:
+        lines.append("\nA person must approve the changes to the specification.")
+    return lines
+
+
+def indented(lines: Iterable[str]) -> list[str]:
+    return [f"  {line}" for line in lines]
+
+
+# --- JSON ------------------------------------------------------------------------------------
+
+
+def as_json(run: Run) -> str:
+    """Return one JSON object. It is only ASCII, so each terminal and each pipe can carry it."""
+    options = run.options
+    content = {
+        "schema_version": SCHEMA_VERSION,
+        "scope": "partial" if run.is_partial or not run.is_planned else "local",
+        "complete": run.is_complete,
+        "run": {
+            "versions": versions(),
+            "project": options.project,
+            "options": {
+                "only": options.only,
+                "tla": options.tla,
+                "base": options.base,
+                "accept_model_changes": options.accepts_changes,
+            },
+            # py-fv does not know them. A trusted runner must add them itself.
+            "head": None,
+            "dirty": None,
+        },
+        "subjects": [subject_as_json(subject, options.project) for subject in run.subjects],
+        "comparison": comparison_as_json(run),
+        "issues": [
+            {
+                "code": issue.code,
+                "message": short(issue.message),
+                "subjects": [{"kind": s.kind, "name": s.name} for s in issue.subjects],
+            }
+            for issue in run.issues
+        ],
+        "next_action": run.next_action,
+        "exit_code": run.exit_code,
+    }
+    return json.dumps(content, indent=2)
+
+
+def versions() -> dict[str, str | None]:
+    found: dict[str, str | None] = {"python": platform.python_version(), "tlc": TOOLS_VERSION}
+    for name, package in (("pyfv", "py-fv"), ("z3", "z3-solver"), ("cvc5", "cvc5")):
+        try:
+            found[name] = metadata.version(package)
+        except metadata.PackageNotFoundError:  # for example, it is only in PYTHONPATH
+            found[name] = None
+    return found
+
+
+def subject_as_json(subject: Subject, project: str) -> dict[str, Any]:
+    method = "prove" if subject.kind == "case" else "tlc"
+    result: dict[str, Any] = {"summary": "SKIPPED" if subject.is_skipped else "NOT RUN"}
+    if isinstance(subject.result, Report):
+        result = report_as_json(subject.result)
+    elif subject.result:
+        result = result_as_json(subject.result)
+    return {
+        "project": project,
+        "kind": subject.kind,
+        "name": subject.name,
+        "references": asdict(subject.registered),
+        "required": [method],
+        "methods": {method: result},
+    }
+
+
+def report_as_json(report: Report) -> dict[str, Any]:
+    reason = report.reason
+    return {
+        "summary": report.verdict,
+        "reason": short(reason) if reason else None,
+        "goal_count": len(report.checks),
+        "goals": [
+            {
+                "name": check.name,
+                "where": check.where or None,
+                "status": check.status,
+                "answers": dict(check.answers),
+                "display_values": {name: short(text) for name, text in check.example.items()},
+                "is_inside_loop": check.is_inside_loop,
+            }
+            for check in report.checks
+        ],
+        "not_compared": list(report.shared),
+    }
+
+
+def result_as_json(result: Result) -> dict[str, Any]:
+    return {
+        "summary": "CHECKED" if result.ok else result.summary,
+        "states": result.states,
+        "checks_deadlock": result.checks_deadlock,
+        **texts(result.details),
+    }
+
+
+def comparison_as_json(run: Run) -> dict[str, Any] | None:
+    if run.options.base is None:
+        return None
+    if run.compared is None:
+        return {"status": "unavailable", "commit": None, "needs_approval": None, "items": []}
+    is_same = all(item.summary.is_unchanged for item in run.compared.items)
+    return {
+        "status": "unchanged" if is_same else "changed",
+        "commit": run.compared.commit,
+        "needs_approval": run.compared.needs_approval,
+        "items": [
+            {
+                "kind": item.kind,
+                "name": item.name,
+                "summary": item.summary,
+                "needs_approval": item.needs_approval,
+                **texts(item.details),
+                "old_model": item.old_model and old_model_as_json(item.old_model),
+            }
+            for item in run.compared.items
+        ],
+    }
+
+
+def old_model_as_json(old: OldModel) -> dict[str, Any]:
+    return {
+        "agrees": old.report.ok if old.report else None,
+        "message": short(old.message),
+        "old_files": list(old.files),
+        "prove": report_as_json(old.report) if old.report else None,
+    }
+
+
+def texts(lines: tuple[str, ...]) -> dict[str, Any]:
+    left_out = max(0, len(lines) - MOST)
+    return {"details": [short(line) for line in lines[:MOST]], "omitted_details": left_out}
+
+
+def short(text: str) -> str:
+    more = len(text) - LONGEST
+    return text if more <= 0 else f"{text[:LONGEST]}… ({more} more characters)"

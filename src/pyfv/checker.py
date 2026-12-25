@@ -7,61 +7,131 @@ the folders of the project, and a worker translates the project.
 import argparse
 import signal
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from subprocess import SubprocessError
 
 from pyfv.base import BaseError, compare_with_base, in_repository
-from pyfv.config import ProgramError, read_cases, read_systems
+from pyfv.config import Case, ProgramError, System, read_cases, read_systems
 from pyfv.git import GitError
 from pyfv.proving import decide
+from pyfv.reporting import (
+    Compared,
+    Issue,
+    Options,
+    Run,
+    Subject,
+    as_json,
+    lines_of,
+    lines_of_comparison,
+)
 from pyfv.snapshot import Tree
-from pyfv.tla import ToolsError, check_system
-from pyfv.worker import Answer, Described, Systems, run
+from pyfv.tla import Operators, ToolsError, check_system
+from pyfv.worker import Answer, run
 
 EXIT_CODES = (
     "Exit codes: 0 = all goals proved, 1 = a goal is not proved, 2 = the check cannot run, "
     "3 = a person must approve a changed specification."
 )
 
+type Show = Callable[[list[str]], None]
 
-def show_verdicts(project: Path, answer: Answer, systems: Systems, *, tla: bool) -> bool:
-    """Print the verdict of each case and system. Return True if all of them passed."""
-    passed, trivial, errors = True, [], []
-    for name, translation in answer.cases.items():
-        report = decide(translation)
-        print(*report.lines(name), sep="\n", flush=True)
-        passed &= report.ok
-        trivial += [name] if report.depends_on_code else []
-    for name, system in systems.items():
-        if not tla:
-            print(f"{name}: NOT CHECKED (use --tla)")
-            continue
+
+class Stop(Exception):
+    """The check cannot continue. The run keeps all results up to this point."""
+
+    def __init__(self, *issues: Issue) -> None:
+        super().__init__(*(issue.message for issue in issues))
+        self.issues = issues
+
+
+def check(found: Run, search_path: list[str], options_of_python: list[str], show: Show) -> None:
+    """Fill the run, and show each result as soon as it is available."""
+    options = found.options
+    project = Path(options.project).absolute()
+    select(found, project)
+    cases = {s.name: s.registered for s in found.subjects if isinstance(s.registered, Case)}
+    systems = {s.name: s.registered for s in found.subjects if isinstance(s.registered, System)}
+    start = (tuple([str(project), *search_path]), Path.cwd(), tuple(options_of_python))
+    tree = Tree(project, project, frozenset(), *start)
+    has_base = options.base is not None
+    try:
+        tree = in_repository(tree) if has_base else tree
+        used = systems if options.tla else {}
+        answer = run(tree, cases, used, compare=has_base, show=True)
+        check_subjects(found, project, answer, show)
+    except (GitError, OSError) as error:
+        code = "base_unavailable" if has_base else "program_error"
+        raise Stop(Issue(code, f"Cannot compare with {options.base}: {error}")) from error
+    except ProgramError as error:
+        raise Stop(Issue("program_error", str(error))) from error
+    if options.base is not None:
         try:
-            result = check_system(project, system, answer.systems[name])
-        except (ToolsError, OSError, ValueError, SubprocessError) as error:
-            errors.append(f"Cannot check {name}: {error}")
-            continue
-        print(f"{name}: {result.summary}", *(f"  {line}" for line in result.details), sep="\n")
-        passed &= result.ok
+            if isinstance(answer.described, str):
+                raise BaseError(answer.described)
+            commit, items = compare_with_base(tree, options.base, answer.described)
+        except (BaseError, GitError, ProgramError, RuntimeError) as error:
+            message = f"Cannot compare with {options.base}: {error}"
+            raise Stop(Issue("base_unavailable", message)) from error
+        found.compared = Compared(commit, tuple(items))
+        show(lines_of_comparison(options.base, found.compared))
+    needs_approval = found.exit_code == 3
+    if not needs_approval and not any(subject.result for subject in found.subjects):
+        raise Stop(Issue("nothing_checked", "Nothing was checked"))
+
+
+def select(found: Run, project: Path) -> None:
+    """Add all selected cases and systems to the run, before any check."""
+    options = found.options
+    if not project.is_dir():
+        raise Stop(Issue("project_not_found", f"{options.project} is not a folder"))
+    try:
+        cases, systems = read_cases(project), read_systems(project)
+    except ProgramError as error:
+        raise Stop(Issue("invalid_registration", str(error))) from error
+    subjects = [Subject(name, case) for name, case in cases.items()]
+    subjects += [
+        Subject(name, system, is_skipped=not options.tla) for name, system in systems.items()
+    ]
+    found.subjects = [s for s in subjects if options.only in (None, s.name)]
+    if not found.subjects and (options.only is not None or options.base is None):
+        raise Stop(Issue("no_match", "No matching cases or systems in [tool.pyfv]"))
+    is_selected = len(found.subjects) < len(subjects)
+    found.is_partial = is_selected or any(subject.is_skipped for subject in subjects)
+    found.is_planned = True
+
+
+def check_subjects(found: Run, project: Path, answer: Answer, show: Show) -> None:
+    trivial, issues = [], []
+    for subject in found.subjects:
+        if isinstance(subject.registered, Case):
+            report = subject.result = decide(answer.cases[subject.name])
+            trivial += [subject] if report.depends_on_code else []
+        elif not subject.is_skipped:
+            operators = answer.systems[subject.name]
+            issues += check_one_system(subject, subject.registered, project, operators)
+        show(lines_of(subject))
     if trivial:
-        names = ", ".join(trivial)
-        errors.append(f"The code and the model must be independent: {names}")
-    if errors:
-        raise ProgramError("\n".join(errors))
-    return passed
+        names = ", ".join(subject.name for subject in trivial)
+        message = f"The code and the model must be independent: {names}"
+        issues.append(Issue("not_independent", message, tuple(trivial)))
+    if issues:
+        raise Stop(*issues)
 
 
-def show_comparison(tree: Tree, ref: str, described: Described | str) -> bool:
-    """Print the comparison with the base version. Return True if nothing needs approval."""
-    if isinstance(described, str):
-        raise BaseError(described)
-    commit, comparisons = compare_with_base(tree, ref, described)
-    print(f"\nSpecification compared with {ref} ({commit[:7]}):")
-    for item in comparisons:
-        print(f"{item.case}: {item.summary}")
-        for line in item.details:
-            print(f"  {line}")
-    return not any(item.needs_approval for item in comparisons)
+def check_one_system(
+    subject: Subject, system: System, project: Path, operators: Operators
+) -> list[Issue]:
+    try:
+        subject.result = check_system(project, system, operators)
+    except (ToolsError, OSError, ValueError, SubprocessError) as error:
+        return [Issue("tool_error", f"Cannot check {subject.name}: {error}", (subject,))]
+    return []
+
+
+def show_text(lines: list[str]) -> None:
+    if lines:
+        print(*lines, sep="\n", flush=True)
 
 
 def main(argv: list[str], search_path: list[str], options_of_python: list[str]) -> int:
@@ -78,51 +148,28 @@ def main(argv: list[str], search_path: list[str], options_of_python: list[str]) 
         action="store_true",
         help="show model changes, but do not fail. Use it only after a review",
     )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="the form of the results on the standard output",
+    )
     options = parser.parse_args(argv)
-    project: Path = options.project.absolute()
-    if not project.is_dir():
-        print(f"{options.project} is not a folder", file=sys.stderr)
-        return 2
+    found = Run(
+        Options(
+            project=str(options.project),
+            only=options.only,
+            tla=options.tla,
+            base=options.base,
+            accepts_changes=options.accept_model_changes,
+        )
+    )
+    is_text = options.format == "text"
     try:
-        cases, systems = read_cases(project), read_systems(project)
-    except ProgramError as error:
-        print(error, file=sys.stderr)
-        return 2
-    if options.only is not None:
-        cases = {name: case for name, case in cases.items() if name == options.only}
-        systems = {name: item for name, item in systems.items() if name == options.only}
-    if not cases and not systems and (options.only is not None or options.base is None):
-        print("No matching cases or systems in [tool.pyfv]", file=sys.stderr)
-        return 2
-    has_base = options.base is not None
-    search_path = [str(project), *search_path]
-    start = (tuple(search_path), Path.cwd(), tuple(options_of_python))
-    tree = Tree(project, project, frozenset(), *start)
-    try:
-        tree = in_repository(tree) if has_base else tree
-        answer = run(tree, cases, systems if options.tla else {}, compare=has_base, show=True)
-        passed = show_verdicts(project, answer, systems, tla=options.tla)
-    except (GitError, OSError) as error:
-        print(f"Cannot compare with {options.base}: {error}", file=sys.stderr)
-        return 2
-    except ProgramError as error:
-        print(error, file=sys.stderr)
-        return 2
-    accepted = True
-    if has_base:
-        try:
-            accepted = show_comparison(tree, options.base, answer.described)
-        except (BaseError, GitError, ProgramError, RuntimeError) as error:
-            print(f"Cannot compare with {options.base}: {error}", file=sys.stderr)
-            return 2
-        if not accepted:
-            print("\nA person must approve the changes to the specification.")
-        accepted |= options.accept_model_changes
-    if not passed:
-        return 1
-    if not accepted:
-        return 3
-    if not cases and not (systems and options.tla):
-        print("Nothing was checked", file=sys.stderr)
-        return 2
-    return 0
+        check(found, search_path, options_of_python, show_text if is_text else lambda _: None)
+    except Stop as stop:
+        found.issues += stop.issues
+        print(*(issue.message for issue in stop.issues), sep="\n", file=sys.stderr)
+    if not is_text:
+        print(as_json(found), flush=True)
+    return found.exit_code

@@ -39,7 +39,8 @@ from pyfv.translate import (
     text_of,
 )
 
-TOOLS_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+TOOLS_VERSION = "1.7.4"
+TOOLS_URL = f"https://github.com/tlaplus/tlaplus/releases/download/v{TOOLS_VERSION}/tla2tools.jar"
 TOOLS_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TIMEOUT_S = 600
 GOAL_TIMEOUT_MS = 20_000
@@ -112,6 +113,8 @@ class Result:
     ok: bool
     summary: str
     details: tuple[str, ...] = ()
+    states: int | None = None  # only for a complete search without errors
+    checks_deadlock: bool | None = None
 
 
 # --- Python model to TLA+ --------------------------------------------------------------------
@@ -604,7 +607,8 @@ def check_system(project: Path, system: System, operators: Operators) -> Result:
         if file.suffix == ".tla" and file.stem.lower() in special:
             return failed(f"{file.name} has the name of a module of TLC")
         if not is_translated(file):
-            return failed(f"{file.name}: this is not the translation from PlusCal of TLA+ 1.7.4")
+            expected = f"the translation from PlusCal of TLA+ {TOOLS_VERSION}"
+            return failed(f"{file.name}: this is not {expected}")
 
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         folder = Path(directory)
@@ -653,7 +657,9 @@ def read_output(code: int, output: str, *, checks_deadlock: bool = True) -> Resu
         if states[-1] == "0":
             return failed("no state was found, so nothing was checked")
         note = "" if checks_deadlock else ", without a deadlock check"
-        return Result(True, f"CHECKED (all {states[-1]} states{note})")
+        number = int(states[-1].replace(",", ""))
+        summary = f"CHECKED (all {states[-1]} states{note})"
+        return Result(True, summary, states=number, checks_deadlock=checks_deadlock)
     if mistakes := messages(output, MISTAKES):
         return Result(False, "FAILED", ("Error: TLC cannot read the specification:", *mistakes))
     text = output[output.find("Error:") :] if "Error:" in output else "no result"

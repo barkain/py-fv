@@ -227,7 +227,7 @@ pyfv ─▶ checker ─▶ worker: imports the project, translates it ─▶ goa
 ```
 
 - **The command `pyfv`** only starts the checker, in the isolated mode of Python (`python -I`). This mode ignores the current folder and `PYTHONPATH`. So a file of the project with the name of a library, such as `tomllib.py`, cannot take the place of this library. The command itself uses only modules that are a part of the interpreter.
-- **The checker** reads the registration and starts the workers. It runs both solvers and TLC, compares the versions, and prints the results.
+- **The checker** reads the registration and starts the workers. It runs both solvers and TLC, compares the versions, and prints the results as text or as [JSON](REPORT.md).
 - **A worker** imports one version, translates its cases, and describes the files of the specification. Each worker starts with the same folder, environment and search path, so one version cannot change the other one. It writes its answer to a file as its last step.
 - The checker accepts only a complete answer. It ignores the exit code of the worker. If the project stops the worker, the exit code of `pyfv` is 2.
 - An error in one case does not change the verdicts of the other cases.
@@ -347,6 +347,7 @@ The checker imports the modules that it checks, so their top-level code runs. Wi
 | D9 | TLC runs only with `--tla`. | TLC needs Java. Without the option, the output says `NOT CHECKED`. |
 | D10 | py-fv compares the source of each function with the code that Python compiled. | A proof about source text is worthless if Python runs something else. |
 | D11 | The process that imports the project only translates. | Code of the project could otherwise change the verdict or its output. The cost is one more start of Python for each run. |
+| D12 | The text and the JSON report come from the same objects. | Nobody has to read a verdict from printed text. Text of the project could look like a verdict. |
 
 D1 to D3 replace the design of draft v0.2, which used annotations in the code and specs in the language of each prover.
 

@@ -36,6 +36,11 @@ class Check:
     answers: dict[str, Answer]
     example: dict[str, str]  # values that break the claim
 
+    @property
+    def is_inside_loop(self) -> bool:
+        """Return True if the example describes an unfinished loop, and not only the inputs."""
+        return any(name.startswith("total ") for name in self.example)
+
 
 # The solvers look for values that break the claim, so "unsat" means proved.
 ANSWERS = {"unsat": Answer.PROVED, "sat": Answer.REFUTED}

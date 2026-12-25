@@ -152,6 +152,8 @@ For a changed model, py-fv also checks the new code with the old files of the sp
 | 2 | The check cannot run, or it checked nothing. |
 | 3 | A person must approve a changed specification. |
 
+The option `--format json` prints the same results for a program. It does not change the exit code. The [report guide](REPORT.md) describes the format.
+
 ## Set up GitHub Actions
 
 This repository uses the same steps in [`prove.yml`](../.github/workflows/prove.yml).

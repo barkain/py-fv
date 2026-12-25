@@ -58,15 +58,27 @@ class Report:
     def failures(self) -> tuple[Check, ...]:
         return tuple(c for c in self.checks if c.status is not Status.PROVED)
 
+    @property
+    def verdict(self) -> str:
+        if self.untranslatable:
+            return "NOT TRANSLATABLE"
+        if self.depends_on_code:
+            return "NOT CHECKED"
+        return "PROVED" if self.ok else "FAILED"
+
+    @property
+    def reason(self) -> str | None:
+        """Return the reason why there are no goals."""
+        if self.untranslatable:
+            return self.untranslatable
+        return f"{self.depends_on_code}, so the proof is trivial" if self.depends_on_code else None
+
     def lines(self, name: str) -> list[str]:
         """Describe the verdict about a case for a person."""
-        if self.untranslatable:
-            return [f"{name}: NOT TRANSLATABLE", f"  {self.untranslatable}"]
-        if self.depends_on_code:
-            return [f"{name}: NOT CHECKED", f"  {self.depends_on_code}, so the proof is trivial"]
+        if self.reason:
+            return [f"{name}: {self.verdict}", f"  {self.reason}"]
         proved = len(self.checks) - len(self.failures)
-        verdict = "PROVED" if self.ok else "FAILED"
-        found = [f"{name}: {verdict} ({proved}/{len(self.checks)} goals)"]
+        found = [f"{name}: {self.verdict} ({proved}/{len(self.checks)} goals)"]
         if self.shared:
             found.append(f"  Not compared, because both sides use it: {', '.join(self.shared)}")
         first = {(check.name, check.where): check for check in reversed(self.failures)}
@@ -76,7 +88,7 @@ class Report:
             found.append(f"  {check.status}: {check.name}{place} ({answers})")
             if check.example:
                 found.append("    " + ", ".join(f"{k}={v}" for k, v in check.example.items()))
-        if any(key.startswith("total ") for c in self.failures for key in c.example):
+        if any(check.is_inside_loop for check in self.failures):
             found.append(
                 "  Note: `total` values describe an unfinished loop. "
                 "Real inputs may never reach them."

@@ -318,7 +318,7 @@ def test_the_checked_formulas_must_use_the_python_model(
 def test_comments_in_the_settings(tmp_path: Path, make_module: MakeModule) -> None:
     settings = START + "INVARIANT \\* first\r\n  Known \\* second\r\n"
     result = check_rows(tmp_path, make_module, settings)
-    assert result == Result(True, "CHECKED (all 3 states)")
+    assert result == Result(True, "CHECKED (all 3 states)", states=3, checks_deadlock=True)
 
 
 COUNTER = r"""---- MODULE Counter ----
@@ -442,7 +442,7 @@ def test_other_operators_of_tlc_are_allowed(tmp_path: Path, make_module: MakeMod
         /\\ SortSeq(<<2, 1>>, LAMBDA a, b : a < b) = <<1, 2>> /\\ BagIn(1, SetToBag({1})) /\\"""
     rows = rows.replace("Known ==", more)
     result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", rows)
-    assert result == Result(True, "CHECKED (all 3 states)")
+    assert result == Result(True, "CHECKED (all 3 states)", states=3, checks_deadlock=True)
 
 
 INNER = """---- MODULE Inner ----
@@ -735,7 +735,8 @@ def test_the_values_of_constants(tmp_path: Path, make_module: MakeModule) -> Non
     rows = rows.replace("Known ==", "Known == A = 3 /\\ {} \\in B /\\ C /\\")
     settings = START + constants + "INVARIANT Known\n"
     result = check_rows(tmp_path, make_module, settings, rows)
-    assert result == Result(True, "CHECKED (all 3 states, without a deadlock check)")
+    assert result.summary == "CHECKED (all 3 states, without a deadlock check)"
+    assert (result.ok, result.states, result.checks_deadlock) == (True, 3, False)
 
 
 def test_the_error_of_tlc_is_shown(tmp_path: Path, make_module: MakeModule) -> None:
@@ -963,7 +964,7 @@ def test_an_operator_without_parameters(tmp_path: Path, make_module: MakeModule)
     (tmp_path / "Rows.cfg").write_text(START + "INVARIANT Known\n")
     limit = make_module("def limit() -> int:\n    return 4\n").limit
     result = check_model(tmp_path, System("Rows.tla", {"Valid": "target"}), lambda _: limit)
-    assert result == Result(True, "CHECKED (all 4 states)")
+    assert result == Result(True, "CHECKED (all 4 states)", states=4, checks_deadlock=True)
 
 
 def test_a_parameter_with_the_name_none(make_module: MakeModule) -> None:
