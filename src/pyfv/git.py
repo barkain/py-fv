@@ -11,7 +11,8 @@ from pathlib import Path
 LOCAL = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR"}
 LOCAL |= {"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"}
 
-SETTINGS = ("-c", f"core.hooksPath={os.devnull}", "-c", "submodule.recurse=false")
+SETTINGS = ["-c", f"core.hooksPath={os.devnull}", "-c", "submodule.recurse=false"]
+SETTINGS += ["-c", "core.sparseCheckout=false"]  # the base version needs all files
 SUBMODULE = "160000"
 
 
@@ -38,6 +39,40 @@ def git(directory: Path, *arguments: str) -> str:
 def files(directory: Path, *arguments: str) -> frozenset[str]:
     """Return the output of a git command that lists files with the option `-z`."""
     return frozenset(filter(None, git(directory, *arguments, "-z").split("\0")))
+
+
+def common_version(directory: Path, ref: str) -> str:
+    """Return the version in which the work on HEAD started. Reject a wrong or ambiguous one."""
+    found = git(directory, "merge-base", "--all", ref, "HEAD").split()
+    if len(found) > 1:
+        raise GitError(
+            f"HEAD and {ref} have {len(found)} common versions, for example after a hotfix that is "
+            f"in both. Merge {ref} into this branch first"
+        )
+    is_shallow = git(directory, "rev-parse", "--is-shallow-repository").strip() == "true"
+    if is_shallow and found[0] != git(directory, "rev-parse", f"{ref}^{{commit}}").strip():
+        raise GitError(
+            "the history is not complete, so the common version can be a wrong one. Use "
+            "`git fetch --unshallow`"
+        )
+    return found[0]
+
+
+def reason_against(root: Path) -> str | None:
+    """Return the reason if this folder does not show the complete version."""
+    if outer := git(root, "rev-parse", "--show-superproject-working-tree").strip():
+        return (
+            f"{root} is a submodule of {outer}. The versions of a pull request belong to {outer}. "
+            "Use a clone of the submodule to check its own versions"
+        )
+    # `S` means that git does not expect the file on the disk.
+    skipped = (line[2:] for line in files(root, "ls-files", "-v") if line[0] in "Ss")
+    if missing := sorted(name for name in skipped if not os.path.lexists(root / name)):
+        return (
+            f"this is a sparse checkout. It does not contain {missing[0]}, for example. Use "
+            "`git sparse-checkout disable`"
+        )
+    return None
 
 
 @contextmanager

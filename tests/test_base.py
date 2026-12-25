@@ -409,10 +409,11 @@ def test_an_installed_specification_is_not_compared(
     project.git("commit", "-qm", "install")
     monkeypatch.setenv("PYTHONPATH", str(site))
     code, output = project.check(base="HEAD")
-    assert "billing: PROVED" in output
     if name == "shop":  # only the code and a type
-        assert (code, "billing: MODEL UNCHANGED" in output) == (0, True), output
+        assert "billing: NOT TRANSLATABLE\n  shop.billing:charge comes from an installed" in output
+        assert (code, "billing: MODEL UNCHANGED" in output) == (1, True), output
         return
+    assert "billing: PROVED" in output
     assert code == 3, output
     assert "billing: MODEL NOT COMPARED" in output
     assert "queue: SPECIFICATION NOT COMPARED" in output

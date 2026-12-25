@@ -122,12 +122,15 @@ from pathlib import Path
 from typing import Any
 from pyfv import config, isolation, source, tla, worker
 from pyfv.proving import decide
+from pyfv.snapshot import Tree
 
 isolation.guard = nullcontext
 project = Path(sys.argv[1])
 sys.path.insert(0, str(project))
 cases, systems = config.read_cases(project), config.read_systems(project)
 config.import_program(project, cases, systems)
+tree = Tree(project, project, frozenset(), tuple(sys.path), project)
+worker.reject_copies(tree, [], [])  # after a proof, it reads the installed packages
 modules, events = set(sys.modules), sys.monitoring.events
 
 def start(code, *_):
@@ -138,7 +141,7 @@ def start(code, *_):
 sys.monitoring.use_tool_id(4, "monitor")
 sys.monitoring.register_callback(4, events.PY_START, start)
 sys.monitoring.set_events(4, events.PY_START)
-print(all(decide(worker.translate_case(case)).ok for case in cases.values()))
+print(all(decide(worker.translate_case(tree, case)).ok for case in cases.values()))
 for system in systems.values():
     operators = {name: source.load(text) for name, text in system.operators.items()}
     print(len(tla.generate("M", operators).text) > 0)

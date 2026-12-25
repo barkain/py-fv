@@ -235,8 +235,9 @@ pyfv ─▶ checker ─▶ worker: imports the project, translates it ─▶ goa
 
 `tests/test_process.py` tests these rules. One test looks at the loaded modules of the checker after a run. The other tests contain projects that change their process on purpose.
 
-Two limits stay:
+Three limits stay:
 
+- A proof is about the files that Python loads. py-fv rejects a production function from an installed package. It also rejects each file from an installed copy of the project. But the code can use functions of another installed package, and its version belongs to the environment.
 - Python itself can load files before py-fv starts, for example `sitecustomize.py` and the `.pth` files of installed packages. These files belong to the environment.
 - The Python function `prove` has no other process, because its caller has already imported the program. In CI, use the command.
 
@@ -257,7 +258,7 @@ There are two situations:
 
 A changed specification always needs approval, even if the new code agrees with the old specification. The reason is that this second proof can use the old types and helpers in the new code. Then it is not a proof about the exact new code, and the message names these files. If the old specification contains the file of the code itself, the checker makes no statement. It would compare the old code.
 
-Section 5.1 explains why this list of files is complete. A program can change where Python searches for a module. So a worker imports each version (section 5.3), and does the same work for both. The base version is a real checkout, made with `git worktree`. So the checker also notices a new file that hides an old one, a link to another folder, a changed submodule, and a change of `sys.path`.
+Section 5.1 explains why this list of files is complete. A program can change where Python searches for a module. So a worker imports each version (section 5.3), and does the same work for both. The base version is a real checkout, made with `git worktree`. It is the version in which the work on the branch started. If git finds more than one such version, or if the clone does not have the complete history, the check stops. So the checker also notices a new file that hides an old one, a link to another folder, a changed submodule, and a change of `sys.path`.
 
 The checker cannot see one thing: git does not contain the environment of the CI job. Both versions run with the present environment, for example with the same `PYTHONPATH`. The [CI guide](CI.md) explains this limit.
 
@@ -287,14 +288,14 @@ A run without errors is not enough for the verdict `CHECKED`. py-fv also require
 - The `.cfg` file has an invariant or a property.
 - py-fv can read the complete `.cfg` file. It accepts sections with names, `Name = value`, `Name <- Operator` and `\*` comments.
 - Each input of a generated operator is valid for its Python type. For any other input, the operator has no value, and TLC stops with an error.
-- The checked formulas use every generated operator. py-fv follows the definitions from the names in the `.cfg` file. It uses the parsed specification from SANY, the parser of TLC. Each `INSTANCE` of a module has its own values for the constants of this module, so py-fv follows each instance separately. The specification must load the module with `EXTENDS`. py-fv does not prove that TLC reaches each use.
+- The checked formulas use every generated operator. py-fv follows the definitions from the names in the `.cfg` file. It uses the parsed specification from SANY, the parser of TLC. Each `INSTANCE` of a module has its own values for the constants of this module, so py-fv follows each instance separately. An argument counts only if the called operator uses it. The specification must load the module with `EXTENDS`. py-fv does not prove that TLC reaches each use.
 - TLC looks at all states. The `.cfg` file has no `CONSTRAINT`, `ACTION_CONSTRAINT`, `SYMMETRY` or `VIEW`, because an error can stay in a state that TLC then leaves out. Write a limit in the specification, for example in the next-state action. Then it is a visible part of the system.
 - The `.cfg` file gives values only to a declared `CONSTANT`. TLC can also replace a definition, for example an invariant or `Nat`.
 - In `Name <- Operator`, the specification contains the operator, and its value cannot change between states. No module of TLC has another operator with this name, because TLC would use that one.
 - A text in the `.cfg` file has no `\`. TLC reads such a text in another way than in the specification.
 - Each `INVARIANT` depends on the state, and each `PROPERTY` is a temporal formula. Without this, TLC checks only the first state, or nothing.
-- TLC gives no warning. For example, it warns if the subscript of `[][Next]_vars` does not contain all variables. TLA+ then permits steps that TLC does not look at. It also warns if a PlusCal algorithm changed after its translation.
-- Each translation of PlusCal has a checksum. Without it, TLC cannot see that the algorithm changed.
+- TLC gives no warning. For example, it warns if the subscript of `[][Next]_vars` does not contain all variables. TLA+ then permits steps that TLC does not look at.
+- Each PlusCal algorithm has its present translation. TLC reads only the translation. It compares a checksum, but not for a module that is used with `INSTANCE`, and not for the word `fair`. So py-fv translates a copy again, and compares the two. The options of the translation must be in the file, for example `PlusCal options (-termination)`.
 - The checked formulas use only operators of TLC that always have the same meaning. For example, `TLCGet`, `TLCSet` and `RandomElement` can stop the search or make it random.
 - No file has the name of a standard module, such as `Integers.tla`. TLC uses its own program for these names.
 - TLC finds at least one state.
@@ -303,12 +304,13 @@ TLC gets exactly the words that py-fv read from the `.cfg` file, without the com
 
 With `CHECK_DEADLOCK FALSE`, the output says `without a deadlock check`.
 
-Four gaps stay open:
+Five gaps stay open:
 
 1. TLC examines a fixed size, for example three workers. This is not a proof for all sizes.
 2. Nobody proves that the database and the SQL behave as the specification says.
 3. TLC remembers a state as a number with 64 bits. Two states can have the same number, and TLC then looks at only one of them. This is very improbable for a small system.
 4. If `CHOOSE` or `CASE` has more than one possible value, TLA+ does not say which one it is. TLC always takes the same one, and does not look at the others.
+5. TLC does not check an `ASSUME` of a module that is used only with `INSTANCE`.
 
 ## 7. What happens to unit tests
 

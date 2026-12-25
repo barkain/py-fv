@@ -11,13 +11,17 @@ imports each version in a process of its own, and then it looks at the loaded mo
 import ast
 import hashlib
 import json
+import os
+import re
 import sys
 import sysconfig
+import tomllib
 from collections.abc import Iterable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib import metadata
-from importlib.machinery import BuiltinImporter, FrozenImporter, ModuleSpec
+from importlib.machinery import BuiltinImporter, FrozenImporter, ModuleSpec, PathFinder
 from importlib.util import spec_from_file_location
 from pathlib import Path
 from types import ModuleType
@@ -44,6 +48,10 @@ type Snapshot = dict[str, File]  # module or file -> file
 MISSING = "this version does not have the file"
 
 STANDARD = {Path(sysconfig.get_path(name)).resolve() for name in ("stdlib", "platstdlib")}
+
+
+# An absolute path in a longer text, such as an option.
+PATH = re.compile(r"(?<![\w.~/-])/[^\s,;'\"]+")
 
 
 # --- Versions of the repository --------------------------------------------------------------
@@ -85,6 +93,26 @@ class Tree:
             return None
         is_part = is_in_git(inside, self.new.tracked) or is_in_git(inside, self.tracked)
         return self.root / inside if is_part else None
+
+    def environment(self, variables: dict[str, str]) -> dict[str, str]:
+        """Return the environment variables for this version.
+
+        A program can find its files with an absolute path, for example in `PWD`. In a copy, such
+        a path must lead to the copy.
+        """
+        if self.new is None:
+            return variables
+        return {
+            name: os.pathsep.join(map(self.moved_text, value.split(os.pathsep)))
+            for name, value in variables.items()
+        }
+
+    def moved_text(self, text: str) -> str:
+        """Replace the paths of the new version in a text."""
+        path = f"/{text.lstrip('/')}" if text.startswith("/") else text
+        if os.path.isabs(path) and (place := self.twin(Path(path))):
+            return text.removesuffix(path) + str(place)
+        return PATH.sub(lambda found: str(self.twin(Path(found[0])) or found[0]), text)
 
 
 def path_in(root: Path, path: Path) -> Path | None:
@@ -131,19 +159,25 @@ class CopyFinder:
     def find_spec(
         self, name: str, path: Sequence[str] | None = None, target: ModuleType | None = None
     ) -> ModuleSpec | None:
+        if self.hook is PathFinder:  # the copy can have files that the new version does not have
+            path = [self.place(folder) for folder in (sys.path if path is None else path)]
         spec: ModuleSpec | None = self.hook.find_spec(name, path, target)
         if spec is None:
             return None
         places = spec.submodule_search_locations
         if places is not None:
-            moved = [str(self.copy.twin(Path(place)) or place) for place in places]
-            places = places if moved == list(places) else moved
+            moved = [self.place(folder) for folder in places]
+            is_in_copy = any(Path(folder).is_relative_to(self.copy.root) for folder in moved)
+            places = moved if is_in_copy else places
         file = self.copy.twin(Path(spec.origin)) if spec.origin else None
         if file is None:
             spec.submodule_search_locations = places
             return spec
         found = spec_from_file_location(name, file, submodule_search_locations=places)
         return found if file.exists() else None
+
+    def place(self, folder: str) -> str:
+        return str(self.copy.twin(Path(folder)) or folder)
 
 
 def enter(tree: Tree) -> None:
@@ -179,6 +213,8 @@ def file_of(tree: Tree, name: str) -> File | None:
         return None
     path, package = repository_file(tree, name, module.path), package_of(module)
     if path is None:
+        if own := hidden_file(tree, name):
+            raise RuntimeError(f"Python imports {name} from {module.path}, and not from {own}")
         # The code of a project can choose between two installed files, for example in `sys.path`.
         path = module.path.resolve()
         digest = fingerprint(path.read_bytes(), is_python=False)
@@ -186,6 +222,17 @@ def file_of(tree: Tree, name: str) -> File | None:
     is_own = path.is_relative_to(tree.root)
     digest = fingerprint(path.read_bytes(), is_python=True) if is_own else MISSING
     return File(shown(tree, path), digest, package)
+
+
+def hidden_file(tree: Tree, module: str) -> Path | None:
+    """Return a file in git for a module that Python loads from an installed package."""
+    for folder in {str(tree.project): None, **dict.fromkeys(tree.search_path)}:
+        for end in (".py", "/__init__.py"):
+            file = Path(folder, f"{module.replace('.', '/')}{end}")
+            inside = path_in(tree.root, file) if file.is_file() else None
+            if inside and is_in_git(inside, tree.tracked):
+                return file
+    return None
 
 
 def shown(tree: Tree, path: Path) -> str:
@@ -203,7 +250,8 @@ def repository_file(tree: Tree, module: str, file: Path) -> Path | None:
     a file, because a pull request must be able to correct this. A person reviews that change.
     """
     path = file.resolve()
-    package = installed_copies((tree.new or tree).root).get(path)
+    checked = tree.new or tree
+    package = installed_copies(checked.root, checked.tracked).get(path)
     if path.is_relative_to(tree.root) and not package:
         inside = path.relative_to(tree.root)
         ignored = is_installed(path, inside) and inside.as_posix() not in tree.tracked
@@ -217,20 +265,53 @@ def repository_file(tree: Tree, module: str, file: Path) -> Path | None:
     raise RuntimeError(f"{module} is not in this git repository: {path}")
 
 
+def installed_file(module: str) -> Path | None:
+    """Return the file of a module if it is in a folder for installed packages."""
+    path = Module(module).path
+    path = path.resolve() if path else None  # an editable package can be a link
+    return path if path and is_installed(path, path) else None
+
+
 def is_installed(path: Path, folders: Path) -> bool:
     is_package = not {"site-packages", "dist-packages"}.isdisjoint(folders.parts)
     return is_package or any(path.is_relative_to(folder) for folder in STANDARD)
 
 
 @cache
-def installed_copies(repository: Path) -> dict[Path, str]:
-    """Return the files of packages that are copies of a folder in the repository."""
+def installed_copies(repository: Path, tracked: frozenset[str]) -> dict[Path, str]:
+    """Return the files of packages that are copies of a folder in the repository.
+
+    `direct_url.json` tells the folder. But a package from an index does not have this file, so
+    compare the name too. A job can build a package and install it from its own index.
+    """
     files: dict[Path, str] = {}
+    own_names = names_of_packages(repository, tracked)
     for package in metadata.distributions():
         source: dict[str, Any] = json.loads(package.read_text("direct_url.json") or "{}")
         url = urlsplit(source.get("url", ""))
-        is_copy = url.scheme == "file" and not source.get("dir_info", {}).get("editable")
-        if is_copy and Path(url2pathname(url.path)).resolve().is_relative_to(repository):
+        is_editable = source.get("dir_info", {}).get("editable")
+        is_file = url.scheme == "file"
+        is_from_here = is_file and Path(url2pathname(url.path)).resolve().is_relative_to(repository)
+        # Only a real installation has the file `RECORD`. The folder `X.egg-info` is not one.
+        is_unknown = not source and package.read_text("RECORD") is not None
+        has_own_name = is_unknown and normal(str(package.name)) in own_names
+        if (is_from_here and not is_editable) or has_own_name:
             for file in package.files or ():
                 files[Path(str(package.locate_file(file))).resolve()] = package.name
     return files
+
+
+def names_of_packages(repository: Path, tracked: frozenset[str]) -> set[str]:
+    found = set[str]()
+    for name in tracked:
+        file = repository / name
+        if file.name == "pyproject.toml" and file.is_file():
+            with suppress(ValueError):  # not a correct TOML file
+                project = tomllib.loads(file.read_text(errors="replace")).get("project")
+                own = project.get("name") if isinstance(project, dict) else None
+                found |= {normal(own)} if isinstance(own, str) else set()
+    return found
+
+
+def normal(package: str) -> str:
+    return re.sub(r"[-_.]+", "-", package).lower()

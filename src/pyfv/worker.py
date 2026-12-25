@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -24,9 +25,18 @@ from pyfv.config import Case, ProgramError, System, import_program, read_cases, 
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.proving import Translation, goals_for, translation_of
-from pyfv.snapshot import File, Snapshot, Tree, enter, file_of, take
+from pyfv.snapshot import (
+    File,
+    Snapshot,
+    Tree,
+    enter,
+    file_of,
+    installed_copies,
+    installed_file,
+    take,
+)
 from pyfv.solve import Problem
-from pyfv.source import load
+from pyfv.source import Module, load
 from pyfv.tla import Operators, operators_of
 from pyfv.translate import fresh, rules_of
 
@@ -78,7 +88,7 @@ def run(tree: Tree, cases: Cases, systems: Systems, *, compare: bool, show: bool
             result = subprocess.run(
                 command,
                 cwd=tree.folder,
-                env=environment(),
+                env=tree.environment(environment()),
                 stdin=None if show else subprocess.DEVNULL,
                 stdout=streams,
                 stderr=streams,
@@ -146,8 +156,8 @@ def answer_for(tree: Tree, cases: Cases, systems: Systems, compare: bool) -> dic
     import_program(tree.project, *(registered if compare else (cases, systems)))
     if os.getpid() != process:  # `os.fork` made a second process, and nobody reads its answer
         os._exit(1)
-    translations = {name: asdict(translate_case(case)) for name, case in cases.items()}
-    operators = {name: asdict(translate_system(system)) for name, system in systems.items()}
+    translations = {name: asdict(translate_case(tree, case)) for name, case in cases.items()}
+    operators = {name: asdict(translate_system(tree, system)) for name, system in systems.items()}
     described: dict[str, Any] | str = {}
     try:
         described = describe(tree, *registered) if compare else {}
@@ -156,19 +166,42 @@ def answer_for(tree: Tree, cases: Cases, systems: Systems, compare: bool) -> dic
     return {"cases": translations, "systems": operators, "described": described}
 
 
-def translate_case(case: Case) -> Translation:
+def translate_case(tree: Tree, case: Case) -> Translation:
     try:
-        rules = None if case.rules is None else load(case.rules)
-        return translation_of(load(case.code), load(case.model), rules)
+        with one_proof() as proof:
+            rules = None if case.rules is None else load(case.rules)
+            translation = translation_of(load(case.code), load(case.model), rules)
+        reject_copies(tree, [case.code], proof.modules)
+        return translation
     except Exception as error:
         return Translation(untranslatable=reason_for(error))
 
 
-def translate_system(system: System) -> Operators:
+def translate_system(tree: Tree, system: System) -> Operators:
     try:
-        return operators_of(system, load)
+        with one_proof() as proof:
+            operators = operators_of(system, load)
+        reject_copies(tree, system.operators.values(), proof.modules)
+        return operators
     except Exception as error:
         return Operators(untranslatable=reason_for(error))
+
+
+def reject_copies(tree: Tree, functions: Iterable[str], modules: Iterable[str]) -> None:
+    """Stop if Python loads an installed package in place of the code of the project.
+
+    It can be an old version. Then a proof says nothing about the files of the project.
+    """
+    if tree.new:  # the base version uses the same environment as the checked version
+        return
+    for reference in functions:
+        if file := installed_file(module_of(reference)):
+            raise Untranslatable(f"{reference} comes from an installed package: {file}")
+    copies = installed_copies(tree.root, tree.tracked | {"pyproject.toml"})
+    for module in sorted(modules):
+        path = Module(module).path
+        if path and path.resolve() in copies:
+            raise Untranslatable(f"{module} comes from an installed copy of the project: {path}")
 
 
 def reason_for(error: Exception) -> str:

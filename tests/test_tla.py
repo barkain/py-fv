@@ -16,7 +16,16 @@ from models.job import step
 
 from pyfv.config import System, read_systems
 from pyfv.isolation import Untranslatable
-from pyfv.tla import Result, check_system, generate, operators_of, read_output, tlc
+from pyfv.tla import (
+    Result,
+    check_system,
+    generate,
+    is_translated,
+    java,
+    operators_of,
+    read_output,
+    tlc,
+)
 
 
 def load(reference: str) -> Any:
@@ -597,17 +606,95 @@ def test_a_warning_of_tlc_is_an_error(tmp_path: Path, make_module: MakeModule) -
     assert "The EXCEPT was applied to non-existing fields" in result.details[1]
 
 
-def test_an_old_translation_of_plus_cal(tmp_path: Path, make_module: MakeModule) -> None:
+PLUS_CAL = """
+(*
+{} rows {{
+  variable x = 0;
+  {{ A: while (x < {}) {{ x := x + 1 }} }}
+}}
+*)
+"""
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "is_current"),
+    [
+        (("--algorithm", 2), ("--algorithm", 2), True),
+        (("--algorithm", 2), ("--algorithm", 5), False),
+        (("--fair algorithm", 2), ("--algorithm", 2), False),  # TLC gives no warning
+        (None, ("--algorithm", 2), False),
+    ],
+)
+def test_an_old_translation_of_plus_cal(
+    tmp_path: Path, before: Any, after: Any, is_current: bool
+) -> None:
     """TLC reads only the translation, but a person reads the algorithm."""
-    head = "(* --algorithm rows\nbegin\n  Go: skip;\nend algorithm; *)\n{}\n"
-    for line, reason in [
-        ('\\* BEGIN TRANSLATION (chksum(pcal) = "c1" /\\ chksum(tla) = "46")', "TLC gives a"),
-        ("\\* BEGIN TRANSLATION", "translate Rows.tla again"),
-    ]:
-        text = head.format(f"{line}\n\\* END TRANSLATION")
-        rows = ROWS.replace("VARIABLE row", f"VARIABLE row\n{text}")
-        result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", rows)
-        assert result.details[0].startswith(reason), result
+    file, text = tmp_path / "Worker.tla", PLUS_CAL.format(*before or after)
+    file.write_text(f"---- MODULE Worker ----\nEXTENDS Integers\n{text}====\n")
+    if before:
+        command = [*java(tmp_path), "pcal.trans", "-nocfg", file.name]
+        subprocess.run(command, cwd=tmp_path, check=True, capture_output=True)
+        assert "BEGIN TRANSLATION" in file.read_text()
+        file.write_text(file.read_text().replace(text, PLUS_CAL.format(*after)))
+    assert is_translated(file) == is_current
+    if before and is_current:  # the space at the start of a line has a meaning in TLA+
+        file.write_text(file.read_text().replace("\n     /\\", "\n      /\\", 1))
+        assert not is_translated(file)
+
+
+def test_a_system_with_an_old_translation(tmp_path: Path, make_module: MakeModule) -> None:
+    text = f"---- MODULE Worker ----\n{PLUS_CAL.format('--algorithm', 2)}====\n"
+    (tmp_path / "Worker.tla").write_text(text)
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n")
+    reason = "Worker.tla: this is not the translation from PlusCal of TLA+ 1.7.4"
+    assert result.details == (reason,)
+
+
+@pytest.mark.parametrize(
+    ("definition", "formula", "is_used"),
+    [
+        ("Ignore(a, b) == a", "Ignore(row.n < 9, Valid(row))", False),
+        ("Ignore(a, b) == a", "Ignore(Valid(row) \\in BOOLEAN, row.n < 9)", True),
+        ("Ignore(a, b) == a\nBoth(a, b) == Ignore(b, a)", "Both(Valid(row), row.n < 9)", False),
+        (
+            "Ignore(a, b) == a\nBoth(a, b) == Ignore(b, a)",
+            "Both(row.n < 9, Valid(row) \\in BOOLEAN)",
+            True,
+        ),
+        ("Ignore(F(_), r) == r.n < 9", "Ignore(Valid, row)", False),
+        ("Call(F(_), r) == F(r)", "Call(Valid, row) \\in BOOLEAN", True),
+        ("Call(F(_), r) == F(r)", "Call(LAMBDA r: Valid(r), row) \\in BOOLEAN", True),
+        ("L(k) == INSTANCE Limit WITH N <- k", "L(IF Valid(row) THEN 9 ELSE 9)!Free(row.n)", False),
+        ("L(k) == INSTANCE Limit WITH N <- k", "L(IF Valid(row) THEN 9 ELSE 9)!Small(row.n)", True),
+        ("Same(a) == a \\in BOOLEAN", "[r \\in {row} |-> Same(Valid(r))][row]", True),
+        (
+            "RECURSIVE Loop(_, _)\nLoop(k, a) == IF k = 0 THEN a ELSE Loop(k - 1, a)",
+            "Loop(2, Valid(row)) \\in BOOLEAN",
+            True,
+        ),
+    ],
+)
+def test_an_argument_counts_only_if_it_has_an_effect(
+    tmp_path: Path, make_module: MakeModule, definition: str, formula: str, is_used: bool
+) -> None:
+    limit = "---- MODULE Limit ----\nEXTENDS Integers\nCONSTANT N\n{}====\n"
+    (tmp_path / "Limit.tla").write_text(limit.format("Small(n) == n < N\nFree(n) == n < 9\n"))
+    rows = ROWS.replace(": Valid(r)", ": TRUE").replace("NotTwo ==", f"{definition}\nNotTwo ==")
+    rows = rows.replace("Known == row.n < 9", f"Known == {formula}")
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", rows)
+    assert result.ok == is_used, result
+    unused = ("the checked formulas do not use Valid from EXTENDS RowsPython",)
+    assert is_used or result.details == unused
+
+
+def test_an_operator_of_tlc_in_an_ignored_argument(tmp_path: Path, make_module: MakeModule) -> None:
+    """TLC could evaluate the argument, also if it has no effect on the value."""
+    rows = ROWS.replace("EXTENDS Integers", "EXTENDS Integers, TLC")
+    rows = rows.replace("Any(value) == TRUE\n", "")  # TLC has this name too
+    rows = rows.replace("NotTwo ==", "Ignore(a, b) == a\nNotTwo ==")
+    rows = rows.replace("row.n < 9", 'Ignore(row.n < 9, TLCSet("exit", TRUE))')
+    result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", rows)
+    assert result.details == ("with TLCSet from TLC, TLC perhaps does not check all states",)
 
 
 def test_the_message_of_the_parser(tmp_path: Path, make_module: MakeModule) -> None:

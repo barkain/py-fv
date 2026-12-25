@@ -26,7 +26,7 @@ import z3
 
 from pyfv.annotations import field_types, function_types, is_record
 from pyfv.config import System
-from pyfv.isolation import Untranslatable, one_proof
+from pyfv.isolation import Untranslatable, find_generated, one_proof
 from pyfv.solve import Problem, Status, problem_of, solve
 from pyfv.translate import (
     Record,
@@ -366,6 +366,9 @@ def settings_error(settings: Settings, operators: Iterable[str]) -> str | None:
     return None
 
 
+PLUSCAL = re.compile(rb"--(fair\s+)?algorithm|BEGIN TRANSLATION")
+CHECKSUM = re.compile(rb"(BEGIN TRANSLATION)[^\n]*")
+
 # What the names of a module mean in one of its instances: a formula, and the scope around it.
 type Scope = dict[str, tuple[ElementTree.Element, "Scope"]]
 
@@ -381,18 +384,40 @@ class Specification:
 
     entries: dict[str, ElementTree.Element]  # number -> definition
     modules: dict[str, dict[str, str]] = field(default_factory=dict)  # module -> name -> number
+    parameters: dict[str, set[str]] = field(default_factory=dict)  # definition -> used parameters
 
     def text(self, number: str, key: str) -> str:
         return self.entries[number].findtext(key, "")
 
-    def used(self, start: Iterable[str], constants: dict[str, str | None], spec: str) -> set[str]:
-        """Return the numbers of all definitions that these ones use. Do not look into TLC."""
+    def replaced(self, constants: dict[str, str | None], spec: str) -> dict[str, set[str]]:
+        """Return the definitions that the .cfg file gives to the constants."""
         names = self.modules[spec]
-        replaced = {
+        return {
             names[name]: {names[other]} if other in names else set[str]()
             for name, other in constants.items()
             if name in names
         }
+
+    def mentioned(self, start: Iterable[str], replaced: dict[str, set[str]]) -> set[str]:
+        """Return all definitions that TLC could evaluate for these ones.
+
+        Other than `used`, this also contains a part without an effect, such as an argument that
+        the definition ignores. Do not look into the modules of TLC.
+        """
+        found, new = set[str](), set(start)
+        while new:
+            found |= new
+            more = set[str]()
+            for number in new:
+                if number in replaced:
+                    more |= replaced[number]
+                elif self.origin(number) not in standard():
+                    more |= numbers_in(self.entries[number])
+            new = more - found
+        return found
+
+    def used(self, start: Iterable[str], replaced: dict[str, set[str]]) -> set[str]:
+        """Return the definitions that these ones really use. Do not look into TLC."""
         everywhere: Scope = {}
         scopes: dict[tuple[int, int], Scope] = {}
         work, seen = [(number, everywhere) for number in start], set[tuple[str, int]]()
@@ -402,12 +427,49 @@ class Specification:
                 continue
             seen.add((number, id(scope)))
             if number in scope:
-                work += references(*scope[number], scopes)
+                work += self.references(*scope[number], scopes)
             elif number in replaced:
                 work += [(other, everywhere) for other in replaced[number]]
             elif self.origin(number) not in standard():
-                work += references(self.entries[number], scope, scopes)
+                work += self.references(self.entries[number], scope, scopes)
         return {number for number, _ in seen}
+
+    def references(
+        self, element: ElementTree.Element, scope: Scope, scopes: dict[tuple[int, int], Scope]
+    ) -> Iterator[tuple[str, Scope]]:
+        """Return the numbers in a definition, each with the scope that gives its meaning.
+
+        A part counts only where it is used: a local definition, an argument, and a formula that
+        an instance gives to a name of its module. Another instance of the same module can give
+        other formulas. `scopes` contains each scope one time.
+        """
+        parts = list(element)
+        if element.tag in ("opDefs", "params"):
+            return
+        if element.tag.endswith("Ref"):
+            yield element.findtext("UID", ""), scope
+            return
+        if element.tag in ("SubstInNode", "APSubstInNode"):
+            pairs = element.iterfind("substs/Subst")
+            inner = {name.findtext("UID", ""): (formula, scope) for name, formula in pairs}
+            scope = scopes.setdefault((id(element), id(scope)), {**scope, **inner})
+            parts = element.findall("body")
+        elif (called := element.find("operator/UserDefinedOpKindRef")) is not None:
+            needed = self.needed(called.findtext("UID", ""))
+            operands = zip(element.iterfind("operands/*"), needed, strict=True)
+            parts = [called, *(operand for operand, is_needed in operands if is_needed)]
+        for part in parts:
+            yield from self.references(part, scope, scopes)
+
+    def needed(self, number: str) -> list[bool]:
+        """Return for each parameter of a definition if the definition uses it."""
+        found = self.entries[number].iterfind("params/leibnizparam/FormalParamNodeRef")
+        names = [name.findtext("UID", "") for name in found]
+        if number not in self.parameters:
+            self.parameters[number] = set(names)  # for a definition that uses itself
+            if self.origin(number) not in standard():
+                self.parameters[number] &= self.used([number], {})
+        return [name in self.parameters[number] for name in names]
 
     def origin(self, number: str) -> str:
         """Return the file that contains the definition, without `.tla`.
@@ -467,42 +529,51 @@ def reason_against(found: Specification, system: System, settings: Settings) -> 
             if name not in names or found.text(names[name], "level") != expected:
                 return f"{keyword} {name} {problem}"
     active = [names[name] for keyword in NAMED for name in sections.get(keyword, [])]
-    used = found.used(active, settings.constants, spec)
+    replaced = found.replaced(settings.constants, spec)
     # An assumption can also call an operator that changes the search.
     assumptions = [n for n, entry in found.entries.items() if entry.tag == "AssumeNode"]
-    for number in sorted(used | found.used(assumptions, settings.constants, spec)):
+    for number in sorted(found.mentioned([*active, *assumptions], replaced)):
         name = found.text(number, "uniquename").rpartition("!")[2]
         origin = found.origin(number)
         is_pure = origin == "TLC" and name in PURE_OPERATORS
         if origin in standard() - PURE_MODULES and not is_pure:
             return f"with {name} from {origin}, TLC perhaps does not check all states"
-    generated = found.modules.get(module, {})
+    generated, used = found.modules.get(module, {}), found.used(active, replaced)
     if unused := [name for name in system.operators if generated.get(name) not in used]:
         names_of_unused = ", ".join(sorted(unused))
         return f"the checked formulas do not use {names_of_unused} from EXTENDS {module}"
     return None
 
 
-def references(
-    element: ElementTree.Element, scope: Scope, scopes: dict[tuple[int, int], Scope]
-) -> Iterator[tuple[str, Scope]]:
-    """Return the numbers in a definition, each with the scope that gives its meaning.
+def numbers_in(element: ElementTree.Element) -> set[str]:
+    """Return all numbers in a definition. A local definition counts only where it is used."""
+    if element.tag in ("opDefs", "params", "instFrom", "instTo"):
+        return set()
+    own = {element.findtext("UID", "")} if element.tag.endswith("Ref") else set()
+    return own.union(*(numbers_in(child) for child in element))
 
-    A local definition counts only where it is used. An instance gives formulas to the names of
-    its module, and another instance of the same module can give other ones. Such a formula
-    counts only if the instance uses the name. `scopes` contains each scope one time.
+
+def is_translated(file: Path) -> bool:
+    """Return True if a new translation of a PlusCal algorithm does not change the file.
+
+    TLC compares a checksum, but not for each module and not for each change. The options must be
+    in the file, for example `PlusCal options (-termination)`.
     """
-    if element.tag in ("SubstInNode", "APSubstInNode"):
-        pairs = element.iterfind("substs/Subst")
-        inner = {name.findtext("UID", ""): (formula, scope) for name, formula in pairs}
-        scope = scopes.setdefault((id(element), id(scope)), {**scope, **inner})
-        for formula in element.iterfind("body/*"):
-            yield from references(formula, scope, scopes)
-    elif element.tag.endswith("Ref"):
-        yield element.findtext("UID", ""), scope
-    elif element.tag != "opDefs":
-        for child in element:
-            yield from references(child, scope, scopes)
+    content = file.read_bytes()
+    if file.suffix != ".tla" or not PLUSCAL.search(content):
+        return True
+    with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
+        copy = Path(directory, file.name)
+        copy.write_bytes(content)
+        command = [*java(copy.parent), "pcal.trans", "-nocfg", file.name]
+        run = subprocess.run(command, cwd=directory, capture_output=True, timeout=TIMEOUT_S)
+        return run.returncode == 0 and lines_of(copy.read_bytes()) == lines_of(content)
+
+
+def lines_of(text: bytes) -> list[bytes]:
+    """Return the lines without the checksum. The space at the start of a line has a meaning."""
+    lines = (line.expandtabs().rstrip() for line in CHECKSUM.sub(rb"\1", text).split(b"\n"))
+    return list(filter(None, lines))
 
 
 def check_system(project: Path, system: System, operators: Operators) -> Result:
@@ -532,8 +603,8 @@ def check_system(project: Path, system: System, operators: Operators) -> Result:
     for file in files:
         if file.suffix == ".tla" and file.stem.lower() in special:
             return failed(f"{file.name} has the name of a module of TLC")
-        if re.search(rb"BEGIN TRANSLATION(?! *\(chksum\(pcal\) = )", file.read_bytes()):
-            return failed(f"translate {file.name} again. PlusCal must write a checksum into it")
+        if not is_translated(file):
+            return failed(f"{file.name}: this is not the translation from PlusCal of TLA+ 1.7.4")
 
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         folder = Path(directory)
@@ -622,3 +693,6 @@ def steps(output: str) -> list[str]:
         shown += [f"  {k} = {v}" for k, v in now.items() if before.get(k) != v]
         before = now or before
     return shown
+
+
+find_generated()  # the guard must know `Operators`

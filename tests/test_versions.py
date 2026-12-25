@@ -280,6 +280,253 @@ def test_one_case_moves_to_another_project(make: Make, billing: str) -> None:
     assert code == 3
 
 
+def test_a_base_with_two_common_versions(make: Make) -> None:
+    """A hotfix is in both branches. git returns only the hotfix, and it does not have the case."""
+    repository = make({"pyproject.toml": ""})
+    repository.commit()
+    repository.git("branch", "hotfix")
+    repository.commit({"pyproject.toml": CASE.format("policy"), "policy.py": charge(1)})
+    repository.git("branch", "feature")
+    repository.git("checkout", "-q", "hotfix")
+    repository.commit({"hotfix.py": "FIXED = True\n"})
+    for branch in ("main", "feature"):
+        repository.git("checkout", "-q", branch)
+        repository.git("merge", "-q", "--no-edit", "hotfix")
+    repository.commit({"impl.py": charge(2), "policy.py": charge(2)})
+    code, output = repository.check(base="main")
+    assert "HEAD and main have 2 common versions" in output, output
+    assert code == 2
+    repository.git("merge", "-q", "--no-edit", "main")
+    assert "policy.py" in repository.changed(base="main")
+
+
+def test_a_clone_without_the_complete_history(make: Make, tmp_path: Path) -> None:
+    """The real common version is not in the clone, but an older one is."""
+    origin = make({"policy.py": charge(1)}, name="origin")
+    origin.commit()
+    origin.git("branch", "hotfix")
+    origin.commit({"impl.py": charge(2), "policy.py": charge(2)})
+    origin.git("branch", "feature")
+    for branch in ("hotfix", "main", "feature"):
+        origin.git("checkout", "-q", branch)
+        origin.commit({f"{branch}.py": ""})
+        if branch != "hotfix":
+            origin.git("merge", "-q", "--no-edit", "hotfix")
+    origin.commit({"impl.py": charge(1), "policy.py": charge(1)})
+    clone = make({}, name="clone")
+    options = ("--depth=3", "--no-tags", "+refs/heads/*:refs/remotes/origin/*")
+    clone.git("fetch", "-q", options[0], options[1], f"file://{origin.root}", options[2])
+    clone.git("checkout", "-q", "-f", "-B", "feature", "origin/feature")
+    code, output = clone.check(base="origin/main")
+    assert "the history is not complete" in output, output
+    assert code == 2
+    code, output = clone.check(base="HEAD^1")  # this version is here
+    assert "c: MODEL CHANGED" in output, output
+    assert code == 3
+
+
+def test_a_sparse_checkout(make: Make) -> None:
+    """Without a file of git, py-fv does not know the complete version."""
+    repository = make({})
+    for app in ("app", "billing"):
+        files = {f"{app}/impl.py": charge(1), f"{app}/policy.py": charge(1)}
+        repository.add({**files, f"{app}/pyproject.toml": CASE.format("policy")})
+    (repository.root / "pyproject.toml").unlink()
+    repository.commit()
+    repository.git("sparse-checkout", "set", "app")
+    code, output = repository.check(folder="app")
+    assert "this is a sparse checkout. It does not contain billing/impl.py" in output, output
+    assert code == 2
+    # The base version contains all files, also if the checkout of the new one does not.
+    repository.git("rm", "-r", "-q", "--sparse", "billing")
+    code, output = repository.check(folder="app")
+    assert "billing: PROJECT REMOVED" in output, output
+    assert code == 3
+
+
+def test_a_project_in_a_submodule(with_submodule: Repository) -> None:
+    """The versions of the outer repository say which version of the submodule is the base."""
+    vendor = with_submodule.root / "vendor"
+    files = {"pyproject.toml": CASE.format("policy"), "impl.py": charge(1), "policy.py": charge(1)}
+    with_submodule.add({f"vendor/{name}": text for name, text in files.items()})
+    with_submodule.git("add", "-A", cwd=vendor)
+    with_submodule.git("commit", "-q", "-m", "a case", cwd=vendor)
+    code, output = with_submodule.check(folder="vendor")
+    assert f"{vendor} is a submodule of {with_submodule.root}" in output, output
+    assert code == 2
+
+
+def test_a_case_moves_out_of_a_submodule(with_submodule: Repository) -> None:
+    vendor = with_submodule.root / "vendor"
+    case = CASE.format("policy").replace("cases.c", "cases.vip")
+    files = {"pyproject.toml": case, "impl.py": charge(1), "policy.py": charge(1)}
+    with_submodule.add({f"vendor/{name}": text for name, text in files.items()})
+    with_submodule.git("add", "-A", cwd=vendor)
+    with_submodule.git("commit", "-q", "-m", "a case", cwd=vendor)
+    with_submodule.commit()
+    with_submodule.unchanged()
+    (vendor / "pyproject.toml").unlink()
+    with_submodule.add({"pyproject.toml": CASE.format("policy") + case})
+    code, output = with_submodule.check()
+    assert "vip: NEW CASE" in output, output
+    assert "vendor: PROJECT REMOVED" in output
+    assert code == 3
+
+
+def test_a_specification_that_does_not_exist(make: Make) -> None:
+    """It can be in a submodule that the job does not have. Then both versions look the same."""
+    system = SYSTEM.format('"Q.tla"', '{ C = "policy:charge" }')
+    repository = make({"pyproject.toml": system, "policy.py": charge(1)})
+    repository.commit({"Q.tla": "", "Q.cfg": ""})
+    (repository.root / "Q.cfg").unlink()
+    code, output = repository.check()
+    assert "s: SPECIFICATION CHANGED\n  Q.cfg" in output, output
+    assert code == 3
+    (repository.root / "Q.tla").unlink()
+    code, output = repository.check()
+    assert "Cannot compare with HEAD: Q.tla does not exist" in output, output
+    assert code == 2
+
+
+FEES = """
+import json, os, sys
+from pathlib import Path
+
+{}
+sys.path[:0] = [str(FOLDER / name) for name in json.loads((FOLDER / "paths.json").read_text())]
+"""
+
+
+@pytest.mark.parametrize(
+    ("variable", "value", "folder"),
+    [
+        ("PWD", "{}", 'FOLDER = Path(os.environ["PWD"])'),
+        ("APP", "/x:{}/", 'FOLDER = Path(os.environ["APP"].split(":")[1])'),
+        ("APP", "file://{}/paths.json", 'FOLDER = Path(os.environ["APP"][7:]).parent'),
+        ("APP", "--folder={}/paths.json,1", 'FOLDER = Path(os.environ["APP"][9:-2]).parent'),
+        ("APP", "a word {}", 'FOLDER = Path(os.environ["APP"][7:])'),
+        ("PYTHONPATH", "{}/new:{}/old", "FOLDER = Path(__file__).parent"),
+    ],
+)
+@pytest.mark.parametrize("change", ["other folder", "removed file"])
+def test_an_absolute_path_leads_to_the_same_version(
+    make: Make, variable: str, value: str, folder: str, change: str
+) -> None:
+    """A program reads the path of its files from the environment, for example from `PWD`."""
+    settings = FEES.format(folder)
+    repository = make({"settings.py": settings, "new/fees.py": extra(1), "old/fees.py": extra(2)})
+    repository.add(
+        {"policy.py": f"import settings\n{uses('fees')}", "paths.json": '["new", "old"]'}
+    )
+    repository.environment[variable] = value.replace("{}", str(repository.root))
+    repository.commit()
+    repository.unchanged()
+    if change == "removed file":
+        (repository.root / "new/fees.py").unlink()
+    else:
+        repository.add({"paths.json": '["old", "new"]'})
+    repository.add({"impl.py": charge(2)})
+    output = repository.changed()
+    assert "old/fees.py" in output
+
+
+def test_an_installed_package_hides_a_folder(make: Make, tmp_path: Path) -> None:
+    """The base version runs with the same package, so it does not use its own file."""
+    installed = tmp_path / "site-packages"
+    installed.mkdir()
+    repository = make({"policy.py": uses("common.fees"), "common/fees.py": extra(1)})
+    repository.environment["PYTHONPATH"] = str(installed)
+    repository.commit()
+    repository.unchanged()
+    (installed / "common").mkdir()
+    (installed / "common/__init__.py").touch()
+    (installed / "common/fees.py").write_text(extra(2))
+    repository.add({"impl.py": charge(2)})
+    code, output = repository.check()
+    file = repository.root / "common/fees.py"
+    assert (
+        f"Python imports common.fees from {installed}/common/fees.py, and not from {file}" in output
+    )
+    assert code == 2
+    (repository.root / "common/fees.py").unlink()
+    code, output = repository.check()
+    assert "c: MODEL NOT COMPARED" in output, output
+    assert code == 3
+
+
+def test_the_code_is_an_old_copy(make: Make, tmp_path: Path) -> None:
+    """With the folder `src`, Python can load an old copy of the project from an old environment."""
+    installed = tmp_path / "site-packages"
+    installed.mkdir()
+    (installed / "impl.py").write_text(charge(1))
+    repository = make({"src/impl.py": charge(2), "policy.py": charge(1)})
+    (repository.root / "impl.py").unlink()
+    repository.commit()
+    repository.environment["PYTHONPATH"] = str(installed)
+    code, output = repository.check()
+    reason = f"impl:charge comes from an installed package: {installed}/impl.py"
+    assert f"c: NOT TRANSLATABLE\n  {reason}" in output, output
+    assert code == 1
+    repository.environment["PYTHONPATH"] = str(repository.root / "src")
+    code, output = repository.check()
+    assert "c: FAILED" in output, output
+
+
+def test_the_code_uses_an_old_copy(make: Make, tmp_path: Path) -> None:
+    """Only a helper of the code comes from the old version of the project."""
+    installed = tmp_path / "site-packages"
+    helper = "def rate() -> int:\n    return {}\n"
+    code = "from shop.rates import rate\n\n\ndef charge(n: int) -> int:\n    return rate()\n"
+    repository = make({"src/shop/rates.py": helper.format(2), "impl.py": code})
+    model = "def charge(n: int) -> int:\n    return 1\n"
+    text = '[project]\nname = "Shop"\n\n' + (repository.root / "pyproject.toml").read_text()
+    repository.add({"pyproject.toml": text, "policy.py": model})
+    (installed / "shop").mkdir(parents=True)
+    (installed / "shop/rates.py").write_text(helper.format(1))
+    (installed / "shop-1.dist-info").mkdir()
+    (installed / "shop-1.dist-info/METADATA").write_text("Name: shop\nVersion: 1\n")
+    (installed / "shop-1.dist-info/RECORD").write_text("shop/rates.py,,\n")
+    command = [sys.executable, "-B", "-m", "pyfv.cli", "."]
+    for folder, expected in [
+        (installed, f"shop.rates comes from an installed copy of the project: {installed}/shop"),
+        (repository.root / "src", "c: FAILED"),
+    ]:
+        environment = os.environ | {"PYTHONPATH": str(folder)}
+        run = subprocess.run(
+            command, cwd=repository.root, env=environment, capture_output=True, text=True
+        )
+        assert expected in run.stdout, run.stdout + run.stderr
+        assert run.returncode == 1
+
+
+def test_the_metadata_of_a_package_in_its_own_folder(make: Make) -> None:
+    """setuptools writes `X.egg-info` next to the source code. This is not an installed copy."""
+    repository = make({"policy.py": charge(1)})
+    text = '[project]\nname = "shop"\n\n' + (repository.root / "pyproject.toml").read_text()
+    repository.add({"pyproject.toml": text, "shop.egg-info/PKG-INFO": "Name: shop\nVersion: 1\n"})
+    repository.add({"shop.egg-info/SOURCES.txt": "impl.py\npolicy.py\npyproject.toml\n"})
+    repository.commit()
+    repository.environment["PYTHONPATH"] = str(repository.root)
+    repository.unchanged()
+
+
+def test_a_package_from_an_index_of_the_job(make: Make, tmp_path: Path) -> None:
+    """A job can build a package of this repository, and install it without `direct_url.json`."""
+    installed = tmp_path / "site-packages"
+    repository = make({"policy.py": uses("fees"), "libs/fees/src/fees.py": extra(1)})
+    repository.add({"libs/fees/pyproject.toml": '[project]\nname = "Acme.Fees"\n'})
+    repository.environment["PYTHONPATH"] = str(installed)
+    repository.commit()
+    information = installed / "acme_fees-1.0.dist-info"
+    information.mkdir(parents=True)
+    (information / "METADATA").write_text("Metadata-Version: 2.1\nName: acme-fees\nVersion: 1.0\n")
+    (information / "RECORD").write_text("fees.py,,\n")
+    (installed / "fees.py").write_text(extra(1))
+    code, output = repository.check()
+    assert "the package acme-fees is installed as a copy" in output, output
+    assert code == 2
+
+
 def test_an_empty_base_is_an_error(make: Make) -> None:
     """For example, the variable of a CI system can be empty."""
     repository = make({"policy.py": charge(1)})

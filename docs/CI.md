@@ -101,22 +101,34 @@ A model can use code outside the project folder, for example with `PYTHONPATH`, 
 
 For the base version, py-fv makes a temporary checkout with `git worktree`, and it removes this checkout at the end. The base version uses the same folders in it, with its own files and links. It also gets the submodules, if they are available. Files that are not in git, such as a virtual environment or a generated file, come from the new version. If the model itself uses such a file, py-fv always reports `MODEL CHANGED`.
 
-> **Limit:** git does not contain the environment of a CI job. So the base version runs with the environment of the new version. If a pull request changes `PYTHONPATH` in a workflow file, the model can use another file, and py-fv does not notice this. Code owners must review the workflow files, as in the setup below.
+If an environment variable contains the path of a file in git, for example `PWD` or `APP_CONFIG`, the base version gets the path of its own file.
+
+> **Limit:** git does not contain the environment of a CI job. So the base version runs with the environment of the new version. py-fv does not notice if a pull request changes this environment, and the model then uses another file. Code owners must review the files that make the environment:
+>
+> - the workflow files, for example with a new value of `PYTHONPATH`
+> - the lock file, and the build settings of a package that is installed as editable, for example the folder of its source code in `pyproject.toml`
+> - a build step that writes a file outside git, if the program uses this file to choose another module
+> - files that Python loads at its start, such as `sitecustomize.py` and `.pth` files
 
 If py-fv cannot do the check, the exit code is 2:
 
 | Message | Correction |
 | --- | --- |
+| `HEAD and REF have 2 common versions` | This occurs after a hotfix that is in both branches. git cannot say in which version your work started. Merge REF into your branch. |
+| `the history is not complete` | The clone is not deep enough. Use `fetch-depth: 0`, or `HEAD^1` on the merge commit of a pull request. |
+| `this is a sparse checkout` | Some files are not on the disk, so another project could lose a case unnoticed. Use a complete checkout. |
+| `X is a submodule of Y` | The base version belongs to the outer repository. Check the submodule in its own clone. |
+| `X.tla does not exist` | The specification of a registered system is not here. Perhaps its submodule is missing. |
 | `the package X is installed as a copy` | Install the package as editable. With uv, use a workspace, or add `editable = true` to the source. |
 | `X is not in this git repository` | Move the file into the repository. If it is a package, you can also install it from a lock file. |
 | `The code and the model must be independent` | The model or a rule uses the production function, or this function uses the model. Write both independently. Otherwise the proof is trivial. |
 | `the program stops its process` | The import of the project ends Python, for example with `os._exit`. Remove this from the import. |
-| `Python imports X from Y, and not from Z` | Another package has the same name as a folder of your project. Rename the folder, or add `__init__.py` to it. |
+| `Python imports X from Y, and not from Z` | Another package has the same name as a folder of your project. Rename the folder, or add `__init__.py` to it. This rule is also for the helpers and types of a model. |
 | `py-fv cannot read X` | The model or one of its types is outside the supported subset. For example, a limit comes from a data file or from an environment variable. Write the limit in the Python file. |
 
 If the folder of the shared code moves, py-fv reports `MODEL CHANGED`.
 
-The model can use types and functions of an installed package. py-fv reports `MODEL CHANGED` if the new version selects another installed file for them, for example with a change of `sys.path`. Both versions use the installed packages of the present CI job. So py-fv does not notice a new version of a package. The lock file shows this change, so code owners must review it. The model and the rules themselves must be files of the repository.
+The model can use types and functions of an installed package. py-fv reports `MODEL CHANGED` if the new version selects another installed file for them, for example with a change of `sys.path`. Both versions use the installed packages of the present CI job. So py-fv does not notice a new version of a package. The lock file shows this change, so code owners must review it. The model, the rules and the production function themselves must be files of the repository. If Python loads the production function from an installed package, the verdict is `NOT TRANSLATABLE`, because the package can be an old copy. The verdict is the same if the code or the model uses any other file from an installed copy of the project.
 
 ### The old model
 

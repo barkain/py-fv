@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from pyfv.config import Case, ProgramError, System, read_cases, read_systems
-from pyfv.git import checkout, files, git, link_other_files
+from pyfv.git import checkout, common_version, files, git, link_other_files, reason_against
 from pyfv.proving import decide
 from pyfv.snapshot import MISSING, File, Snapshot, Tree, fingerprint
 from pyfv.tla import spec_files
@@ -50,7 +50,9 @@ def compare_with_base(tree: Tree, ref: str, after: Described) -> tuple[str, list
 
     `after` describes the checked version. The worker did this after the proofs.
     """
-    commit = git(tree.project, "merge-base", ref, "HEAD").strip()
+    if reason := reason_against(tree.root):
+        raise BaseError(reason)
+    commit = common_version(tree.project, ref)
     with checkout(tree.root, commit) as (directory, missing):
         link_other_files(tree.root, directory)
         tracked = files(tree.root, "ls-tree", "-r", "--name-only", commit)
@@ -94,9 +96,10 @@ def other_projects(base: Tree, tree: Tree, *, is_new: bool) -> list[Comparison]:
     perhaps nobody checks its old project any more.
     """
     found = []
-    for file in sorted(name for name in base.tracked if Path(name).name == "pyproject.toml"):
-        folder = Path(file).parent
-        before, after = (content(each.root / file) for each in (base, tree))
+    # The submodules are a part of this checkout too.
+    for file in sorted(base.root.rglob("pyproject.toml")):
+        folder = file.parent.relative_to(base.root)
+        before, after = (content(each.root / folder / file.name) for each in (base, tree))
         if folder == place(base, ".") or b"pyfv" not in before:
             continue
         # A link in the place of the old project leads to another project.
@@ -164,6 +167,9 @@ def compare_system(
 
 def tla_files(tree: Tree, system: System) -> Snapshot:
     found: Snapshot = {}
+    if not tree.new and not (tree.project / system.spec).is_file():
+        # Without this rule, two empty folders look the same, for example those of a submodule.
+        raise BaseError(f"{system.spec} does not exist")
     for file in spec_files(tree.project, system):
         name = str(file.relative_to(tree.project, walk_up=True))
         is_own = file.resolve().is_relative_to(tree.root)
