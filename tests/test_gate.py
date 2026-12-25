@@ -1,7 +1,10 @@
 """The strict rules for a CI job. No check runs here: the results are only data."""
 
 import json
-from collections.abc import Iterator, Sequence
+import os
+import subprocess
+import sys
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from itertools import permutations, product
 from pathlib import Path
@@ -9,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from pyfv.config import Case
 from pyfv.gate import (
     ACTIONS,
     APPROVALS,
@@ -24,6 +28,9 @@ from pyfv.gate import (
     Reason,
     decide,
 )
+from pyfv.proving import Report
+from pyfv.reporting import Options, Run, Subject, as_json
+from pyfv.solve import Check, Status
 
 FOLDER = Path(__file__).parent
 CASES = json.loads((FOLDER / "gate_cases.json").read_text())["cases"]
@@ -169,6 +176,8 @@ def test_only_a_complete_success_is_eligible() -> None:
     for given in eligible:
         outcomes = [item.outcomes for item in given.evidence]
         assert outcomes in ([("PROVED",), ("TESTED",)], [("CHECKED",)])
+        passed = [f.obligation for f in decide(given).findings if f.reason is Reason.PASSED]
+        assert passed == sorted(given.plan)  # not only the absence of a failure
         assert (given.integrity, given.replay) == ("valid", "none")
         assert given.comparison == "unchanged" or given.approval in ("owner", "reduction")
 
@@ -179,6 +188,37 @@ def test_an_unknown_value_stops_the_change(field: str, value: Any) -> None:
     found = decide(replace(CLEAN, **{field: value}))
     assert outcome_of(found) == (2, Action.HOLD)
     assert found.findings[0].reason is Reason.INVALID_FACT
+
+
+CONTAINERS: list[Callable[[list[Any]], Any]] = [
+    iter,
+    set,
+    dict.fromkeys,
+    lambda items: map(replace, items),
+    lambda items: (item for item in items),
+    lambda items: None,
+    lambda items: "billing.prove",
+]
+
+
+@pytest.mark.parametrize("change", CONTAINERS)
+@pytest.mark.parametrize("field", ["plan", "evidence"])
+@pytest.mark.parametrize("is_empty", [False, True])
+def test_only_a_list_or_a_tuple_contains_facts(
+    field: str, change: Callable[[list[Any]], Any], is_empty: bool
+) -> None:
+    """Python can read an iterator only once. The next rule would then see an empty plan."""
+    items = [] if is_empty else list(getattr(CLEAN, field))
+    for others in ({}, {"evidence": ()}, {"plan": ()}):
+        found = decide(replace(CLEAN, **{**others, field: change(items)}))
+        assert outcome_of(found) == (2, Action.HOLD)
+        assert found.findings[0].reason is Reason.INVALID_FACT
+
+
+def test_a_list_is_as_good_as_a_tuple() -> None:
+    lists = replace(CLEAN, plan=list(CLEAN.plan), evidence=list(CLEAN.evidence))
+    assert decide(lists) == decide(CLEAN)
+    assert outcome_of(decide(lists)) == (0, Action.ELIGIBLE)
 
 
 @pytest.mark.parametrize(
@@ -258,6 +298,21 @@ def test_findings_with_the_same_reason_have_a_fixed_order() -> None:
     assert [finding.obligation for finding in found] == [obligation(n) for n in sorted(names)]
 
 
+def test_the_order_uses_the_parts_of_an_obligation() -> None:
+    """As one text, both would be `a:b:c`. Then the order would be different in each process."""
+    plan = [Obligation("a", "case", "b:c", "prove"), Obligation("a:b", "case", "c", "prove")]
+    script = (
+        f"from pyfv.gate import *; print(decide(Facts({plan}, (), *{('valid',) * 4})).findings)"
+    )
+    outputs = set()
+    for seed in range(8):
+        environment = os.environ | {"PYTHONHASHSEED": str(seed)}
+        command = [sys.executable, "-B", "-c", script]
+        run = subprocess.run(command, env=environment, capture_output=True, text=True, check=True)
+        outputs.add(run.stdout)
+    assert len(outputs) == 1
+
+
 def test_each_cause_of_a_failure_counts() -> None:
     """A proof can fail with a refuted goal and an open one. Then the repair is not safe."""
     given = facts({"billing.prove": "REFUTED"}, replay="confirmed")
@@ -326,18 +381,38 @@ def test_each_reason_has_an_action() -> None:
 # --- Real reports ----------------------------------------------------------------------------
 
 
-def from_report(name: str) -> Facts:
-    """Take the facts from a JSON report. A real adapter also needs the protected plan."""
-    report = json.loads((REPORTS / f"{name}.json").read_text())
-    outcomes = {"proved": "PROVED", "refuted": "REFUTED", "open": "OPEN", "conflict": "CONFLICT"}
-    evidence = []
-    for subject in report["subjects"]:
-        for method, result in subject["methods"].items():
-            found = {outcomes[goal["status"]] for goal in result["goals"]}
-            failures = tuple(sorted(found - {"PROVED"})) or ("PROVED",)
-            one = Obligation(subject["project"], subject["kind"], subject["name"], method)
-            evidence.append(Evidence(one, failures))
+GOALS = {"proved": "PROVED", "refuted": "REFUTED", "open": "OPEN", "conflict": "CONFLICT"}
+
+
+def outcomes_of(result: dict[str, Any]) -> tuple[str, ...]:
+    """Return each cause of a failure. Only a complete list of proved goals is a success."""
+    if result["summary"] == "NOT TRANSLATABLE":
+        return ("UNSUPPORTED",)
+    if result["summary"] not in ("PROVED", "FAILED"):
+        return ("NOT_CHECKED",)
+    found = {GOALS.get(goal["status"], "ERROR") for goal in result["goals"]}
+    failures = tuple(sorted(found - {"PROVED"}))
+    is_complete = result["goal_count"] == len(result["goals"]) > 0
+    if not is_complete or (result["summary"] == "PROVED") != (not failures):
+        return ("ERROR",)  # the parts of the report do not fit together
+    return failures or ("PROVED",)
+
+
+def from_report(report: dict[str, Any]) -> Facts:
+    """Take the facts from a JSON report with cases. A real adapter also needs the approved plan.
+
+    It must also look at each input before it says that a replay is confirmed.
+    """
+    evidence = [
+        Evidence(
+            Obligation(subject["project"], subject["kind"], subject["name"], "prove"),
+            outcomes_of(subject["methods"]["prove"]),
+        )
+        for subject in report["subjects"]
+    ]
     integrity = "valid" if report["scope"] == "local" else "partial"
+    if not report["complete"] or report["issues"]:
+        integrity = "incomplete"
     comparison = report["comparison"]["status"] if report["comparison"] else "unavailable"
     plan = tuple(item.obligation for item in evidence)
     return Facts(plan, tuple(evidence), integrity, comparison, "none", "none")
@@ -352,9 +427,65 @@ def from_report(name: str) -> Facts:
     ],
 )
 def test_real_reports(name: str, comparison: str, expected: tuple[int, Action]) -> None:
-    given = from_report(name)
-    assert outcome_of(decide(given)) == (2, Action.HOLD)  # `--only` is never a complete run
+    given = from_report(json.loads((REPORTS / f"{name}.json").read_text()))
+    assert given.integrity == "partial"  # because of `--only`
+    assert outcome_of(decide(given)) == (2, Action.HOLD)
     assert outcome_of(decide(replace(given, integrity="valid", comparison=comparison))) == expected
     if name == "failed":
         ran = replace(given, integrity="valid", comparison=comparison, replay="confirmed")
         assert outcome_of(decide(ran)) == (1, Action.REPAIR)
+
+
+def test_a_report_with_an_issue() -> None:
+    given = from_report(json.loads((REPORTS / "error.json").read_text()))
+    assert given.integrity == "incomplete"
+    assert outcome_of(decide(replace(given, comparison="unchanged"))) == (2, Action.HOLD)
+
+
+def goal(status: Status) -> Check:
+    return Check("result equals the model", "", status, {}, {})
+
+
+@pytest.mark.parametrize(
+    ("result", "outcomes", "expected"),
+    [
+        (Report((goal(Status.PROVED),)), ("PROVED",), (0, Action.ELIGIBLE)),
+        (Report((), untranslatable="a reason"), ("UNSUPPORTED",), (1, Action.INVESTIGATE)),
+        (Report((), depends_on_code="a reason"), ("NOT_CHECKED",), (2, Action.HOLD)),
+        (Report(()), ("ERROR",), (2, Action.HOLD)),
+        (None, ("NOT_CHECKED",), (2, Action.HOLD)),
+        (
+            Report((goal(Status.PROVED), goal(Status.OPEN), goal(Status.REFUTED))),
+            ("OPEN", "REFUTED"),
+            (1, Action.INVESTIGATE),
+        ),
+    ],
+)
+def test_a_report_without_a_proof_is_not_a_proof(
+    result: Report | None, outcomes: tuple[str, ...], expected: tuple[int, Action]
+) -> None:
+    subject = Subject("billing", Case("a:f", "b:f"), result)
+    given = from_report(json.loads(as_json(Run(Options("."), [subject], is_planned=True))))
+    assert given.evidence[0].outcomes == outcomes
+    complete = replace(given, integrity="valid", comparison="unchanged")
+    assert outcome_of(decide(complete)) == expected
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"goals": []},
+        {"goal_count": 0, "goals": []},
+        {"goal_count": 4},
+        {"summary": "FAILED"},
+        {"summary": "proved"},
+        {"summary": "CHECKED"},
+    ],
+)
+def test_a_report_with_parts_that_do_not_fit_together(change: dict[str, Any]) -> None:
+    report = json.loads((REPORTS / "proved.json").read_text())
+    result = report["subjects"][0]["methods"]["prove"]
+    assert outcomes_of(result) == ("PROVED",)
+    assert outcomes_of(result | change) in [("ERROR",), ("NOT_CHECKED",)]
+    failed = [result["goals"][0] | {"status": "open"}, *result["goals"][1:]]
+    assert outcomes_of(result | {"goals": failed}) == ("ERROR",)

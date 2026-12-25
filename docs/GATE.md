@@ -6,7 +6,7 @@ These rules decide what can happen to a change: merge, review, repair, investiga
 
 ## Facts
 
-A trusted program collects the facts. A change must not be able to edit this program.
+A trusted program collects the facts. A change must not be able to edit this program. `plan` and `evidence` must be a list or a tuple. `decide` copies them one time, and rejects any other object.
 
 | Fact | Content |
 | --- | --- |
@@ -15,7 +15,7 @@ A trusted program collects the facts. A change must not be able to edit this pro
 | `integrity` | `valid`, or `partial`, `incomplete` or `stale`. A stale report describes another version. |
 | `comparison` | The specification against the approved one: `unchanged`, `changed`, `weakened`, `bootstrap` (the first version) or `unavailable`. A new case is a change. |
 | `approval` | `owner` approves exactly this change. `reduction` also accepts that a check becomes weaker. `none`, `label` and `stale` approve nothing. |
-| `replay` | `confirmed` if each input with a difference gives the same difference again, in new processes. Otherwise `none`, `unavailable`, `unstable` or `contradicts_proof`. |
+| `replay` | `confirmed` only if each difference has an input that gives the same difference again, for this version and this specification. One refuted goal without an input is enough for `unavailable`. The other values are `none`, `unstable` and `contradicts_proof`. |
 
 Each method has its own outcomes:
 
@@ -59,6 +59,7 @@ An approval never changes a failed check. A failed check gives the exit code 1 o
 - **Contradictions.** A proof and a difference for the same case contradict each other. The same is true for a confirmed difference that no result contains. Then the model, the checker or the replay can be wrong.
 - **A refuted proof with successful tests** is not a contradiction, because tests use only some inputs.
 - **A success is alone.** A result with `PROVED` and another outcome is not valid.
+- **No goals are not a proof.** The program that reads a [JSON report](REPORT.md) must accept a proof only if `summary` is `PROVED`, `goal_count` is more than 0 and equal to the number of goals, and each goal is `proved`. It must also keep the single goals and their inputs until the replay is complete.
 - **Two projects** can use the same name for a case. The project is a part of the identity.
 
 ## Limits

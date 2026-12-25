@@ -9,7 +9,7 @@ method, and a value that the rules do not know stops the change.
 
 from collections import Counter
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
@@ -118,9 +118,6 @@ class Obligation:
     name: str
     method: str
 
-    def __str__(self) -> str:
-        return f"{self.project}:{self.name}.{self.method}"
-
 
 @dataclass(frozen=True, slots=True)
 class Evidence:
@@ -137,11 +134,11 @@ class Evidence:
 class Facts:
     """Everything that the decision needs. A trusted program must collect it.
 
-    The fields are texts, because the facts can come from another process. `decide` checks them.
+    The facts can come from another process, so `decide` checks the form of each field.
     """
 
-    plan: Sequence[Obligation]
-    evidence: Sequence[Evidence]
+    plan: tuple[Obligation, ...] | list[Obligation]
+    evidence: tuple[Evidence, ...] | list[Evidence]
     integrity: str  # does the report describe this version, completely?
     comparison: str  # of the specification with the approved one
     approval: str  # of exactly this change of the specification
@@ -169,8 +166,12 @@ class Decision:
 
 
 def decide(facts: Facts) -> Decision:
-    found = {*about_facts(facts), *about_plan(facts), *about_evidence(facts), *about_change(facts)}
-    findings = tuple(sorted(found, key=lambda f: (RANKS[f.reason], str(f.obligation), f.detail)))
+    found = {*about_facts(facts)}
+    # Copy both containers one time. Python can read an iterator only once, so another rule would
+    # see an empty plan.
+    facts = replace(facts, plan=copy_of(facts.plan), evidence=copy_of(facts.evidence))
+    found |= {*about_plan(facts), *about_evidence(facts), *about_change(facts)}
+    findings = tuple(sorted(found, key=order))
     action = findings[0].action
     match action:
         case Action.HOLD:
@@ -182,7 +183,21 @@ def decide(facts: Facts) -> Decision:
     return Decision(exit_code, action, findings)
 
 
+def order(finding: Finding) -> tuple[int, bool, Obligation | None, str]:
+    """Sort by the importance, and then by the parts of the obligation."""
+    return RANKS[finding.reason], finding.obligation is None, finding.obligation, finding.detail
+
+
+def copy_of[T](items: Sequence[T]) -> tuple[T, ...]:
+    """Copy a list or a tuple. `about_facts` rejects another object, so its copy can be empty."""
+    return tuple(items) if is_container(items) else ()
+
+
 def about_facts(facts: Facts) -> Iterator[Finding]:
+    for name, items in (("plan", facts.plan), ("evidence", facts.evidence)):
+        if not is_container(items):
+            detail = f"{name} must be a list or a tuple, and not {type(items).__name__}"
+            yield Finding(Reason.INVALID_FACT, detail)
     for name, value, known in (
         ("integrity", facts.integrity, INTEGRITY),
         ("comparison", facts.comparison, COMPARISONS),
@@ -286,6 +301,10 @@ def about_change(facts: Facts) -> Iterator[Finding]:
 
 def is_difference(method: str, outcome: str) -> bool:
     return OUTCOMES[method].get(outcome) is Reason.DIFFERENCE
+
+
+def is_container(value: Any) -> bool:
+    return isinstance(value, (list, tuple))
 
 
 def is_one_of(value: Any, known: Sequence[str]) -> bool:
