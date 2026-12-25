@@ -16,9 +16,10 @@ from random_programs import exact_pair
 from test_reporting import DEFECT, VALIDATOR, Json, project, prove, report_of  # noqa: F401
 
 import pyfv
+from pyfv import second
 from pyfv.isolation import new_state
 from pyfv.proving import parameters_of
-from pyfv.solve import Answer, Check, Problem, Status, solve
+from pyfv.solve import Answer, Check, Problem, Status, solve, solve_all
 from pyfv.translate import limit_rule
 from pyfv.witness import (
     MOST_DIGITS,
@@ -286,20 +287,54 @@ def test_the_values_of_z3_are_checked(
     assert bool(witness.arguments) is (status is WitnessStatus.CANDIDATE)
 
 
-def test_a_wrong_model_of_z3(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_wrong_model_of_z3() -> None:
     """The values come from another problem, as if z3 made an error."""
     _, wrong = model_of("(declare-fun x () Int)(assert (= x 4))")
     solver = z3.Solver(ctx=wrong.ctx)
     solver.from_string("(declare-fun x () Int)(assert (= x 3))")
     expected = Witness(WitnessStatus.UNAVAILABLE, "the goal does not fail for the values of z3")
-    claims = solver.assertions()
-    assert witness_of(claims, wrong, [NUMBER], is_inside_loop=False) == expected
+    assert witness_of(solver.assertions(), wrong, [NUMBER], is_inside_loop=False) == expected
 
-    def stop(*_: Any) -> None:
-        raise z3.Z3Exception("out of memory")
 
-    monkeypatch.setattr(z3, "simplify", stop)
-    assert witness_of(claims, wrong, [NUMBER], is_inside_loop=False) == expected
+@pytest.mark.parametrize(
+    ("owner", "name"),
+    [
+        (z3.Solver, "model"),
+        (z3.Solver, "assertions"),
+        (z3.ModelRef, "decls"),
+        (z3.ModelRef, "eval"),
+        (z3, "IntVal"),
+        (z3, "substitute"),
+        (z3, "simplify"),
+    ],
+)
+@pytest.mark.parametrize("other", Answer)
+def test_an_error_of_z3_does_not_change_the_status(
+    monkeypatch: pytest.MonkeyPatch, owner: Any, name: str, other: Answer
+) -> None:
+    """The values only explain a verdict. The verdict and the next goals must not need them."""
+    normal = solve(SMALLER, (), 5_000, other, [NUMBER])
+    work, errors = getattr(owner, name), [z3.Z3Exception("out of memory")]
+
+    def stop_once(*arguments: Any, **options: Any) -> Any:
+        if errors:
+            raise errors.pop()
+        return work(*arguments, **options)
+
+    monkeypatch.setattr(owner, name, stop_once)
+    text = {Answer.PROVED: "unsat", Answer.REFUTED: "sat", Answer.UNKNOWN: ""}[other]
+    monkeypatch.setattr(second, "ask", lambda *_: [text] * 2)
+    failed, following = solve_all([SMALLER, SMALLER], (), 5_000, [NUMBER])
+    assert not errors, "z3 never came to this place"
+    assert (failed.status, failed.answers) == (normal.status, normal.answers)
+    assert failed.witness
+    if name == "decls":  # the values for a person and for a program are independent
+        assert failed == replace(normal, example={})
+    else:
+        assert (failed.witness.status, failed.witness.arguments) == ("unavailable", ())
+        assert failed.example == ({} if name == "model" else normal.example)
+    assert following == normal
+    assert following.witness and following.witness.status is WitnessStatus.CANDIDATE
 
 
 # --- Parameters ------------------------------------------------------------------------------

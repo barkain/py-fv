@@ -5,6 +5,7 @@ needs the same mistake in two separate programs.
 """
 
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -13,7 +14,7 @@ import z3
 from pyfv import second
 from pyfv.isolation import Untranslatable, new_state, state
 from pyfv.translate import Goal, Term, shown_name, text_of
-from pyfv.witness import Parameter, Witness, witness_of
+from pyfv.witness import Parameter, Witness, WitnessStatus, witness_of
 
 
 class Answer(StrEnum):
@@ -100,17 +101,24 @@ def solve(
     solver.set("timeout", timeout_ms)
     solver.from_string(problem.text)
     first = ANSWERS.get(str(solver.check()), Answer.UNKNOWN)
+    # The status comes only from the two answers. An error while z3 gives its values, for example
+    # without enough memory, must not remove it.
     example: dict[str, str] = {}
-    found = solver.model() if first is Answer.REFUTED else None
-    if found is not None:  # an empty model is false
-        example = {shown_name(d): show(found[d], texts) for d in sorted(found.decls(), key=str)}
+    found = None
+    if first is Answer.REFUTED:
+        with suppress(z3.Z3Exception):
+            found = solver.model()
+            example = {shown_name(d): show(found[d], texts) for d in sorted(found.decls(), key=str)}
     other = other or ask_cvc5(problem.text, timeout_ms)
     answers = {"z3": first, "cvc5": other}
     status = combine(first, other)
     witness = None
     if Answer.REFUTED in answers.values():
-        claims, is_inside_loop = solver.assertions(), problem.is_inside_loop
-        witness = witness_of(claims, found, parameters, is_inside_loop=is_inside_loop)
+        try:
+            claims, is_inside_loop = solver.assertions(), problem.is_inside_loop
+            witness = witness_of(claims, found, parameters, is_inside_loop=is_inside_loop)
+        except z3.Z3Exception as error:
+            witness = Witness(WitnessStatus.UNAVAILABLE, f"z3 stops with an error: {error}")
     parts = (problem.is_inside_loop, problem.is_result, witness)
     return Check(problem.name, problem.where, status, answers, example, *parts)
 

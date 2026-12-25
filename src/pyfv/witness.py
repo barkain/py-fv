@@ -82,7 +82,7 @@ def witness_of(
 ) -> Witness:
     """Return the input for which all claims of a refuted problem are true.
 
-    `found` is the z3 model, or None if only the other solver refuted the goal.
+    `found` is the z3 model, or None if z3 gave none. This raises the errors of z3.
     """
     if is_inside_loop:
         reason = "the goal starts from any loop totals and any loop item"
@@ -106,17 +106,10 @@ def witness_of(
         (constant(parameter, found.ctx), literal(argument.value, found.ctx))
         for parameter, argument in zip(parameters, arguments, strict=True)
     ]
-    if not are_true(claims, values):
+    # This is a calculation and not a search.
+    if not all(z3.is_true(z3.simplify(z3.substitute(claim, *values))) for claim in claims):
         return Witness(WitnessStatus.UNAVAILABLE, "the goal does not fail for the values of z3")
     return Witness(WitnessStatus.CANDIDATE, arguments=tuple(arguments))
-
-
-def are_true(claims: Sequence[Any], values: Sequence[tuple[Any, Any]]) -> bool:
-    """Calculate the claims with these values, without a search."""
-    try:
-        return all(z3.is_true(z3.simplify(z3.substitute(claim, *values))) for claim in claims)
-    except z3.Z3Exception:  # for example, no more memory. The goal must keep its status.
-        return False
 
 
 def constant(parameter: Parameter, state: Any) -> Any:

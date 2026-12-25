@@ -435,6 +435,21 @@ def test_the_values_of_a_function_without_a_loop_are_an_input(tmp_path: Path) ->
     assert "Real inputs may never reach" not in pyfv(project).stdout
 
 
+def test_two_goals_can_fail_for_the_same_input(tmp_path: Path) -> None:
+    """The results differ, but this says nothing about the argument of the helper."""
+    text = "def f(x: Annotated[int, Ge(0)]) -> int:\n    return {}\n"
+    head = "from typing import Annotated\nfrom annotated_types import Ge\n"
+    helper = "def helper(x: Annotated[int, Ge(1)]) -> int:\n    return x\n"
+    code = head + helper + text.format("helper(x) + 1 if x == 0 else x")
+    project = write_case(tmp_path / "project", code, head + text.format("x"))
+    failed = [goal for goal in prove(report_of(project), "f")["goals"] if goal["witness"]]
+    found = {goal["name"]: goal["is_result"] for goal in failed}
+    assert found == {"helper(x) type": False, "result equals the model": True}
+    first, last = (goal["witness"] for goal in failed)
+    assert first == last
+    assert (first["status"], first["arguments"][0]["value"]) == ("candidate", "0")
+
+
 # --- Results that a project cannot easily cause ----------------------------------------------
 
 
@@ -603,6 +618,20 @@ def test_the_examples_in_the_documents(
     example = json.loads((DOCS / f"reports/{name}.json").read_text())
     VALIDATOR.validate(example)
     assert comparable(example) == comparable(report_of(project, *options))
+
+
+@pytest.mark.parametrize("name", ["failed", "review"])
+def test_the_schema_accepts_an_old_report(name: str) -> None:
+    """These files come from the version before `witness`. A new field is never required."""
+    text = (Path(__file__).parent / f"old_reports/{name}.json").read_text()
+    old = json.loads(text)
+    assert "witness" not in text
+    assert "is_result" not in text
+    Draft202012Validator(SCHEMA).validate(old)
+    VALIDATOR.validate(old)
+    new = json.loads((DOCS / f"reports/{name}.json").read_text())
+    assert old["schema_version"] == new["schema_version"] == 1
+    assert all({"witness", "is_result"} <= goal.keys() for goal in goals_in(new))
 
 
 PASSED = goal(Status.PROVED, Answer.PROVED, Answer.PROVED)

@@ -77,7 +77,8 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 - **py-fv calculates the goal again** with exactly these arguments, and it must fail. If it does not, the status is `unavailable`.
 - **An argument can be missing in `display_values`.** z3 gives no value for a parameter that does not change this failure. The witness then contains `0` or `false` for it. The calculation includes this value too.
 - **Nobody ran the functions.** So a candidate does not confirm a difference, and it never changes the result of the proof.
-- **The results can also be equal.** Some goals are not about the result. For example, the code can give a helper function a number outside of its type.
+- **The results can also be equal.** A goal is about the results only if `is_result` is `true`. Another goal can fail for a different reason: for example, the code gives a helper function a number outside of its type. So a different result confirms only the goals with `is_result`, also if another goal has the same arguments.
+- **An old report has no `witness` and no `is_result`.** Then treat the input as `unavailable`.
 - **Check the arguments before you use them.** `arguments_from` in [`witness.py`](../src/pyfv/witness.py) does this. It needs the parameters of the approved model, and rejects each other name, type, order or form.
 
 ## Issues

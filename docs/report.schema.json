@@ -386,8 +386,7 @@
         "status",
         "answers",
         "display_values",
-        "is_inside_loop",
-        "witness"
+        "is_inside_loop"
       ],
       "properties": {
         "name": {
@@ -444,8 +443,12 @@
           "description": "True if the goal is about one step of a loop, or about the end of it. Such a goal starts from any loop totals and any loop item. So its values are not a complete input, and real inputs perhaps never reach them.",
           "type": "boolean"
         },
+        "is_result": {
+          "description": "True if the goal compares the results of the code and the model. Another goal can fail although both results are equal. A report of an earlier version does not contain this field.",
+          "type": "boolean"
+        },
         "witness": {
-          "description": "The input for which the goal fails, for a program. It is null if no solver refuted the goal.",
+          "description": "The input for which the goal fails, for a program. It is null if no solver refuted the goal. A report of an earlier version does not contain this field.",
           "anyOf": [
             {
               "type": "null"

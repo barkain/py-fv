@@ -214,6 +214,7 @@ def report_as_json(report: Report) -> dict[str, Any]:
                 "answers": dict(check.answers),
                 "display_values": {name: short(text) for name, text in check.example.items()},
                 "is_inside_loop": check.is_inside_loop,
+                "is_result": check.is_result,
                 "witness": check.witness and witness_as_json(check.witness),
             }
             for check in report.checks
