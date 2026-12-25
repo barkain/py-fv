@@ -1,0 +1,688 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/barkain/py-fv/blob/main/docs/report.schema.json",
+  "title": "The report of `pyfv --format json`",
+  "description": "Version 1. A new field can appear without a new version. A reader must reject another version, and a value that is not in an enum.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "scope",
+    "complete",
+    "run",
+    "subjects",
+    "comparison",
+    "issues",
+    "next_action",
+    "exit_code"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "scope": {
+      "description": "`local`: the run included each registered case and system. `partial`: it left out at least one.",
+      "enum": [
+        "local",
+        "partial"
+      ]
+    },
+    "complete": {
+      "description": "Each selected case and system has a result or was skipped on request, and the comparison ran if `--base` asked for it. The results can be failures.",
+      "type": "boolean"
+    },
+    "run": {
+      "description": "How the run started.",
+      "type": "object",
+      "required": [
+        "versions",
+        "project",
+        "options",
+        "head",
+        "dirty"
+      ],
+      "properties": {
+        "versions": {
+          "description": "The versions of the tools, or null if a version is not known.",
+          "type": "object",
+          "required": [
+            "python",
+            "pyfv",
+            "z3",
+            "cvc5",
+            "tlc"
+          ],
+          "properties": {
+            "python": {
+              "type": "string"
+            },
+            "pyfv": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "z3": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cvc5": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tlc": {
+              "type": "string"
+            }
+          }
+        },
+        "project": {
+          "description": "The folder, as on the command line.",
+          "type": "string"
+        },
+        "options": {
+          "description": "The options of the command.",
+          "type": "object",
+          "required": [
+            "only",
+            "tla",
+            "base",
+            "accept_model_changes"
+          ],
+          "properties": {
+            "only": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tla": {
+              "type": "boolean"
+            },
+            "base": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "accept_model_changes": {
+              "type": "boolean"
+            }
+          }
+        },
+        "head": {
+          "description": "Always null in version 1. py-fv does not say which commit it checked.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dirty": {
+          "description": "Always null in version 1.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "subjects": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/case"
+          },
+          {
+            "$ref": "#/$defs/system"
+          }
+        ]
+      }
+    },
+    "comparison": {
+      "description": "Null without `--base`.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/comparison"
+        }
+      ]
+    },
+    "issues": {
+      "description": "The reasons why a part of the check is not available. With an issue, the exit code is 2.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/issue"
+      }
+    },
+    "next_action": {
+      "description": "A suggestion. It is never a permission to merge.",
+      "enum": [
+        "none",
+        "run_full",
+        "investigate",
+        "review",
+        "hold"
+      ]
+    },
+    "exit_code": {
+      "description": "The same exit code as the process.",
+      "enum": [
+        0,
+        1,
+        2,
+        3
+      ]
+    }
+  },
+  "$defs": {
+    "case": {
+      "description": "A registered case.",
+      "type": "object",
+      "required": [
+        "project",
+        "kind",
+        "name",
+        "references",
+        "required",
+        "methods"
+      ],
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "kind": {
+          "const": "case"
+        },
+        "name": {
+          "type": "string"
+        },
+        "references": {
+          "description": "The registration.",
+          "type": "object",
+          "required": [
+            "code",
+            "model",
+            "rules"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "rules": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "required": {
+          "const": [
+            "prove"
+          ]
+        },
+        "methods": {
+          "description": "One result for each required method.",
+          "type": "object",
+          "required": [
+            "prove"
+          ],
+          "properties": {
+            "prove": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/prove"
+                },
+                {
+                  "$ref": "#/$defs/not_run"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "system": {
+      "description": "A registered TLA+ system.",
+      "type": "object",
+      "required": [
+        "project",
+        "kind",
+        "name",
+        "references",
+        "required",
+        "methods"
+      ],
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "kind": {
+          "const": "system"
+        },
+        "name": {
+          "type": "string"
+        },
+        "references": {
+          "description": "The registration.",
+          "type": "object",
+          "required": [
+            "spec",
+            "operators"
+          ],
+          "properties": {
+            "spec": {
+              "type": "string"
+            },
+            "operators": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "required": {
+          "const": [
+            "tlc"
+          ]
+        },
+        "methods": {
+          "description": "One result for each required method.",
+          "type": "object",
+          "required": [
+            "tlc"
+          ],
+          "properties": {
+            "tlc": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/tlc"
+                },
+                {
+                  "$ref": "#/$defs/not_run"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "not_run": {
+      "description": "There is no result. `SKIPPED`: a system without `--tla`. `NOT RUN`: an issue stopped the run before this check.",
+      "type": "object",
+      "required": [
+        "summary"
+      ],
+      "properties": {
+        "summary": {
+          "enum": [
+            "SKIPPED",
+            "NOT RUN"
+          ]
+        }
+      }
+    },
+    "prove": {
+      "description": "The result of a proof. Only `PROVED` is a success.",
+      "type": "object",
+      "required": [
+        "summary",
+        "reason",
+        "goal_count",
+        "goals",
+        "not_compared"
+      ],
+      "properties": {
+        "summary": {
+          "enum": [
+            "PROVED",
+            "FAILED",
+            "NOT TRANSLATABLE",
+            "NOT CHECKED"
+          ]
+        },
+        "reason": {
+          "description": "Why there are no goals, for `NOT TRANSLATABLE` and `NOT CHECKED`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "goal_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "goals": {
+          "description": "All goals, in the order of the proof.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/goal"
+          }
+        },
+        "not_compared": {
+          "description": "The functions that both the code and the model use. The proof does not compare them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "goal": {
+      "description": "One goal.",
+      "type": "object",
+      "required": [
+        "name",
+        "where",
+        "status",
+        "answers",
+        "display_values",
+        "is_inside_loop"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "where": {
+          "description": "The file name and the line, or null for a goal about the complete function.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "`proved`: both solvers proved it. `open`: a solver gave no answer. `conflict`: the solvers contradict each other.",
+          "enum": [
+            "proved",
+            "refuted",
+            "open",
+            "conflict"
+          ]
+        },
+        "answers": {
+          "description": "The answer of each solver.",
+          "type": "object",
+          "required": [
+            "z3",
+            "cvc5"
+          ],
+          "properties": {
+            "z3": {
+              "enum": [
+                "proved",
+                "refuted",
+                "no answer"
+              ]
+            },
+            "cvc5": {
+              "enum": [
+                "proved",
+                "refuted",
+                "no answer"
+              ]
+            }
+          }
+        },
+        "display_values": {
+          "description": "Values from z3 that break the goal, as text for a person. They are not Python code. The object is empty if z3 gave none.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "is_inside_loop": {
+          "description": "True if the goal is about one step of a loop, or about the end of it. Such a goal starts from any loop totals and any loop item. So its values are not a complete input, and real inputs perhaps never reach them.",
+          "type": "boolean"
+        }
+      }
+    },
+    "tlc": {
+      "description": "The result of TLC. Only `CHECKED` is a success, and only for the size in the .cfg file.",
+      "type": "object",
+      "required": [
+        "summary",
+        "states",
+        "checks_deadlock",
+        "details",
+        "omitted_details"
+      ],
+      "properties": {
+        "summary": {
+          "enum": [
+            "CHECKED",
+            "FAILED",
+            "OPEN",
+            "NOT TRANSLATABLE"
+          ]
+        },
+        "states": {
+          "description": "The number of different states, only for `CHECKED`.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "checks_deadlock": {
+          "description": "Only for `CHECKED`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "omitted_details": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "comparison": {
+      "description": "The comparison of the specification with the base version.",
+      "type": "object",
+      "required": [
+        "status",
+        "commit",
+        "needs_approval",
+        "items"
+      ],
+      "properties": {
+        "status": {
+          "description": "A new case is a change too, but it needs no approval.",
+          "enum": [
+            "unchanged",
+            "changed",
+            "unavailable"
+          ]
+        },
+        "commit": {
+          "description": "The base commit, or null if the comparison is not available.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "needs_approval": {
+          "description": "This does not depend on `--accept-model-changes`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/item"
+          }
+        }
+      }
+    },
+    "item": {
+      "description": "One case, system or other project. It can be a case that this version removed.",
+      "type": "object",
+      "required": [
+        "kind",
+        "name",
+        "summary",
+        "needs_approval",
+        "details",
+        "omitted_details",
+        "old_model"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "case",
+            "system",
+            "project"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "summary": {
+          "enum": [
+            "MODEL UNCHANGED",
+            "MODEL CHANGED",
+            "MODEL NOT COMPARED",
+            "MODEL DEPENDS ON THE CODE",
+            "NEW CASE",
+            "CASE REMOVED",
+            "SPECIFICATION UNCHANGED",
+            "SPECIFICATION CHANGED",
+            "SPECIFICATION NOT COMPARED",
+            "NEW SYSTEM",
+            "SYSTEM REMOVED",
+            "PROJECT REMOVED",
+            "PROJECT NOT COMPARED",
+            "CHANGED IN ANOTHER PROJECT"
+          ]
+        },
+        "needs_approval": {
+          "type": "boolean"
+        },
+        "details": {
+          "description": "The changed files, or the reason.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "omitted_details": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "old_model": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/old_model"
+            }
+          ]
+        }
+      }
+    },
+    "old_model": {
+      "description": "The check of the new code with the old specification. It never replaces an approval.",
+      "type": "object",
+      "required": [
+        "agrees",
+        "message",
+        "old_files",
+        "prove"
+      ],
+      "properties": {
+        "agrees": {
+          "description": "True: every goal is proved. False: the results are different for real inputs. Null: this is not certain, for example because a goal is open or not translatable, because only a goal inside a loop is refuted, or because `old_files` is not empty.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "old_files": {
+          "description": "Old files that this check also used for the code. Then the result is not about the exact new code.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "prove": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/prove"
+            }
+          ]
+        }
+      }
+    },
+    "issue": {
+      "description": "A reason for the exit code 2.",
+      "type": "object",
+      "required": [
+        "code",
+        "message",
+        "subjects"
+      ],
+      "properties": {
+        "code": {
+          "enum": [
+            "project_not_found",
+            "invalid_registration",
+            "no_match",
+            "program_error",
+            "not_independent",
+            "tool_error",
+            "base_unavailable",
+            "nothing_checked"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "subjects": {
+          "type": "array",
+          "items": {
+            "description": "A case or a system.",
+            "type": "object",
+            "required": [
+              "kind",
+              "name"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "case",
+                  "system"
+                ]
+              },
+              "name": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

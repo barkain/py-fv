@@ -24,6 +24,7 @@ packages = ["src/pyfv"]
 [dependency-groups]
 dev = [
     "hypothesis>=6.100",
+    "jsonschema>=4.23",
     "mypy>=1.13",
     "pytest>=8",
     "pytest-xdist>=3.9.0",
@@ -49,6 +50,6 @@ strict = true
 mypy_path = "src:examples"
 
 [[tool.mypy.overrides]]
-module = ["z3.*", "cvc5.*"]
+module = ["z3.*", "cvc5.*", "jsonschema.*"]
 ignore_missing_imports = true
 follow_imports = "skip"

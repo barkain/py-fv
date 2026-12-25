@@ -1,0 +1,80 @@
+# The JSON report
+
+A program, such as a CI job or a coding agent, can read the result of a run as JSON:
+
+```bash
+pyfv . --only billing --format json
+```
+
+The option changes only the standard output. The checks, the exit code and the messages on the standard error stay the same. Without the option, py-fv prints text as before.
+
+The standard output contains exactly one JSON object. The output of the project goes to the standard error.
+
+[`report.schema.json`](report.schema.json) describes each field. These examples are real output of the [billing example](../examples/README.md):
+
+| Example | Situation | Exit code |
+| --- | --- | --- |
+| [`proved.json`](reports/proved.json) | The code is correct. | 0 |
+| [`failed.json`](reports/failed.json) | `price - paid` is replaced by `price` in the code. | 1 |
+| [`error.json`](reports/error.json) | The base version does not exist. | 2 |
+| [`review.json`](reports/review.json) | The model changed, and gives the same results as before. | 3 |
+
+## How to read it
+
+Read the fields in this order:
+
+1. **`schema_version`** must be `1`. Reject another version.
+2. **`exit_code`** is the same as the exit code of the process. `0` is the only success.
+3. **`complete`** is `false` if a selected check has no result, or if the comparison did not run. `issues` gives the reason.
+4. **`scope`** is `local` if the run included each registered case and system. It is `partial` with `--only`, and also if a system was skipped because `--tla` is missing.
+5. **`subjects`** contains each selected case and system with its result.
+6. **`comparison`** contains the result of `--base`. It is `null` without this option.
+
+A report can contain a failed proof, a changed model and an issue at the same time. So look at all three.
+
+| Question | Answer in the report |
+| --- | --- |
+| Is the code proved? | `methods.prove.summary` is `PROVED`. |
+| Which goal failed? | The entries of `methods.prove.goals` with a `status` other than `proved`. The text form shows equal failures only one time, but this list contains all of them. |
+| Did TLC check the system? | `methods.tlc.summary` is `CHECKED`. `SKIPPED` means that `--tla` is missing. |
+| Did a check not run? | The summary is `NOT RUN`. |
+| Did the specification change? | `comparison.needs_approval` is `true`. This does not depend on `--accept-model-changes`. |
+| Does the new code agree with the old model? | `old_model.agrees` in `comparison.items`: `true`, `false`, or `null` if this is not certain. It does not replace the approval. |
+
+`next_action` is a suggestion:
+
+| Value | Meaning |
+| --- | --- |
+| `none` | All checks passed, and the run was complete. |
+| `run_full` | The checks passed, but the run left out something: a case, a system or the comparison with `--base`. |
+| `investigate` | A check failed. |
+| `review` | A person must approve a changed specification. |
+| `hold` | The check could not run completely. |
+
+## Issues
+
+An issue always gives the exit code 2. The results before the issue stay in the report.
+
+| Code | Reason |
+| --- | --- |
+| `project_not_found` | The folder of the project does not exist. |
+| `invalid_registration` | `pyproject.toml` contains an error. |
+| `no_match` | No case or system has the name after `--only`, or nothing is registered. |
+| `program_error` | Python cannot import the project, or the project stops its process. |
+| `not_independent` | The code and the model of a case use each other. |
+| `tool_error` | TLC cannot run, for example because Java is missing. |
+| `base_unavailable` | The comparison with `--base` is not possible. |
+| `nothing_checked` | No selected case or system was checked. |
+
+## Limits of version 1
+
+- **The report is not a permission to merge.** A program can write any JSON file. A CI system must run py-fv itself, and decide with its own rules.
+- **The report does not name the checked commit.** `head` and `dirty` are always `null`. The runner knows them, and must add them.
+- **`display_values` are texts for a person.** They are not Python code, so do not evaluate them. If `is_inside_loop` is `true`, the goal starts from any loop totals and any loop item. Then the values are not a complete input, and perhaps no input reaches them. z3 can also give no values, and then the object is empty.
+- **`old_model.agrees` is `null` in many cases.** It is `false` only if a goal about the results is refuted outside a loop. It is also `null` if the check used an old file for the new code. `message` and `prove` contain the details.
+- **Another run can show other values** for the same failure.
+- **`where` contains only the name of a file**, and not its folder.
+- **Long texts are shorter in the report.** After 10,000 characters, a text ends with the number of the missing ones. `omitted_details` counts the missing lines.
+- **Some errors give no report.** Examples are an unknown option, a signal and an unexpected error of py-fv. The standard output is then empty, and the exit code is not 0. Treat a missing or incorrect report as a failure.
+
+A later version of py-fv can add a field without a new `schema_version`. So ignore a field that you do not know. But reject an unknown value of a field with a fixed list, for example `summary`.

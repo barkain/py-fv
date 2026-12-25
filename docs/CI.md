@@ -140,7 +140,8 @@ For a changed model, py-fv also checks the new code with the old files of the sp
 | --- | --- |
 | `The new code agrees with the old specification` | The change of the model did not change the results. |
 | `The new code agrees with the old specification, if it uses the old version of X` | The code also uses the file X, and this file changed. This is not a proof about the exact new code. |
-| `The new code does not agree with the old specification` | The message shows values that cause a difference. |
+| `The new code does not agree with the old specification` | The results are different for some inputs. If the message also contains `if it uses the old version of X`, this is not certain for the exact new code. |
+| `py-fv does not know whether the new code agrees with the old specification` | A goal failed, but this does not show different results. For example, the loop totals have new names, or a failure inside a loop starts from totals that no input reaches. |
 | `The old specification contains X, the file of the code` | This check is not possible, because it would use the old code. |
 
 ## Exit codes
@@ -151,6 +152,8 @@ For a changed model, py-fv also checks the new code with the old files of the sp
 | 1 | py-fv did not prove a goal. |
 | 2 | The check cannot run, or it checked nothing. |
 | 3 | A person must approve a changed specification. |
+
+The option `--format json` prints the same results for a program. It does not change the exit code. The [report guide](REPORT.md) describes the format.
 
 ## Set up GitHub Actions
 

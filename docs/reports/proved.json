@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "scope": "partial",
+  "complete": true,
+  "run": {
+    "versions": {
+      "python": "3.13.18",
+      "tlc": "1.7.4",
+      "pyfv": "0.1.0",
+      "z3": "5.5.0.0",
+      "cvc5": "1.5.0"
+    },
+    "project": "examples",
+    "options": {
+      "only": "billing",
+      "tla": false,
+      "base": null,
+      "accept_model_changes": false
+    },
+    "head": null,
+    "dirty": null
+  },
+  "subjects": [
+    {
+      "project": "examples",
+      "kind": "case",
+      "name": "billing",
+      "references": {
+        "code": "shop.billing:additional_charge",
+        "model": "models.billing:additional_charge",
+        "rules": null
+      },
+      "required": [
+        "prove"
+      ],
+      "methods": {
+        "prove": {
+          "summary": "PROVED",
+          "reason": null,
+          "goal_count": 3,
+          "goals": [
+            {
+              "name": "additional_charge return type",
+              "where": "billing.py:4",
+              "status": "proved",
+              "answers": {
+                "z3": "proved",
+                "cvc5": "proved"
+              },
+              "display_values": {},
+              "is_inside_loop": false
+            },
+            {
+              "name": "additional_charge return type",
+              "where": "billing.py:4",
+              "status": "proved",
+              "answers": {
+                "z3": "proved",
+                "cvc5": "proved"
+              },
+              "display_values": {},
+              "is_inside_loop": false
+            },
+            {
+              "name": "result equals the model",
+              "where": null,
+              "status": "proved",
+              "answers": {
+                "z3": "proved",
+                "cvc5": "proved"
+              },
+              "display_values": {},
+              "is_inside_loop": false
+            }
+          ],
+          "not_compared": []
+        }
+      }
+    }
+  ],
+  "comparison": null,
+  "issues": [],
+  "next_action": "run_full",
+  "exit_code": 0
+}

@@ -119,7 +119,7 @@ A failure has these parts:
 - `result.discount` is the field that is not correct.
 - `z3` and `cvc5` are the answers of the two solvers.
 - The second line gives values that cause the failure. The values can be different on your computer.
-- A name that starts with `total` is a value from the loop, not an input. In this example, the discount is 9899 and the subtotal is 10001 after the loop.
+- A name that starts with `total` is a value from the loop, not an input. The same is true for `loop item`. In this example, the discount is 9899 and the subtotal is 10001 after the loop.
 
 Correct the first failure first. The other goals can depend on it.
 

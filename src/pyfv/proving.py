@@ -58,15 +58,39 @@ class Report:
     def failures(self) -> tuple[Check, ...]:
         return tuple(c for c in self.checks if c.status is not Status.PROVED)
 
+    @property
+    def has_other_result(self) -> bool:
+        """Return True if real inputs exist for which the code and the model differ.
+
+        Another refuted goal does not show this. For example, a loop can start with other totals
+        and still return the same result.
+        """
+        return any(
+            check.status is Status.REFUTED and check.is_result and not check.is_inside_loop
+            for check in self.checks
+        )
+
+    @property
+    def verdict(self) -> str:
+        if self.untranslatable:
+            return "NOT TRANSLATABLE"
+        if self.depends_on_code:
+            return "NOT CHECKED"
+        return "PROVED" if self.ok else "FAILED"
+
+    @property
+    def reason(self) -> str | None:
+        """Return the reason why there are no goals."""
+        if self.untranslatable:
+            return self.untranslatable
+        return f"{self.depends_on_code}, so the proof is trivial" if self.depends_on_code else None
+
     def lines(self, name: str) -> list[str]:
         """Describe the verdict about a case for a person."""
-        if self.untranslatable:
-            return [f"{name}: NOT TRANSLATABLE", f"  {self.untranslatable}"]
-        if self.depends_on_code:
-            return [f"{name}: NOT CHECKED", f"  {self.depends_on_code}, so the proof is trivial"]
+        if self.reason:
+            return [f"{name}: {self.verdict}", f"  {self.reason}"]
         proved = len(self.checks) - len(self.failures)
-        verdict = "PROVED" if self.ok else "FAILED"
-        found = [f"{name}: {verdict} ({proved}/{len(self.checks)} goals)"]
+        found = [f"{name}: {self.verdict} ({proved}/{len(self.checks)} goals)"]
         if self.shared:
             found.append(f"  Not compared, because both sides use it: {', '.join(self.shared)}")
         first = {(check.name, check.where): check for check in reversed(self.failures)}
@@ -76,10 +100,10 @@ class Report:
             found.append(f"  {check.status}: {check.name}{place} ({answers})")
             if check.example:
                 found.append("    " + ", ".join(f"{k}={v}" for k, v in check.example.items()))
-        if any(key.startswith("total ") for c in self.failures for key in c.example):
+        if any(check.is_inside_loop and check.example for check in self.failures):
             found.append(
-                "  Note: `total` values describe an unfinished loop. "
-                "Real inputs may never reach them."
+                "  Note: a loop goal starts from any `total` and any `loop item`. "
+                "Real inputs may never reach these values."
             )
         return found
 
@@ -178,7 +202,8 @@ def translate(code: Function, model: Function, rules: Function | None) -> list[G
         a, b = translator.split_loop(code, inputs), translator.split_loop(model, inputs)
         if a is None and b is None:
             expected = translator.call(model, inputs)
-            compare(translator, "result", translator.call(code, inputs), expected)
+            result = translator.call(code, inputs)
+            compare(translator, "result", result, expected, is_result=True)
             require_rules(translator, rules, expected, inputs)
         elif a is not None and b is not None:
             lockstep(translator, a, b, rules, inputs)
@@ -202,6 +227,7 @@ def lockstep(t: Translator, code: Loop, model: Loop, rules: Function | None, inp
     if code.iterable != model.iterable:
         raise Untranslatable("the loops go over different parameters")
     compare_state(t, "before the loop", code.start, model.start)
+    t.is_inside_loop = True  # until the end, because the totals after the loop are unknown too
 
     state = {name: like(value, name) for name, value in model.start.items()}
     # Each constructor call has the rules of its class as goals, so the totals keep the rules.
@@ -215,7 +241,7 @@ def lockstep(t: Translator, code: Loop, model: Loop, rules: Function | None, inp
         compare_state(t, "each item", code.step(code_state, item), model.step(state, item))
     with t.given("the loop totals", *known):
         expected = model.finish(state)
-        compare(t, "result", code.finish(code_state), expected)
+        compare(t, "result", code.finish(code_state), expected, is_result=True)
         require_rules(t, rules, expected, inputs)
 
 
@@ -273,14 +299,17 @@ def compare_state(t: Translator, name: str, code: Env, model: Env) -> None:
         compare(t, f"{name}: {key}", a[key], b[key])
 
 
-def compare(t: Translator, name: str, code: Value, model: Value) -> None:
+def compare(
+    t: Translator, name: str, code: Value, model: Value, *, is_result: bool = False
+) -> None:
     if isinstance(code, Record) and isinstance(model, Record) and code.cls is model.cls:
         for key in model.fields:
-            compare(t, f"{name}.{key}", code.fields[key], model.fields[key])
+            ours, theirs = code.fields[key], model.fields[key]
+            compare(t, f"{name}.{key}", ours, theirs, is_result=is_result)
     elif isinstance(code, Record) or isinstance(model, Record) or code.sort() != model.sort():
         raise Untranslatable(f"{name}: the code and the model have different types")
     else:
-        t.require(f"{name} equals the model", "", code == model)
+        t.require(f"{name} equals the model", "", code == model, is_result=is_result)
 
 
 find_generated()

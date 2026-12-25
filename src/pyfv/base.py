@@ -14,22 +14,80 @@ import shutil
 import tempfile
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from pathlib import Path
 
 from pyfv.config import Case, ProgramError, System, read_cases, read_systems
 from pyfv.git import checkout, common_version, files, git, link_other_files, reason_against
-from pyfv.proving import decide
+from pyfv.proving import Report, decide
 from pyfv.snapshot import MISSING, File, Snapshot, Tree, fingerprint
 from pyfv.tla import spec_files
 from pyfv.worker import Cases, Described, Specification, Systems, run
 
 
+class Summary(StrEnum):
+    """The result of a comparison."""
+
+    MODEL_UNCHANGED = "MODEL UNCHANGED"
+    MODEL_CHANGED = "MODEL CHANGED"
+    MODEL_NOT_COMPARED = "MODEL NOT COMPARED"
+    MODEL_DEPENDS_ON_THE_CODE = "MODEL DEPENDS ON THE CODE"
+    NEW_CASE = "NEW CASE"
+    CASE_REMOVED = "CASE REMOVED"
+    SPECIFICATION_UNCHANGED = "SPECIFICATION UNCHANGED"
+    SPECIFICATION_CHANGED = "SPECIFICATION CHANGED"
+    SPECIFICATION_NOT_COMPARED = "SPECIFICATION NOT COMPARED"
+    NEW_SYSTEM = "NEW SYSTEM"
+    SYSTEM_REMOVED = "SYSTEM REMOVED"
+    PROJECT_REMOVED = "PROJECT REMOVED"
+    PROJECT_NOT_COMPARED = "PROJECT NOT COMPARED"
+    CHANGED_IN_ANOTHER_PROJECT = "CHANGED IN ANOTHER PROJECT"
+
+    @property
+    def is_unchanged(self) -> bool:
+        return self in (Summary.MODEL_UNCHANGED, Summary.SPECIFICATION_UNCHANGED)
+
+
+@dataclass(frozen=True, slots=True)
+class OldModel:
+    """The check of the new code with the old specification. It never replaces an approval."""
+
+    message: str
+    files: tuple[str, ...] = ()  # the old files that the new code also uses
+    report: Report | None = None  # None if this check is not possible
+
+    @property
+    def agrees(self) -> bool | None:
+        """Tell if the new code and the old model agree. None means that this is not certain."""
+        if self.report is None or self.files:  # an old file is not a part of the new code
+            return None
+        if self.report.ok:
+            return True
+        return False if self.report.has_other_result else None
+
+
 @dataclass(frozen=True, slots=True)
 class Comparison:
-    case: str
-    summary: str
+    name: str
+    summary: Summary
     details: tuple[str, ...] = ()
     needs_approval: bool = False
+    old_model: OldModel | None = None
+
+    @property
+    def kind(self) -> str:
+        """Tell what the name means: a case, a system, or something in another project."""
+        if "PROJECT" in self.summary:
+            return "project"
+        return "case" if "CASE" in self.summary or "MODEL" in self.summary else "system"
+
+    def lines(self) -> list[str]:
+        lines = [*self.details]
+        if self.old_model:
+            lines.append(self.old_model.message)
+            report = self.old_model.report
+            lines += report.lines(self.name) if report and not report.ok else []
+        return lines
 
 
 class BaseError(Exception):
@@ -72,7 +130,9 @@ def compare_with_base(tree: Tree, ref: str, after: Described) -> tuple[str, list
             for name, case in new[0].items()
         ]
         comparisons += [
-            Comparison(name, "CASE REMOVED", needs_approval=True) for name in old[0].keys() - new[0]
+            Comparison(name, Summary.CASE_REMOVED, needs_approval=True)
+            for name in old[0]
+            if name not in new[0]
         ]
         comparisons += [
             compare_system(name, old[1].get(name), new[1].get(name), before, after, base, tree)
@@ -110,19 +170,19 @@ def other_projects(base: Tree, tree: Tree, *, is_new: bool) -> list[Comparison]:
         except ProgramError as error:
             if before != after or not is_same_place:
                 why = (f"the base version is not correct: {error}", *details)
-                found.append(Comparison(str(folder), "PROJECT NOT COMPARED", why, True))
+                found.append(Comparison(str(folder), Summary.PROJECT_NOT_COMPARED, why, True))
             continue
         new: Registered = {}, {}
         if is_same_place:
             with suppress(ProgramError):
                 new = registered(replace(tree, project=tree.root / folder))
         if any(old) and not any(new):
-            found.append(Comparison(str(folder), "PROJECT REMOVED", details, True))
+            found.append(Comparison(str(folder), Summary.PROJECT_REMOVED, details, True))
         elif is_new:
             cases = [name for name, case in old[0].items() if new[0].get(name) != case]
             systems = [name for name, system in old[1].items() if new[1].get(name) != system]
             found += [
-                Comparison(f"{folder}: {name}", "CHANGED IN ANOTHER PROJECT", details, True)
+                Comparison(f"{folder}: {name}", Summary.CHANGED_IN_ANOTHER_PROJECT, details, True)
                 for name in (*cases, *systems)
             ]
     return found
@@ -146,14 +206,15 @@ def compare_system(
     tree: Tree,
 ) -> Comparison:
     if new is None:
-        return Comparison(name, "SYSTEM REMOVED", needs_approval=True)
+        return Comparison(name, Summary.SYSTEM_REMOVED, needs_approval=True)
     if old is None:
-        return Comparison(name, "NEW SYSTEM", ("review the specification and its .cfg file",))
+        details = ("review the specification and its .cfg file",)
+        return Comparison(name, Summary.NEW_SYSTEM, details)
     current = readable(after[f"system {name}"])
     if current.installed:
-        return installed(name, "SPECIFICATION", current)
+        return installed(name, Summary.SPECIFICATION_NOT_COMPARED, current)
     if isinstance(before, str):
-        return not_compared(name, "SPECIFICATION", before)
+        return not_compared(name, Summary.SPECIFICATION_NOT_COMPARED, before)
     earlier = before[f"system {name}"]
     changes = [] if old == new else ["registration"]
     files_before = earlier.files | tla_files(base, old)
@@ -161,8 +222,8 @@ def compare_system(
     changes += sorted(changed_files(files_before, files_after).values())
     changes += [earlier.problem] if earlier.problem else []
     if not changes:
-        return Comparison(name, "SPECIFICATION UNCHANGED")
-    return Comparison(name, "SPECIFICATION CHANGED", tuple(changes), needs_approval=True)
+        return Comparison(name, Summary.SPECIFICATION_UNCHANGED)
+    return Comparison(name, Summary.SPECIFICATION_CHANGED, tuple(changes), needs_approval=True)
 
 
 def tla_files(tree: Tree, system: System) -> Snapshot:
@@ -186,16 +247,16 @@ def readable(specification: Specification) -> Specification:
     return specification
 
 
-def installed(name: str, what: str, found: Specification) -> Comparison:
+def installed(name: str, summary: Summary, found: Specification) -> Comparison:
     """Git does not contain this version, so a change could stay unnoticed."""
     details = ("Python uses an installed package, and not a file of this repository:",)
-    return Comparison(name, f"{what} NOT COMPARED", details + found.installed, needs_approval=True)
+    return Comparison(name, summary, details + found.installed, needs_approval=True)
 
 
-def not_compared(name: str, what: str, reason: str) -> Comparison:
+def not_compared(name: str, summary: Summary, reason: str) -> Comparison:
     """The old specification can have another meaning, so a person must look at it."""
     details = (f"The base version does not run here: {reason}",)
-    return Comparison(name, f"{what} NOT COMPARED", details, needs_approval=True)
+    return Comparison(name, summary, details, needs_approval=True)
 
 
 def compare_case(
@@ -210,27 +271,28 @@ def compare_case(
     # Compare the paths too, because one file can have two module names.
     if after.code in {file.path for file in after.files.values()}:
         details = (f"the model uses {after.code}, so the model is not independent",)
-        return Comparison(name, "MODEL DEPENDS ON THE CODE", details, needs_approval=True)
+        return Comparison(name, Summary.MODEL_DEPENDS_ON_THE_CODE, details, needs_approval=True)
     readable(after)
     if after.installed:
-        return installed(name, "MODEL", after)
+        return installed(name, Summary.MODEL_NOT_COMPARED, after)
     if old is None:
-        return Comparison(name, "NEW CASE", ("review the model and its types",))
+        return Comparison(name, Summary.NEW_CASE, ("review the model and its types",))
     if isinstance(before, str):
-        return not_compared(name, "MODEL", before)
+        return not_compared(name, Summary.MODEL_NOT_COMPARED, before)
 
     earlier = before[f"case {name}"]
     changes = [f"registration: {k}" for k in ("code", "model", "rules") if old[k] != new[k]]
     changes += sorted(changed_files(earlier.files, after.files).values())
     if not changes and not earlier.problem:
-        return Comparison(name, "MODEL UNCHANGED")
+        return Comparison(name, Summary.MODEL_UNCHANGED)
+    old_model = None
     if earlier.problem:
         changes.append(f"The old model is not complete: {earlier.problem}")
     elif any(file.digest == MISSING for file in earlier.files.values()):
         changes.append("The old model needs files that are not in the base version.")
     elif old.code == new.code:
-        changes += check_old_model(name, earlier.files, after, base, tree)
-    return Comparison(name, "MODEL CHANGED", tuple(changes), needs_approval=True)
+        old_model = check_old_model(name, earlier.files, after, base, tree)
+    return Comparison(name, Summary.MODEL_CHANGED, tuple(changes), True, old_model)
 
 
 def changed_files(before: Snapshot, after: Snapshot) -> dict[str, str]:
@@ -247,7 +309,7 @@ def changed_files(before: Snapshot, after: Snapshot) -> dict[str, str]:
 
 def check_old_model(
     name: str, before: Snapshot, after: Specification, base: Tree, new: Tree
-) -> list[str]:
+) -> OldModel:
     """Tell the reviewer if the new code still agrees with the old specification.
 
     This uses a copy of the new version, in which all files of the specification are the old ones.
@@ -270,25 +332,32 @@ def check_old_model(
         try:
             answer = run(copy, {name: read_cases(copy.project)[name]}, {}, compare=True)
         except ProgramError as error:
-            return [f"The new code does not run with the old specification: {error}"]
+            return OldModel(f"The new code does not run with the old specification: {error}")
     # The program can choose its files, so look at the ones that it really uses.
     used = answer.described
     if isinstance(used, str):
-        return [f"The new code does not run with the old specification: {used}"]
+        return OldModel(f"The new code does not run with the old specification: {used}")
     if used[f"case {name}"].files != before:
-        return ["The new code does not use the files of the old specification."]
+        return OldModel("The new code does not use the files of the old specification.")
     # The code can use a file of the old specification too, for example a type. If this is the
     # file of the code itself, then the check would use the old code.
     replaced = changed_files(after.files_of_code, used[f"case {name}"].files_of_code)
     if after.code in replaced or used[f"case {name}"].code != after.code:
         reason = f"The old specification contains {after.code}, the file of the code"
-        return [f"{reason}. So it cannot check the new code."]
-    condition = f", if it uses the old version of {', '.join(sorted(replaced))}" if replaced else ""
-    report = decide(answer.cases[name])
+        return OldModel(f"{reason}. So it cannot check the new code.")
+    return old_model_of(decide(answer.cases[name]), tuple(sorted(replaced)))
+
+
+def old_model_of(report: Report, old_files: tuple[str, ...]) -> OldModel:
+    condition = f", if it uses the old version of {', '.join(old_files)}" if old_files else ""
     if report.ok:
-        return [f"The new code agrees with the old specification{condition}."]
-    text = f"The new code does not agree with the old specification{condition}:"
-    return [text, *report.lines(name)]
+        text = f"The new code agrees with the old specification{condition}."
+    elif report.has_other_result:
+        text = f"The new code does not agree with the old specification{condition}:"
+    else:
+        start = "py-fv does not know whether the new code agrees with the old specification"
+        text = f"{start}{condition}:"
+    return OldModel(text, old_files, report)
 
 
 def place(tree: Tree, path: str) -> Path:
