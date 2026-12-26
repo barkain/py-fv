@@ -14,7 +14,7 @@ from projects import DOCS, Json
 
 from pyfv.inputs import InputError, read_inputs
 from pyfv.proving import NO_GOALS
-from pyfv.reports import proofs_in
+from pyfv.reports import arguments_of, proofs_in
 from pyfv.schema import INPUT, REPORT, check, check_form
 from pyfv.strict_json import FormError
 
@@ -208,8 +208,80 @@ def test_a_report_of_a_project_without_cases() -> None:
     """The comparison is the only result, for example after a person removed each case."""
     item = report_in("review")["comparison"]["items"][1]
     item |= {"summary": "CASE REMOVED", "details": [], "old_model": None}
-    changes = {"subjects": [], "comparison.items": [item], f"{OPTIONS}.only": None}
+    other = compared("old: job", "CHANGED IN ANOTHER PROJECT", kind="project", details=["x"])
+    changes = {"subjects": [], "comparison.items": [item, other], f"{OPTIONS}.only": None}
     assert proofs_in(changed("review", changes | {"scope": "local"})) == []
+
+
+def test_two_changes_in_another_project() -> None:
+    """A case and a system of another project can have the same name."""
+    item = compared("old: job", "CHANGED IN ANOTHER PROJECT", kind="project", details=["x"])
+    report = report_in("review")
+    report["comparison"]["items"] += [item, item]
+    assert len(proofs_in(report)) == 1
+
+
+def goals_in(report: Json) -> list[Json]:
+    [subject] = report["subjects"]
+    found: list[Json] = subject["methods"]["prove"]["goals"]
+    return found
+
+
+def older(report: Json, *fields: str) -> list[Json]:
+    """Remove the parts that an older version did not write. Return the goals of the old model."""
+    for option in ("replay", "save"):
+        del report["run"]["options"][option]
+    del report["subjects"][0]["fingerprints"]
+    old: list[Json] = report["comparison"]["items"][1]["old_model"]["prove"]["goals"]
+    for goal in (*goals_in(report), *old):
+        for field in ("result_path", *fields):
+            del goal[field]
+    return old
+
+
+@pytest.mark.parametrize("field", ["is_result", "witness"])
+def test_a_goal_between_two_versions(field: str) -> None:
+    """One version added both fields."""
+    report = report_in("review")
+    older(report, field)
+    with pytest.raises(FormError, match="is_result or witness is missing$"):
+        proofs_in(report)
+
+
+def test_only_a_candidate_is_an_exact_input() -> None:
+    report = report_in("failed")
+    assert [[a.value for a in found] for found in arguments_of(report)] == [[2, 1]]
+    [goal] = [each for each in goals_in(report) if each["witness"]]
+    goal["witness"] = {"status": "unavailable", "reason": "no values", "arguments": []}
+    assert arguments_of(report) == []
+
+
+def test_the_field_of_the_result_and_the_version() -> None:
+    """Exactly the reports with the option `--replay` name the field."""
+    new, old = report_in("proved"), report_in("review")
+    del goals_in(new)[0]["result_path"]
+    first, *_ = older(old)
+    first["result_path"] = []
+    for report in (new, old):
+        with pytest.raises(FormError, match="result_path is missing or not correct$"):
+            proofs_in(report)
+
+
+def test_older_reports_with_an_old_model() -> None:
+    """Only the first reports do not say which goals are about the results."""
+    report = report_in("review")
+    older(report)
+    assert len(proofs_in(report)) == 1
+    old = report["comparison"]["items"][1]["old_model"]
+    old["agrees"] = False
+    with pytest.raises(FormError, match="^billing: agrees is not correct$"):
+        proofs_in(report)
+    report = report_in("review")
+    goal, *_ = older(report, "is_result", "witness")
+    goal |= {"status": "refuted", "answers": {"z3": "refuted", "cvc5": "refuted"}}
+    old = report["comparison"]["items"][1]["old_model"]
+    old["agrees"], old["prove"]["summary"] = False, "FAILED"
+    assert len(proofs_in(report)) == 1
 
 
 @pytest.mark.parametrize(

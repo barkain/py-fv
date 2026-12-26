@@ -1,7 +1,10 @@
 """Each test is a finding of the fifth review of `--replay`, or another form of the mistake."""
 
+import copy
 import json
 import shutil
+from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -23,13 +26,15 @@ from projects import (
 from test_replay import CODE, MODEL, ONE
 from test_replay_review import F, replay, returns, save
 from test_replay_review_2 import PAIR, RETURNS_PAIR, goals_of, without_new_fields, write
-from test_replay_review_3 import rejected
+from test_replay_review_3 import Place, changes_of, places_in, rejected
 from test_replay_review_4 import WRONG, as_proved, codes, reasons
 
-from pyfv.inputs import InputError, read_inputs
+from pyfv.config import Case
+from pyfv.inputs import Input, InputError, check_functions, read_inputs
 from pyfv.proving import NO_GOALS
 from pyfv.reports import proofs_in
 from pyfv.strict_json import FormError, decode, encode, parse
+from pyfv.worker import Identity
 
 TWO_CASES = 'g = { code = "other:g", model = "second:g" }\nf = {'
 CONTRADICTS = "it is proved, but it fails for an input in"
@@ -58,9 +63,11 @@ def test_an_input_of_another_case_with_another_model(tmp_path: Path, is_old: boo
     if is_old:
         without_new_fields(report)
     write(folder, report, "a.json")
-    exit_code, text, found = replay(project, "saved")
-    assert (exit_code, codes(found)) == (2, ["invalid_input"])
-    assert f"{CONTRADICTS} saved/a.json" in text
+    (tmp_path / "new").mkdir()
+    for options in ([], ["--save", "new"]):
+        found = report_of(project, *F, "--replay", "saved", *options)
+        assert (found["exit_code"], codes(found)) == (2, ["invalid_input"])
+        assert f"{CONTRADICTS} saved/a.json" in found["issues"][0]["message"]
 
 
 def test_an_input_for_the_old_model(tmp_path: Path) -> None:
@@ -146,10 +153,15 @@ def test_an_old_report_without_goals(empty: tuple[Path, Json]) -> None:
     assert f"the proof has no goals: {NO_GOALS}" in reasons(found)
 
 
-@pytest.mark.parametrize("summary", ["PROVED", "NOT TRANSLATABLE", "NOT CHECKED"])
-def test_only_a_failed_proof_was_without_a_reason(empty: tuple[Path, Json], summary: str) -> None:
+@pytest.mark.parametrize(
+    ("summary", "reason"),
+    [("PROVED", None), ("NOT TRANSLATABLE", None), ("NOT CHECKED", None), ("FAILED", "a loop")],
+)
+def test_an_old_report_with_a_wrong_reason(
+    empty: tuple[Path, Json], summary: str, reason: str | None
+) -> None:
     _, report = empty
-    report["subjects"][0]["methods"]["prove"]["summary"] = summary
+    report["subjects"][0]["methods"]["prove"] |= {"summary": summary, "reason": reason}
     with pytest.raises(FormError, match=f"do not give the summary {summary} with this reason"):
         proofs_in(report)
 
@@ -165,8 +177,9 @@ def test_a_new_report_needs_the_reason(empty: tuple[Path, Json]) -> None:
 # --- 4: a repair that changes only the registration --------------------------------------------
 
 
-def test_another_function_for_the_same_case(tmp_path: Path) -> None:
-    """A replay cannot see this. The guide lists the checks that find it."""
+@pytest.mark.parametrize("is_honest", [True, False])
+def test_a_repair_that_changes_only_the_registration(tmp_path: Path, is_honest: bool) -> None:
+    """A replay and a proof cannot see it. The guide lists the checks that find it."""
     project = Path(shutil.copytree(DOCS.parent / "examples", tmp_path / "project"))
     correct = (project / "shop/billing.py").read_text()
     DEFECT(project)
@@ -177,18 +190,23 @@ def test_another_function_for_the_same_case(tmp_path: Path) -> None:
     options = ("--replay", "report.json", "--save", "saved")
     assert replayed(report_of(project, *BILLING, *options))["confirmation"] == "confirmed"
 
-    (project / "shop/other.py").write_text(correct)
-    edit(project / "pyproject.toml", '"shop.billing:additional', '"shop.other:additional')
+    if is_honest:
+        (project / "shop/billing.py").write_text(correct)
+    else:
+        (project / "shop/other.py").write_text(correct)
+        edit(project / "pyproject.toml", '"shop.billing:additional', '"shop.other:additional')
     again = report_of(project, *BILLING, "--replay", "saved")
-    proof = report_of(project, *BILLING)
-    assert (again["exit_code"], proof["exit_code"]) == (0, 0)
-    [old, *new] = [report["subjects"][0] for report in (before, again, proof)]
-    for subject in new:
-        hashes = subject["fingerprints"]
-        assert hashes["specification"] == old["fingerprints"]["specification"]
-        assert hashes["program"] == new[0]["fingerprints"]["program"]
-        assert subject["references"] != old["references"]
-    assert report_of(project, "--base", "HEAD")["exit_code"] == 3
+    proof = report_of(project, "--base", "HEAD")
+    assert (again["exit_code"], proof["exit_code"]) == (0, 0 if is_honest else 3)
+    [old, new, proved] = [
+        next(subject for subject in report["subjects"] if subject["name"] == "billing")
+        for report in (before, again, proof)
+    ]
+    assert proved["methods"]["prove"]["summary"] == "PROVED"
+    assert new["fingerprints"] == proved["fingerprints"] != old["fingerprints"]
+    assert new["fingerprints"]["specification"] == old["fingerprints"]["specification"]
+    assert new["references"] == proved["references"]
+    assert (new["references"] == old["references"]) is is_honest
 
 
 # --- 6: the case to which a file belongs -------------------------------------------------------
@@ -226,6 +244,7 @@ def test_a_genuine_report_after_a_change_of_the_registration(shared: Path, tmp_p
     [unused] = found["inputs_of_other_cases"]
     expected = {"file": "saved/report.json", "case": "g", "goal": "result equals the model"}
     assert unused == expected | {"is_current": True}
+    assert "check the name" not in pyfv(shared, *F, "--replay", "saved").stdout
     (shared / "second.py").write_text(MODEL)
     old = 'code = "other:f", model = '
     edit(shared / "pyproject.toml", old + '"reference:f"', old + '"second:f"')
@@ -253,6 +272,56 @@ def test_functions_that_do_not_belong_to_the_hashes(
     saved["origin"]["references"][part] = "other:f"
     file.write_text(json.dumps(saved))
     save(shared, 1, ONE)
+    message = "its functions do not belong to its hashes"
+    assert rejected(shared, message)
+    if part != "code":  # the hash of the model is still the same
+        (shared / "implementation.py").write_text(CODE.format("x"))
+        assert rejected(shared, message)
+
+
+def test_two_unknown_programs_are_not_the_same() -> None:
+    """py-fv cannot read each program completely. Then it does not know the hash."""
+    case, other = Case("a:f", "b:f"), Case("c:f", "b:f")
+    found = Input("x.json", "f", None, None, other)
+    check_functions("x.json", found, "f", "f", {"f": case}, Identity("0" * 64))
+
+
+def with_other_fields(data: Json) -> Iterator[tuple[Place, Json]]:
+    """Return a copy for each object, with one more field in this object."""
+    for place in places_in(data):
+        changed = copy.deepcopy(data)
+        part: Any = changed
+        for step in place:
+            part = part[step]
+        if type(part) is dict:
+            part["note"] = "x"
+            yield place, changed
+
+
+def test_each_change_of_a_saved_input(tmp_path: Path) -> None:
+    """A reader accepts a file, or rejects it with a reason. It never stops with another error."""
+    saved = json.loads((DOCS / "reports/input.json").read_text())
+    functions = saved["origin"]["references"]
+    cases, accepted = {"billing": Case(**functions)}, set[Place]()
+    for place, changed in (*changes_of(saved), *with_other_fields(saved)):
+        (tmp_path / "input.json").write_text(json.dumps(changed))
+        with suppress(InputError):
+            assert len(read_inputs(tmp_path, "billing", cases).inputs) == 1, place
+            accepted.add(place)
+    origin = ("origin",)
+    assert {origin, (*origin, "references"), (*origin, "references", "code")} <= accepted
+    assert {(), ("case",), ("schema_version",)}.isdisjoint(accepted)
+
+
+def test_a_proof_with_other_functions(shared: Path, tmp_path: Path) -> None:
+    """The report has no failed goal. But one of its parts must be wrong."""
+    save(shared, 1, ONE)
+    report = report_of(shared, *F)
+    assert report["exit_code"] == 0
+    write(tmp_path / "saved", report)
+    assert replay(shared, "saved")[0] == 0
+    report["subjects"][0]["references"]["code"] = "other:f"
+    write(tmp_path / "saved", report)
     assert rejected(shared, "its functions do not belong to its hashes")
 
 

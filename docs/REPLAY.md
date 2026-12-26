@@ -137,24 +137,24 @@ Put the files into your repository, and let a person review them. Protect the fo
 
 For example, a CI job can start a coding agent for a failure that is real. The value `confirmed` alone is not enough for this.
 
+The job must have a fixed plan: the project, all required cases and systems with their registered functions, the approved commit, and the files that a repair can change. Nobody who writes the repair can change this plan.
+
 **Before the repair**, this program must check:
 
 1. **Its own runs.** It has both JSON reports, of the proof and of the replay, from its own runs. Nobody who writes the repair can change these files.
-2. **The correct case.** Both reports are about the intended project and the intended case.
+2. **The correct case.** Both reports are about the project and a case of the plan. `references` in both reports are the functions in the plan.
 3. **Two complete runs.** Both processes stop with the exit code 1. In both reports, `exit_code` is the same number, `complete` is `true`, and `issues` is empty. A replay can be `confirmed` and still have the exit code 2, for example with the issue `not_saved`.
 4. **The same report.** `sha256` in `reports` is the hash of the report of the proof.
-5. **The same functions.** Both `fingerprints` are equal in the two reports.
+5. **The same program.** Both `fingerprints` are equal in the two reports.
 6. **The same goals.** `inputs` contains exactly the goals of the proof with a `status` other than `proved`.
 7. **A saved regression.** Each entry has a file in `saved_as`. This file has the same arguments and the same `specification`.
 8. **The strict rules.** Their action is `repair`. For example, an open goal gives `investigate`. See [GATE.md](GATE.md).
 
-The job must have a fixed plan: the project, all required cases and systems with their registered functions, the approved commit, and the files that a repair can change. Nobody who writes the repair can change this plan.
-
 **After the repair**, it must check:
 
 1. **Only permitted files.** The repair changes only the files in the plan. `pyproject.toml`, the models, the rules, their types and the saved inputs are never in this list. A change of the registration needs the review of a person who did not write the repair.
-2. **One version.** The replay, the proof and the later merge are about exactly the same commit. `fingerprints.program` of the case is equal in the new reports of the replay and the proof.
-3. **The same functions.** `references` in both new reports are exactly the functions in the plan. A regression works for each function that is registered for the case. So somebody can register a correct copy, and all other checks pass. But the program still uses the wrong function.
+2. **One version.** This program starts a new replay and a new proof itself. The replay, the proof and the later merge are about exactly the same commit. `fingerprints.program` of the case is equal in the new reports of the replay and the proof.
+3. **The same functions.** `references` in both new reports are exactly the functions in the plan. A regression works for each function that is registered for the case. So somebody can register a correct copy of the function. Then the regressions and the proof pass, but the program still uses the wrong function.
 4. **The same specification.** `fingerprints.specification` is still the approved hash. An agent can also change the model until it agrees with the wrong code. The proof then passes, and only this check, `--base` and the `stale` regressions show the change.
 5. **The regressions.** No saved file is missing or changed, and their replay stops with the exit code 0.
 6. **The complete proof.** A normal run with `--base` and the approved commit stops with the exit code 0, and `subjects` contains everything in the plan. This run does not use `--only`, `--replay` or `--accept-model-changes`. It uses `--tla` if the plan contains a system. A regression is only one input. The option `--base` gives the exit code 3 if the registration of a case changed, or if a case is missing.

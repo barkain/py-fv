@@ -55,8 +55,11 @@ class Summary(StrEnum):
     @property
     def is_present(self) -> bool:
         """Return True if it is about a case or a system that this version registers."""
-        is_removed = self in (Summary.CASE_REMOVED, Summary.SYSTEM_REMOVED)
-        return self.kind != "project" and not is_removed
+        return self.kind != "project" and not self.is_removed
+
+    @property
+    def is_removed(self) -> bool:
+        return self in (Summary.CASE_REMOVED, Summary.SYSTEM_REMOVED)
 
     @property
     def kind(self) -> str:

@@ -18,7 +18,7 @@ from typing import Any, NoReturn
 from pyfv.config import Case
 from pyfv.outcome import Data, OutcomeError, check_outcome, is_comparable, is_different
 from pyfv.proving import Translation
-from pyfv.reports import Proof, arguments_of, check_proofs, proofs_in
+from pyfv.reports import Proof, arguments_of, check_proofs, functions_in, proofs_in
 from pyfv.schema import INPUT, check_form
 from pyfv.solve import Check, Status
 from pyfv.strict_json import FormError, parse, require
@@ -278,7 +278,7 @@ def from_saved(file: str, data: dict[str, Any]) -> Input:
     except OutcomeError as error:
         raise InputError(f"expected: {error}") from error
     require(is_comparable(expected), "expected: the model must return a value")
-    program, functions = data["origin"]["program"], Case(**data["origin"]["references"])
+    program, functions = data["origin"]["program"], functions_in(data["origin"]["references"])
     origin = file, data["case"], data["specification"], program, functions
     return Input(*origin, arguments_in(data["arguments"]), expected=expected)
 

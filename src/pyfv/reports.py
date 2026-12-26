@@ -222,8 +222,7 @@ def comparison_in(item: dict[str, Any], *, is_old: bool) -> Comparison:
     require(is_correct, f"{name}: needs_approval is not correct")
     is_correct = old is None or summary is Summary.MODEL_CHANGED
     require(is_correct, f"{name}: only a changed model has an old model")
-    is_removed = summary in (Summary.CASE_REMOVED, Summary.SYSTEM_REMOVED)
-    has_details = not summary.is_unchanged and not is_removed
+    has_details = not summary.is_unchanged and not summary.is_removed
     require(bool(item["details"]) == has_details, f"{name}: details is not correct")
     return Comparison(name, summary, tuple(item["details"]), old_model)
 
@@ -232,8 +231,7 @@ def comparison_in(item: dict[str, Any], *, is_old: bool) -> Comparison:
 
 
 def proof_in(name: str, subject: dict[str, Any], result: dict[str, Any], *, is_old: bool) -> Proof:
-    used = subject["references"]
-    case = Case(used["code"], used["model"], used["rules"])
+    case = functions_in(subject["references"])
     if result["summary"] == NOT_RUN:
         return Proof(name, case, Report(()), "the proof did not run")
     report = report_in(name, result, is_old=is_old)
@@ -246,6 +244,10 @@ def proof_in(name: str, subject: dict[str, Any], result: dict[str, Any], *, is_o
     has_program = specification is not None and result["summary"] != "NOT TRANSLATABLE"
     require((program is not None) == has_program, f"{name}: the fingerprints are not complete")
     return Proof(name, case, report, problem, specification, program)
+
+
+def functions_in(references: dict[str, Any]) -> Case:
+    return Case(references["code"], references["model"], references["rules"])
 
 
 def report_in(name: str, proof: dict[str, Any], *, is_old: bool) -> Report:
