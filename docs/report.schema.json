@@ -880,6 +880,27 @@
             "none"
           ]
         },
+        "reports": {
+          "description": "Each report that gave an input. A confirmation belongs only to these files, so compare `sha256` with the report that you have.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "file",
+              "sha256"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        },
         "inputs": {
           "description": "One entry for each failed goal of a report, or for each saved input.",
           "type": "array",

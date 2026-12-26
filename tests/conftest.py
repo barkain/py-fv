@@ -8,7 +8,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-from projects import git
+from projects import BILLING, DEFECT, failed_report, git
 
 from pyfv import Report, Untranslatable
 from pyfv.proving import decide, translation_of
@@ -45,6 +45,14 @@ def project(tmp_path: Path) -> Path:
     for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
         git(folder, *command)
     return folder
+
+
+@pytest.fixture
+def failed(project: Path) -> Path:
+    """The project with the billing defect. Next to it is the report."""
+    DEFECT(project)
+    failed_report(project, *BILLING)
+    return project
 
 
 def prove_alone(function: Callable[..., Any], rules: Callable[..., bool] | None = None) -> Report:

@@ -15,7 +15,21 @@ from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator
-from projects import DEFECT, DOCS, SCHEMA, VALIDATOR, Json, pyfv, write_case
+from projects import (
+    BILLING,
+    DEFECT,
+    DOCS,
+    SCHEMA,
+    VALIDATOR,
+    Json,
+    edit,
+    failed_report,
+    outcomes,
+    pyfv,
+    replayed,
+    report_of,
+    write_case,
+)
 from referencing import Registry, Resource
 
 from pyfv import gate, inputs
@@ -40,49 +54,6 @@ SAVED_SCHEMA = json.loads((DOCS / "input.schema.json").read_text())
 Draft202012Validator.check_schema(SAVED_SCHEMA)
 NEIGHBOUR: Any = (SCHEMA["$id"], Resource.from_contents(SCHEMA))
 SAVED = Draft202012Validator(SAVED_SCHEMA, registry=Registry().with_resources([NEIGHBOUR]))
-BILLING = ("--only", "billing")
-
-
-def edit(file: Path, old: str, new: str) -> None:
-    text = file.read_text()
-    assert old in text
-    file.write_text(text.replace(old, new))
-
-
-def report_of(project: Path, *options: str) -> Json:
-    run = pyfv(project, *options, "--format", "json")
-    report: Json = json.loads(run.stdout)
-    VALIDATOR.validate(report)
-    assert report["exit_code"] == run.returncode
-    return report
-
-
-def replayed(report: Json) -> Json:
-    [subject] = report["subjects"]
-    assert subject["required"] == ["prove"]
-    assert subject["methods"]["prove"] == {"summary": "NOT RUN"}, "a replay is never a proof"
-    assert (report["scope"], "PROVED" in json.dumps(report)) == ("replay", False)
-    found: Json = subject["methods"]["replay"]
-    return found
-
-
-def outcomes(report: Json) -> list[str]:
-    return [item["outcome"] for item in replayed(report)["inputs"]]
-
-
-def failed_report(project: Path, *options: str) -> Json:
-    report = report_of(project, *options)
-    assert report["exit_code"] == 1
-    (project.parent / "report.json").write_text(json.dumps(report))
-    return report
-
-
-@pytest.fixture
-def failed(project: Path) -> Path:
-    """The project with the billing defect. Next to it is the report."""
-    DEFECT(project)
-    failed_report(project, *BILLING)
-    return project
 
 
 # --- From a failed proof to a regression -------------------------------------------------------
@@ -142,7 +113,7 @@ def test_a_name_that_imitates_a_result(tmp_path: Path) -> None:
     project = write_case(tmp_path / "project", code, MODEL)
     specification = report_of(project)["subjects"][0]["fingerprints"]["specification"]
     source = {"program": None}
-    save(tmp_path / "saved", "f", specification, [NUMBER], ONE, source)
+    save(tmp_path / "saved", {}, "f", specification, [NUMBER], ONE, source)
     text = pyfv(project, "--only", "f", "--replay", "saved").stdout
     lines = text.splitlines()
     assert lines[0] == "f: DIFFERENT RESULTS (0/1 inputs are equal)"
@@ -183,7 +154,7 @@ def test_a_check_runs_no_function(tmp_path: Path) -> None:
         assert pyfv(project, *options).returncode == 1
     assert not (tmp_path / "it_ran").exists()
     hashes = report_of(project)["subjects"][0]["fingerprints"]
-    save(tmp_path / "saved", "f", hashes["specification"], [NUMBER], ONE, {"program": None})
+    save(tmp_path / "saved", {}, "f", hashes["specification"], [NUMBER], ONE, {"program": None})
     assert outcomes(report_of(project, "--only", "f", "--replay", "saved")) == ["different"]
     assert (tmp_path / "it_ran").exists()
 
@@ -226,7 +197,7 @@ def test_a_model_that_uses_the_code(project: Path) -> None:
     edit(project / "pyproject.toml", '"models.billing:', '"shop.again:')
     (project / "shop/again.py").write_text("from shop.billing import additional_charge\n")
     source = {"program": None}
-    save(project.parent / "saved", "billing", "0" * 64, [], ONE, source)
+    save(project.parent / "saved", {}, "billing", "0" * 64, [], ONE, source)
     report = report_of(project, *BILLING, "--replay", "saved")
     assert [issue["code"] for issue in report["issues"]] == ["not_independent"]
 
@@ -279,7 +250,9 @@ def run_code(folder: Path, code: str, model: str = MODEL, *, seconds: int = 20) 
     tree = Tree(project, project, frozenset(), (str(project), *sys.path), project)
     given = Input("file", HASH, None, [NUMBER], goal="a goal")
     case = Case("implementation:f", "reference:f")
-    [item] = replay(tree, case, Identity(HASH, None, (X,), files), [given], seconds)
+    functions = {f"{name}:f": (file, "f") for name, (file, _) in files.items()}
+    identity = Identity(HASH, None, (X,), files, functions)
+    [item] = replay(tree, case, identity, [given], seconds)
     return item
 
 
@@ -378,7 +351,7 @@ def test_a_stopped_checker_stops_the_function(tmp_path: Path) -> None:
     code = "def f(x: int) -> int:\n    while True: open('alive', 'a').write('x')\n"
     project = write_case(tmp_path / "project", code, MODEL)
     hashes = report_of(project)["subjects"][0]["fingerprints"]
-    save(tmp_path / "saved", "f", hashes["specification"], [NUMBER], ONE, {"program": None})
+    save(tmp_path / "saved", {}, "f", hashes["specification"], [NUMBER], ONE, {"program": None})
     command = [sys.executable, "-m", "pyfv.cli", "project", "--only", "f", "--replay", "saved"]
     checker = subprocess.Popen(command, cwd=tmp_path, stderr=subprocess.DEVNULL)
     file = tmp_path / "alive"
@@ -408,7 +381,7 @@ def test_code_that_py_fv_cannot_translate(tmp_path: Path) -> None:
     before = report_of(project)["subjects"][0]
     assert before["methods"]["prove"]["summary"] == "NOT TRANSLATABLE"
     specification = before["fingerprints"]["specification"]
-    save(tmp_path / "saved", "f", specification, [NUMBER], ONE, {"program": None})
+    save(tmp_path / "saved", {}, "f", specification, [NUMBER], ONE, {"program": None})
     assert outcomes(report_of(project, "--only", "f", "--replay", "saved")) == ["equal"]
 
 
@@ -505,7 +478,7 @@ def test_equal_arguments_run_only_once(tmp_path: Path) -> None:
     items = replay(tree, Case("implementation:f", "reference:f"), identity, given)
     assert [(item.outcome, item.confirms_goal) for item in items] == [("different", True)] * 2
     assert (project / "runs").read_text() == "xx", "the code runs two times"
-    items = module.save_differences(tmp_path / "saved", "f", identity, items)
+    items = module.save_differences(tmp_path / "saved", {}, "f", identity, items)
     [file] = (tmp_path / "saved").iterdir()
     assert [item.saved_as for item in items] == [str(file)] * 2
     assert json.loads(file.read_text())["origin"]["goals"] == ["first", "second"]
@@ -538,13 +511,13 @@ def test_a_goal_about_one_field(tmp_path: Path) -> None:
     [item] = replayed(report)["inputs"]
     assert (item["goal"], item["confirms_goal"]) == ("result.price equals the model", True)
     assert item["model"]["returned"]["class"] == "bills.Bill"
-    # The same report, but the solver says that the other field is different.
+    # Somebody changes the report: the solver says that the other field is different.
     wrong = json.loads((tmp_path / "report.json").read_text())
     for goal in wrong["subjects"][0]["methods"]["prove"]["goals"]:
         goal["result_path"] = ["tax"]
     (tmp_path / "wrong.json").write_text(json.dumps(wrong))
-    [item] = replayed(report_of(project, "--only", "f", "--replay", "wrong.json"))["inputs"]
-    assert (item["outcome"], item["confirms_goal"]) == ("contradiction", False)
+    [issue] = report_of(project, "--only", "f", "--replay", "wrong.json")["issues"]
+    assert issue["code"] == "invalid_input"
     write_case(project, BILL.format("x + 1", "y + 0"), BILL.format("x", "y"))  # another program
     [item] = replayed(report_of(project, "--only", "f", "--replay", "wrong.json"))["inputs"]
     assert (item["outcome"], item["confirms_goal"]) == ("different", False)
@@ -664,12 +637,12 @@ def test_only_a_new_difference_is_saved(tmp_path: Path) -> None:
         *((given, outcome) for outcome in Outcome if outcome is not Outcome.DIFFERENT),
     ):
         item = Item(source, outcome, None, (argument,), ONE, TWO)
-        assert module.save_differences(folder, "f", identity, [item]) == [item]
+        assert module.save_differences(folder, {}, "f", identity, [item]) == [item]
     assert not folder.exists()
     # Another goal has the same arguments, but this input does not show its failure.
     different = Item(given, Outcome.DIFFERENT, None, (argument,), ONE, TWO)
     other = replace(different, input=replace(given, goal="other"), outcome=Outcome.CONTRADICTION)
-    first, second = module.save_differences(folder, "f", identity, [different, other])
+    first, second = module.save_differences(folder, {}, "f", identity, [different, other])
     assert first.saved_as is not None
     assert second.saved_as is None
     assert json.loads(Path(first.saved_as).read_text())["origin"]["goals"] == ["a goal"]
@@ -812,31 +785,38 @@ def test_arguments_that_the_model_does_not_allow(
 
 def report(goals: list[Json], **subject: Any) -> Json:
     hashes = {"specification": HASH, "program": HASH}
-    found = {"kind": "case", "name": "f", "fingerprints": hashes, **subject}
-    return {"schema_version": 1, "subjects": [found | {"methods": {"prove": {"goals": goals}}}]}
+    methods = {"prove": {"goal_count": len(goals), "goals": goals}}
+    found = {"kind": "case", "name": "f", "fingerprints": hashes, "methods": methods}
+    return {"schema_version": 1, "subjects": [found | subject]}
 
 
 WITNESS = {"status": "candidate", "reason": None, "arguments": [NUMBER]}
-GOAL = {"name": "result", "status": "refuted", "result_path": [], "witness": WITNESS}
+GOAL = {
+    "name": "result",
+    "status": "refuted",
+    "answers": {"z3": "refuted", "cvc5": "refuted"},
+    "is_inside_loop": False,
+    "is_result": True,
+    "result_path": [],
+    "witness": WITNESS,
+}
+PROVED = {"status": "proved", "answers": {"z3": "proved", "cvc5": "proved"}, "witness": None}
+CONFLICT = {"status": "conflict", "answers": {"z3": "refuted", "cvc5": "proved"}}
 
 
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
-        ({"result_path": None}, "not about the results"),
+        ({"result_path": None, "is_result": False}, "not about the results"),
         ({"witness": WITNESS | {"status": "intermediate"}}, "no exact input"),
         ({"witness": WITNESS | {"status": "incomplete"}}, "no exact input"),
-        ({"witness": None}, "no witness"),
-        ({"result_path": ...}, "no witness"),  # a report from the version before `result_path`
     ],
 )
 def test_a_failed_goal_without_an_input_stays_in_the_list(
     tmp_path: Path, change: Json, reason: str
 ) -> None:
     file = tmp_path / "report.json"
-    proved, conflict = GOAL | {"status": "proved"}, GOAL | {"status": "conflict"}
-    changed = {name: value for name, value in (GOAL | change).items() if value is not ...}
-    file.write_text(json.dumps(report([GOAL, proved, changed, conflict])))
+    file.write_text(json.dumps(report([GOAL, GOAL | PROVED, GOAL | change, GOAL | CONFLICT])))
     first, second, third = read_inputs(file, "f").inputs
     assert (first.arguments, first.problem) == (third.arguments, None) == ([NUMBER], None)
     assert second.arguments is None
@@ -856,9 +836,24 @@ def test_a_report_that_is_not_valid(tmp_path: Path) -> None:
     two["subjects"] *= 2
     for content in (
         two,
+        report([GOAL], methods={"prove": {"goal_count": 2, "goals": [GOAL]}}),
         report([GOAL | {"status": None}]),
         report([GOAL | {"name": 1}]),
         report([GOAL | {"result_path": [1]}]),
+        report([GOAL | {"result_path": [1], "is_result": False}]),
+        report([GOAL | {"result_path": None}]),
+        report([GOAL | {"is_result": False}]),
+        report([GOAL | {"is_inside_loop": True}]),
+        report([GOAL | {"is_inside_loop": None}]),
+        report([GOAL | PROVED | {"is_inside_loop": None}]),
+        report([{name: value for name, value in GOAL.items() if name != "result_path"}]),
+        report([GOAL | {"status": "proved"}]),
+        report([GOAL | {"answers": {"z3": "refuted"}}]),
+        report([GOAL | {"answers": {"z3": "refuted", "cvc5": "wrong"}}]),
+        report([GOAL | {"answers": {"z3": "refuted", "cvc5": []}}]),
+        report([GOAL | {"answers": PROVED["answers"]}]),
+        report([GOAL | {"witness": None}]),
+        report([GOAL | PROVED | {"witness": WITNESS}]),
         report([GOAL | {"witness": "candidate"}]),
         report([GOAL | {"witness": WITNESS | {"arguments": None}}]),
         report([GOAL], fingerprints={"specification": "x", "program": HASH}),
@@ -873,13 +868,14 @@ def test_a_report_that_is_not_valid(tmp_path: Path) -> None:
 def test_the_name_of_a_saved_file(tmp_path: Path) -> None:
     """A project can use any text as a name, also a path."""
     name = "../../x y"
-    file = save(tmp_path / "saved", name, HASH, [NUMBER], ONE, {"program": None})
+    file = save(tmp_path / "saved", {}, name, HASH, [NUMBER], ONE, {"program": None})
     assert file.parent == tmp_path / "saved"
     assert re.fullmatch(r"______x_y-[0-9a-f]{16}\.json", file.name)
     assert read_inputs(tmp_path / "saved", name).inputs[0].expected == ONE
     reviewed = file.read_text().replace('"program": null', '"program": null, "commit": "1"')
     file.write_text(reviewed)
-    assert save(tmp_path / "saved", name, HASH, [NUMBER], ONE, {"program": None}) == file
+    known = read_inputs(tmp_path / "saved", name).saved
+    assert save(tmp_path / "saved", known, name, HASH, [NUMBER], ONE, {"program": None}) == file
     assert file.read_text() == reviewed, "a person can add something to the file"
     keys = {key_of(name, HASH, [NUMBER]), key_of("a", HASH, [NUMBER]), key_of(name, HASH, [])}
     assert len(keys | {key_of(name, "1" * 64, [NUMBER])}) == 4
@@ -897,6 +893,7 @@ def test_an_answer_that_is_not_valid(tmp_path: Path) -> None:
         '{"trial": "1", "outcome": {"returned"',
         json.dumps([]),
         json.dumps({"trial": "2", "outcome": ONE}),
+        f'{{"trial": "1", "outcome": {json.dumps(ONE)}, "outcome": {json.dumps(ONE)}}}',
         json.dumps({"outcome": ONE}),
         json.dumps({"trial": "1"}),
         json.dumps({"trial": "1", "outcome": ONE, "verdict": "PROVED"}),
@@ -922,6 +919,8 @@ def record(**fields: Json) -> Json:
         {"returned": None},
         {"returned": {"type": "int", "value": "1"}, "raised": "x"},
         {"raised": ""},
+        {"raised": "\ud83d\ude00"},
+        {"returned": {"type": "str", "value": "\ud83d\ude00"}},
         {"raised": 1},
         {"returned": {"type": "int", "value": "1.0"}},
         {"returned": {"type": "int", "value": True}},
@@ -967,6 +966,8 @@ def test_values_with_exact_types(make_module: Callable[[str], Any]) -> None:
     assert found_in == [True, True, True, False, False]
     assert is_different(paid[0], ONE, ("by",)), "the difference is before this field"
     assert is_different(paid[0], ERROR, ("by",))
+    twin = {"returned": paid[0]["returned"] | {"class": "a.Paid"}}
+    assert is_different(paid[0], twin, ("by",)), "another class has an equal field"
     assert is_different(raised(KeyError()), raised(LookupError()))
     assert not is_different(raised(KeyError(1)), raised(KeyError(2))), "only the class counts"
     deep: Any = 1
@@ -1040,7 +1041,7 @@ def test_a_model_that_py_fv_cannot_read(tmp_path: Path) -> None:
     assert report_of(project)["subjects"][0]["fingerprints"] == dict.fromkeys(
         ("specification", "program")
     )
-    save(tmp_path / "saved", "f", HASH, [NUMBER], ONE, {"program": None})
+    save(tmp_path / "saved", {}, "f", HASH, [NUMBER], ONE, {"program": None})
     report = report_of(project, "--only", "f", "--replay", "saved")
     [issue] = report["issues"]
     assert (issue["code"], report["exit_code"]) == ("program_error", 2)

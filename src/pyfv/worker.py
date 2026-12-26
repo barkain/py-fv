@@ -25,6 +25,7 @@ from pyfv.cli import program
 from pyfv.config import Case, ProgramError, System, import_program, read_cases, read_systems
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
+from pyfv.limits import limit_resources, run_limited
 from pyfv.proving import Translation, goals_for, parameters_of, translation_of
 from pyfv.snapshot import (
     File,
@@ -38,7 +39,8 @@ from pyfv.snapshot import (
     take,
 )
 from pyfv.solve import Problem
-from pyfv.source import Module, load
+from pyfv.source import Module, load, package_of
+from pyfv.strict_json import decode, encode
 from pyfv.tla import Operators, operators_of
 from pyfv.translate import fresh, rules_of
 from pyfv.witness import Parameter
@@ -63,6 +65,7 @@ class Specification:
 
 type Described = dict[str, Specification]
 type Digests = dict[str, tuple[str, str]]  # module -> its file and the hash of its text
+type Places = dict[str, tuple[str, str]]  # reference -> the file and the name of the function
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +79,7 @@ class Identity:
     program: str | None = None  # everything that the proof reads, so also the code
     parameters: tuple[Parameter, ...] | None = None  # of the model
     files: Digests = field(default_factory=dict)
+    functions: Places = field(default_factory=dict)  # the code and the model
     problem: str | None = None  # why there is no hash of the specification
 
 
@@ -87,36 +91,55 @@ class Answer:
     described: Described | str  # a text says why py-fv cannot compare this version
 
 
-def run(tree: Tree, cases: Cases, systems: Systems, *, compare: bool, show: bool = False) -> Answer:
+def run(
+    tree: Tree,
+    cases: Cases,
+    systems: Systems,
+    *,
+    compare: bool,
+    show: bool = False,
+    seconds: int | None = None,
+) -> Answer:
     """Translate cases and systems of a version. Show the output of the project, or hide it.
 
-    `compare` also describes all cases and systems that the version registers.
+    `compare` also describes all cases and systems that the version registers. `seconds` also sets
+    the other limits of `--replay`.
     """
     tree.folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         request, answer, output = (Path(directory, name) for name in ("ask", "answer", "output"))
-        request.write_bytes(pickle.dumps((tree, cases, systems, compare)))
+        request.write_bytes(pickle.dumps((tree, cases, systems, compare, seconds)))
         command = command_for(tree, "worker", str(request), str(answer))
+        variables = tree.environment(environment())
         sys.stdout.flush()
-        # A pipe would stay open if the project starts a program that continues to run.
-        with output.open("wb") as file:
-            streams = sys.__stderr__ if show else file  # only py-fv writes to the standard output
-            result = subprocess.run(
-                command,
-                cwd=tree.folder,
-                env=tree.environment(environment()),
-                stdin=None if show else subprocess.DEVNULL,
-                stdout=streams,
-                stderr=streams,
-                check=False,
-            )
-        lines = output.read_text(errors="replace").splitlines()
+        if seconds is not None:
+            status, text = run_limited(command, tree.folder, variables, seconds, show=show)
+            if status is None:
+                raise ProgramError(
+                    f"the import and the translation need more than {seconds} seconds"
+                )
+        else:
+            # A pipe would stay open if the project starts a program that continues to run.
+            with output.open("wb") as file:
+                streams = sys.__stderr__ if show else file  # only py-fv uses the standard output
+                status = subprocess.run(
+                    command,
+                    cwd=tree.folder,
+                    env=variables,
+                    stdin=None if show else subprocess.DEVNULL,
+                    stdout=streams,
+                    stderr=streams,
+                    check=False,
+                ).returncode
+            text = output.read_text(errors="replace")
         if not answer.exists():  # the exit code can be 0, for example after `os._exit(0)`
+            lines = text.splitlines()
             reason = f": {lines[-1]}" if lines else ""
-            raise ProgramError(
-                f"the program stops its process with the exit code {result.returncode}{reason}"
-            )
-        content = json.loads(answer.read_text())
+            raise ProgramError(f"the program stops its process with the exit code {status}{reason}")
+        try:
+            content = decode(answer.read_bytes())
+        except ValueError as error:
+            raise ProgramError(f"the answer of the program is not valid: {error}") from error
     if "error" in content:
         raise ProgramError(content["error"])
     expected = {"cases": {*cases}, "identities": {*cases}, "systems": {*systems}}
@@ -148,9 +171,12 @@ def read_translation(content: dict[str, Any]) -> Translation:
 
 
 def read_identity(content: dict[str, Any]) -> Identity:
-    files = {name: (path, digest) for name, (path, digest) in content["files"].items()}
+    pairs = {
+        key: {name: (first, second) for name, (first, second) in content[key].items()}
+        for key in ("files", "functions")
+    }
     parameters = read_parameters(content["parameters"])
-    return Identity(**{**content, "files": files, "parameters": parameters})
+    return Identity(**{**content, **pairs, "parameters": parameters})
 
 
 def read_parameters(items: list[dict[str, Any]] | None) -> tuple[Parameter, ...] | None:
@@ -183,7 +209,9 @@ def read_specification(content: dict[str, Any]) -> Specification:
 def main(request: str, answer: str) -> None:
     """Do the work for `run`. The answer comes last, so it is always complete."""
     sys.argv[:] = ["pyfv"]
-    tree, cases, systems, compare = pickle.loads(Path(request).read_bytes())
+    tree, cases, systems, compare, seconds = pickle.loads(Path(request).read_bytes())
+    if seconds is not None:
+        limit_resources(seconds)
     enter(tree)
     try:
         content = answer_for(tree, cases, systems, compare)
@@ -195,7 +223,7 @@ def main(request: str, answer: str) -> None:
 def finish(answer: str, content: dict[str, Any]) -> NoReturn:
     """Write the answer and stop. A reader never finds a part of an answer."""
     part = Path(answer).with_suffix(".part")
-    part.write_text(json.dumps(content))
+    part.write_bytes(encode(content))
     part.replace(answer)
     for stream in (sys.stdout, sys.stderr):
         with suppress(Exception):  # the project can replace or close it
@@ -251,14 +279,25 @@ def identity_of(case: Case, translation: Translation, modules: set[str]) -> Iden
                 read_everything(load(reference))
             parameters = parameters_of(load(case.model))
         files = {name: digest_of(name) for name in proof.modules | modules}
-        # The folders are different on another computer, so hash only names and texts.
-        texts = {name: digest for name, (_, digest) in files.items()}
+        # The folders are different on another computer, so hash only names and texts. The package
+        # belongs to the text, because each relative import starts there.
+        texts = {name: (digest, package_of(Module(name))) for name, (_, digest) in files.items()}
         specification = hash_of([references, {name: texts[name] for name in proof.modules}])
         is_complete = translation.untranslatable is None
         program = hash_of([case.code, *references, texts]) if is_complete else None
-        return Identity(specification, program, parameters, files)
+        functions = {name: place for name in (case.code, case.model) if (place := place_of(name))}
+        return Identity(specification, program, parameters, files, functions)
     except Exception as error:
         return Identity(problem=f"py-fv cannot read {case.model}: {reason_for(error)}")
+
+
+def place_of(reference: str) -> tuple[str, str] | None:
+    """Return the file and the name of a function. The registration can use another module."""
+    with suppress(Untranslatable):
+        function = load(reference)
+        if path := Module(function.__module__).path:
+            return str(path.resolve()), str(function.__name__)
+    return None
 
 
 def digest_of(module: str) -> tuple[str, str]:

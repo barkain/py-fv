@@ -16,7 +16,8 @@ from subprocess import SubprocessError
 from pyfv.base import BaseError, compare_with_base, in_repository
 from pyfv.config import Case, ProgramError, System, read_cases, read_systems
 from pyfv.git import GitError
-from pyfv.inputs import InputError, read_inputs
+from pyfv.inputs import InputError, check_reports, read_inputs
+from pyfv.limits import SECONDS
 from pyfv.proving import decide
 from pyfv.replay import WITHOUT_RESULT, Replay, replay, save_differences
 from pyfv.reporting import (
@@ -28,6 +29,8 @@ from pyfv.reporting import (
     as_json,
     lines_of,
     lines_of_comparison,
+    one_block,
+    printable,
 )
 from pyfv.snapshot import Tree
 from pyfv.tla import Operators, ToolsError, check_system
@@ -102,14 +105,20 @@ def check_replay(
     assert isinstance(case, Case) and options.replay is not None
     try:
         given = read_inputs(Path(options.replay), name)
-    except InputError as error:
+    except (InputError, OSError) as error:
         raise Stop(Issue("invalid_input", str(error))) from error
+    folder, saved = Path(options.save) if options.save is not None else None, {}
+    try:
+        if folder and folder.exists():
+            saved = read_inputs(folder, name).saved
+    except (InputError, OSError) as error:
+        raise Stop(Issue("not_saved", f"Cannot save an input: {error}", (subject,))) from error
     if not given.inputs:
         raise Stop(Issue("nothing_checked", f"{options.replay} has no failed input for {name}"))
     start = (tuple([str(project), *search_path]), Path.cwd(), tuple(options_of_python))
     tree = Tree(project, project, frozenset(), *start)
     try:
-        answer = run(tree, {name: case}, {}, compare=False, show=True)
+        answer = run(tree, {name: case}, {}, compare=False, show=True, seconds=SECONDS)
     except (ProgramError, OSError) as error:
         raise Stop(Issue("program_error", str(error))) from error
     identity = subject.identity = answer.identities[name]
@@ -117,14 +126,21 @@ def check_replay(
         raise Stop(not_independent([subject]))
     if identity.problem:
         raise Stop(Issue("program_error", identity.problem, (subject,)))
+    try:
+        check_reports(given, identity.program, answer.cases[name].problems)
+    except InputError as error:
+        raise Stop(Issue("invalid_input", str(error), (subject,))) from error
     items = replay(tree, case, identity, given.inputs)
-    if options.save is not None:
+    problem = None
+    if folder:
         try:
-            items = save_differences(Path(options.save), name, identity, items)
-        except OSError as error:
-            raise Stop(Issue("not_saved", f"Cannot save an input: {error}", (subject,))) from error
-    subject.result = Replay(tuple(items), given.others)
+            items = save_differences(folder, saved, name, identity, items)
+        except (InputError, OSError) as error:
+            problem = Issue("not_saved", f"Cannot save an input: {error}", (subject,))
+    subject.result = Replay(tuple(items), given.others, given.reports)
     show(lines_of(subject))
+    if problem:
+        raise Stop(problem)
     if any(item.outcome in WITHOUT_RESULT for item in items):
         message = f"Not all inputs of {name} have a result"
         raise Stop(Issue("incomplete_replay", message, (subject,)))
@@ -185,8 +201,9 @@ def check_one_system(
 
 
 def show_text(lines: list[str]) -> None:
+    """Print each text as exactly one line. A name with `\\n` could imitate a result."""
     if lines:
-        print(*lines, sep="\n", flush=True)
+        print(*map(printable, lines), sep="\n", flush=True)
 
 
 def main(argv: list[str], search_path: list[str], options_of_python: list[str]) -> int:
@@ -246,7 +263,8 @@ def main(argv: list[str], search_path: list[str], options_of_python: list[str]) 
         work(found, search_path, options_of_python, show_text if is_text else lambda _: None)
     except Stop as stop:
         found.issues += stop.issues
-        print(*(issue.message for issue in stop.issues), sep="\n", file=sys.stderr)
+        for issue in stop.issues:
+            print(*map(printable, one_block(issue.message)), sep="\n", file=sys.stderr)
     if not is_text:
         print(as_json(found), flush=True)
     return found.exit_code

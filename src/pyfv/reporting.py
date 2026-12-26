@@ -150,15 +150,15 @@ def lines_of_replay(name: str, result: Replay) -> list[str]:
         lines.append(f"Not used: {result.others} saved inputs of other cases")
     lines.append("This is not a proof. Run the check again without --replay.")
     head = f"{name}: {result.summary} ({equal}/{len(result.items)} inputs are equal)"
-    return [head, *indented(printable(short(line)) for line in lines)]
+    return [head, *indented(short(line) for line in lines)]
 
 
 def lines_of_comparison(ref: str, compared: Compared) -> list[str]:
-    lines = [f"\nSpecification compared with {ref} ({compared.commit[:7]}):"]
+    lines = ["", f"Specification compared with {ref} ({compared.commit[:7]}):"]
     for item in compared.items:
         lines += [f"{item.name}: {item.summary}", *indented(item.lines())]
     if compared.needs_approval:
-        lines.append("\nA person must approve the changes to the specification.")
+        lines += ["", "A person must approve the changes to the specification."]
     return lines
 
 
@@ -166,8 +166,14 @@ def indented(lines: Iterable[str]) -> list[str]:
     return [f"  {line}" for line in lines]
 
 
+def one_block(message: str) -> list[str]:
+    """Indent all lines after the first one. A message can contain text of the project."""
+    first, *others = message.splitlines() or [""]
+    return [first, *indented(others)]
+
+
 def printable(line: str) -> str:
-    """Return exactly one line. The name of a class can contain `\\n`, and then imitate a result."""
+    """Show each character that can start a new line or change the terminal as an escape."""
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in line)
 
 
@@ -276,6 +282,7 @@ def replay_as_json(result: Replay) -> dict[str, Any]:
     return {
         "summary": result.summary,
         "confirmation": result.confirmation,
+        "reports": [{"file": report.file, "sha256": report.digest} for report in result.reports],
         "inputs": [
             {
                 "file": item.input.file,

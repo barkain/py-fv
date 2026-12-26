@@ -9,21 +9,22 @@ import os
 import pickle
 import sys
 import traceback
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from types import CodeType
 from typing import Any
 
 from pyfv.config import ProgramError, import_modules
 from pyfv.isolation import Untranslatable, one_proof
+from pyfv.limits import limit_resources
 from pyfv.outcome import Data, raised, returned
 from pyfv.snapshot import Tree, enter
 from pyfv.source import function_node, load
 from pyfv.witness import Argument, as_call
 from pyfv.worker import Digests, digest_of, finish, reject_copies
 
-MEMORY = 4 * 2**30  # bytes of address space. Only Linux enforces it
-LARGEST_FILE = 10 * 2**20  # bytes, also for the output of the project
 LIMIT_ERRORS = (errno.EFBIG, errno.ENOMEM)
 
 
@@ -35,17 +36,27 @@ class Trial:
     arguments: tuple[Argument, ...]
     files: Digests  # the files that the checker knows
     seconds: int
+    # The file and the name of the other function. It is None if py-fv cannot find this function.
+    # Then its own trial has no outcome.
+    other: tuple[str, str] | None = None
 
 
 def main(request: str, answer: str) -> None:
     sys.argv[:] = ["pyfv"]
     trial: Trial = pickle.loads(Path(request).read_bytes())
     limit_resources(trial.seconds)
+    # Python does not notice each change of a file, so it can use old bytecode. This folder is new,
+    # so Python compiles the source of each module again.
+    sys.pycache_prefix = f"{request}.cache"
     enter(trial.tree)
     process = os.getpid()
     content: dict[str, Any]
     try:
-        content = {"outcome": outcome_of(trial)}
+        with watch(trial.other) as started:
+            outcome = outcome_of(trial)
+        if started:
+            raise Untranslatable("it uses the other function of the case, so this shows nothing")
+        content = {"outcome": outcome}
     except (ProgramError, Untranslatable, ValueError) as error:
         content = {"failure": str(error)}
     if os.getpid() != process:  # `os.fork` made a second process
@@ -53,19 +64,34 @@ def main(request: str, answer: str) -> None:
     finish(answer, {"trial": trial.number, **content})
 
 
-def limit_resources(seconds: int) -> None:
-    """Set limits that the project cannot remove. The checker stops the process after its time."""
-    import resource  # Windows does not have it, and the checker reads this file too
+@contextmanager
+def watch(place: tuple[str, str] | None) -> Iterator[list[str]]:
+    """Notice each start of one function, also through another name or in another thread.
 
-    limits = {resource.RLIMIT_FSIZE: LARGEST_FILE, resource.RLIMIT_CORE: 0}
-    # This stops the process if nobody waits for it any more. Several threads need more.
-    limits[resource.RLIMIT_CPU] = (seconds + 5) * (os.cpu_count() or 1)
-    if sys.platform == "linux":
-        limits[resource.RLIMIT_AS] = MEMORY
-    for kind, limit in limits.items():
-        _, most = resource.getrlimit(kind)
-        limit = limit if most == resource.RLIM_INFINITY else min(limit, most)
-        resource.setrlimit(kind, (limit, limit))
+    The model and the code must be independent. py-fv cannot read each code, so look at what runs.
+    """
+    monitoring, started = sys.monitoring, list[str]()
+    if place is None:
+        yield started
+        return
+    file, name = Path(place[0]), place[1]
+    tool = next((number for number in range(6) if not monitoring.get_tool(number)), None)
+    if tool is None:
+        raise Untranslatable("other tools use all places of sys.monitoring")
+
+    def start(code: CodeType, *_: object) -> object:
+        if code.co_qualname == name and Path(code.co_filename).resolve() == file:
+            started.append(name)
+        return monitoring.DISABLE  # one report for each function is enough
+
+    monitoring.use_tool_id(tool, "pyfv")
+    monitoring.register_callback(tool, monitoring.events.PY_START, start)
+    monitoring.set_events(tool, monitoring.events.PY_START)
+    try:
+        yield started
+    finally:
+        monitoring.set_events(tool, 0)
+        monitoring.free_tool_id(tool)
 
 
 def outcome_of(trial: Trial) -> Data:

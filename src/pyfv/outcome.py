@@ -11,7 +11,7 @@ from typing import Any
 type Data = dict[str, Any]
 
 RETURNED, RAISED = "returned", "raised"
-OTHER = "other"  # a value of a type that py-fv cannot compare
+OTHER = "other"  # a value that py-fv cannot compare
 DEEPEST = 20  # records inside of records
 # Python writes and reads a number of this length without a change of its settings.
 NUMBER = re.compile(r"0|-?[1-9][0-9]{0,4299}")
@@ -36,6 +36,8 @@ def raised(error: BaseException) -> Data:
 def value_as_data(value: Any, depth: int = 0) -> Data:
     """Describe a value. This does not call a method of the project."""
     kind = type(value)
+    if kind is str and not is_text(value):
+        return {"type": OTHER, "class": "builtins.str with a surrogate"}
     if kind is bool or kind is str:
         return {"type": kind.__name__, "value": value}
     if kind is int:
@@ -49,6 +51,15 @@ def value_as_data(value: Any, depth: int = 0) -> Data:
         "class": name_of(kind),
         "fields": {name: value_as_data(part, depth + 1) for name, part in parts.items()},
     }
+
+
+def is_text(value: str) -> bool:
+    """Return True for a real text. A file with a part of a character can change its meaning."""
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def name_of(cls: type) -> str:
@@ -65,7 +76,7 @@ def check_outcome(data: Any) -> Data:
     [(kind, content)] = data.items()
     if kind == RETURNED:
         check_value(content)
-    elif kind != RAISED or type(content) is not str or not content:
+    elif kind != RAISED or not is_name(content):
         raise OutcomeError("expected a returned value or a raised error")
     found: Data = data
     return found
@@ -79,6 +90,8 @@ def check_value(data: Any, depth: int = 0) -> None:
             is_correct = type(value) is (bool if kind == "bool" else str)
             if kind == "int":
                 is_correct = is_correct and NUMBER.fullmatch(value) is not None
+            if kind == "str":
+                is_correct = is_correct and is_text(value)
             keys = {"type", "value"}
         case "other":
             is_correct, keys = is_name(data.get("class")), {"type", "class"}
@@ -95,7 +108,7 @@ def check_value(data: Any, depth: int = 0) -> None:
 
 
 def is_name(value: Any) -> bool:
-    return type(value) is str and value != ""
+    return type(value) is str and value != "" and is_text(value)
 
 
 def is_comparable(outcome: Data) -> bool:
@@ -107,20 +120,22 @@ def is_comparable(outcome: Data) -> bool:
     return RETURNED in outcome and is_known(outcome[RETURNED])
 
 
-def is_different(first: Data, second: Data, path: Sequence[str] = ()) -> bool:
+def is_different(model: Data, code: Data, path: Sequence[str] = ()) -> bool:
     """Compare two outcomes, or only one field of the results.
 
-    If a result does not have the field, then the difference comes before it.
+    The model decides which fields exist. If the code returns something without the field, then
+    this is a difference too.
     """
-    if RAISED in first or RAISED in second:
-        return first != second
-    ours, theirs = first[RETURNED], second[RETURNED]
+    if not path:
+        return model != code
+    expected, found = model.get(RETURNED), code.get(RETURNED)
     for name in path:
-        is_same_class = ours["type"] == theirs["type"] and ours.get("class") == theirs.get("class")
-        if not is_same_class or not (name in ours.get("fields", {}) and name in theirs["fields"]):
-            break
-        ours, theirs = ours["fields"][name], theirs["fields"][name]
-    return bool(ours != theirs)
+        if expected is None or name not in expected.get("fields", {}):
+            raise OutcomeError(f"the result of the model has no field {'.'.join(path)}")
+        is_same_class = found is not None and found.get("class") == expected["class"]
+        found = found.get("fields", {}).get(name) if found and is_same_class else None
+        expected = expected["fields"][name]
+    return bool(expected != found)
 
 
 def shown(outcome: Data) -> str:

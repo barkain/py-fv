@@ -60,3 +60,41 @@ def write_case(folder: Path, code: str, model: str) -> Path:
 
 
 DEFECT = replace("shop/billing.py", "price - paid if", "price if")
+BILLING = ("--only", "billing")
+
+
+# --- Reports and replays ----------------------------------------------------------------------
+
+
+def edit(file: Path, old: str, new: str) -> None:
+    text = file.read_text()
+    assert old in text
+    file.write_text(text.replace(old, new))
+
+
+def report_of(project: Path, *options: str) -> Json:
+    run = pyfv(project, *options, "--format", "json")
+    report: Json = json.loads(run.stdout)
+    VALIDATOR.validate(report)
+    assert report["exit_code"] == run.returncode
+    return report
+
+
+def replayed(report: Json) -> Json:
+    [subject] = report["subjects"]
+    assert subject["required"] == ["prove"]
+    assert subject["methods"]["prove"] == {"summary": "NOT RUN"}, "a replay is never a proof"
+    assert (report["scope"], "PROVED" in json.dumps(report)) == ("replay", False)
+    found: Json = subject["methods"]["replay"]
+    return found
+
+
+def outcomes(report: Json) -> list[str]:
+    return [item["outcome"] for item in replayed(report)["inputs"]]
+
+
+def failed_report(project: Path, *options: str) -> Json:
+    report = report_of(project, *options)
+    assert report["exit_code"] == 1
+    (project.parent / "report.json").write_text(json.dumps(report))
+    return report

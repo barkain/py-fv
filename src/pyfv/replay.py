@@ -7,17 +7,11 @@ The process of the checker does this work, and it never imports the project. Eac
 a new process (`trial`), and two times for each input.
 """
 
-import json
-import os
 import pickle
 import platform
-import signal
-import subprocess
-import sys
 import tempfile
 import uuid
 from collections.abc import Sequence
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -25,7 +19,8 @@ from typing import Any
 
 from pyfv.config import Case
 from pyfv.git import environment
-from pyfv.inputs import Input, save
+from pyfv.inputs import Input, Source, save
+from pyfv.limits import SECONDS, run_limited
 from pyfv.outcome import (
     Data,
     OutcomeError,
@@ -35,13 +30,12 @@ from pyfv.outcome import (
     shown,
 )
 from pyfv.snapshot import Tree
+from pyfv.strict_json import decode
 from pyfv.trial import Trial
 from pyfv.witness import Argument, WitnessError, arguments_as_data, arguments_from
 from pyfv.worker import Identity, command_for
 
-SECONDS = 30  # for one process, with the import of the project
 LONGEST_ANSWER = 1_000_000  # bytes
-SHOWN = 2_000  # the last characters of the output of a function
 
 
 class Outcome(StrEnum):
@@ -77,6 +71,7 @@ class Item:
 class Replay:
     items: tuple[Item, ...]
     others: int = 0  # saved inputs of other cases
+    reports: tuple[Source, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -101,8 +96,8 @@ class Replay:
             return "unstable"
         if self.ok:
             return "none"
-        is_confirmed = all(item.confirms_goal for item in self.items)
-        return "confirmed" if is_confirmed else "unavailable"
+        is_confirmed = [item.confirms_goal for item in self.items]
+        return "confirmed" if is_confirmed and all(is_confirmed) else "unavailable"
 
 
 class TrialError(Exception):
@@ -154,13 +149,14 @@ def run_twice(
     tree: Tree, case: Case, identity: Identity, arguments: tuple[Argument, ...], seconds: int
 ) -> Runs:
     """Run the model and the code in new processes, two times each."""
-    functions = {"the model": case.model, "the code": case.code}
+    functions = {"the model": (case.model, case.code), "the code": (case.code, case.model)}
     rounds = []
     for number in range(2):
         found = {}
-        for name, function in functions.items():
+        for name, (function, other) in functions.items():
+            place = identity.functions.get(other)
             identifier = uuid.uuid4().hex
-            trial = Trial(identifier, tree, function, arguments, identity.files, seconds)
+            trial = Trial(identifier, tree, function, arguments, identity.files, seconds, place)
             try:
                 found[name] = run_trial(trial, show=number == 0)
             except TrialError as error:
@@ -190,7 +186,11 @@ def judge(given: Input, arguments: tuple[Argument, ...], runs: Runs, identity: I
     if given.expected is not None and is_different(model, given.expected):
         reason = f"the model {shown(model)}, but for the saved input it {shown(given.expected)}"
         return item(Outcome.UNSTABLE, reason)
-    if is_different(model, code, given.path):
+    try:
+        is_wrong = is_different(model, code, given.path)
+    except OutcomeError as error:
+        return item(Outcome.FAILED, f"the input is not valid: {error}")
+    if is_wrong:
         is_goal = given.goal is not None
         return item(Outcome.DIFFERENT, confirms=is_goal and is_same_program)
     if is_same_program:
@@ -203,14 +203,17 @@ def judge(given: Input, arguments: tuple[Argument, ...], runs: Runs, identity: I
 
 
 def save_differences(
-    folder: Path, name: str, identity: Identity, items: Sequence[Item]
+    folder: Path, known: dict[str, Input], name: str, identity: Identity, items: Sequence[Item]
 ) -> list[Item]:
-    """Save each input of a report for which the results are different."""
+    """Save each input of a report for which the results are different.
+
+    `known` has the inputs that the folder contains.
+    """
     goals: dict[tuple[Argument, ...], list[str]] = {}
     for item in items:
         if item.outcome is Outcome.DIFFERENT and item.input.goal is not None:
             goals.setdefault(item.arguments, []).append(item.input.goal)
-    saved = []
+    saved, files = [], dict[tuple[Argument, ...], Path]()
     for item in items:
         if item.arguments in goals and item.outcome is Outcome.DIFFERENT and item.input.goal:
             assert identity.specification and item.model and item.code
@@ -221,8 +224,10 @@ def save_differences(
                 "python": platform.python_version(),
             }
             data = arguments_as_data(item.arguments)
-            file = save(folder, name, identity.specification, data, item.model, origin)
-            item = replace(item, saved_as=str(file))
+            if item.arguments not in files:
+                content = (identity.specification, data, item.model, origin)
+                files[item.arguments] = save(folder, known, name, *content)
+            item = replace(item, saved_as=str(files[item.arguments]))
         saved.append(item)
     return saved
 
@@ -233,27 +238,13 @@ def save_differences(
 def run_trial(trial: Trial, *, show: bool) -> Data:
     """Run one function in a new process, and stop everything that it started."""
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
-        request, answer, output = (Path(directory, name) for name in ("ask", "answer", "output"))
+        request, answer = Path(directory, "ask"), Path(directory, "answer")
         request.write_bytes(pickle.dumps(trial))
-        with output.open("wb") as file:
-            process = subprocess.Popen(
-                command_for(trial.tree, "trial", str(request), str(answer)),
-                cwd=trial.tree.folder,
-                env=environment(),
-                stdin=subprocess.DEVNULL,
-                stdout=file,
-                stderr=file,
-                start_new_session=True,
-            )
-            try:
-                status = process.wait(trial.seconds)
-            except subprocess.TimeoutExpired:
-                raise TrialError(f"no answer after {trial.seconds} seconds") from None
-            finally:
-                stop(process)
-                text = last_part(output)
-                if show and text:
-                    print(text, file=sys.stderr)
+        command = command_for(trial.tree, "trial", str(request), str(answer))
+        folder, seconds = trial.tree.folder, trial.seconds
+        status, text = run_limited(command, folder, environment(), seconds, show=show)
+        if status is None:
+            raise TrialError(f"no answer after {seconds} seconds")
         if status != 0 or not answer.exists():
             lines = text.splitlines()
             reason = f": {lines[-1]}" if lines else ""
@@ -261,25 +252,11 @@ def run_trial(trial: Trial, *, show: bool) -> Data:
         return read_answer(answer, trial.number)
 
 
-def stop(process: subprocess.Popen[bytes]) -> None:
-    """Stop the process, and the programs that the project started and left behind."""
-    with suppress(ProcessLookupError, PermissionError):  # macOS: only finished processes are left
-        os.killpg(process.pid, signal.SIGKILL)
-    process.wait()
-
-
-def last_part(output: Path) -> str:
-    with output.open("rb") as file:
-        size = file.seek(0, os.SEEK_END)
-        file.seek(max(0, size - SHOWN))
-        return file.read().decode(errors="replace").strip()
-
-
 def read_answer(file: Path, number: str) -> Data:
     if file.stat().st_size > LONGEST_ANSWER:
         raise TrialError("its result is too long")
     try:
-        content: Any = json.loads(file.read_bytes())
+        content: Any = decode(file.read_bytes())
         if type(content) is not dict or content.get("trial") != number:
             raise TrialError("its answer belongs to another trial")
         if content.keys() == {"trial", "failure"}:
@@ -287,5 +264,5 @@ def read_answer(file: Path, number: str) -> Data:
         if content.keys() != {"trial", "outcome"}:
             raise TrialError("its answer is not complete")
         return check_outcome(content["outcome"])
-    except (OutcomeError, ValueError, RecursionError) as error:
+    except ValueError as error:
         raise TrialError(f"its answer is not valid: {error}") from error
