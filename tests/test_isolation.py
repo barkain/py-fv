@@ -141,7 +141,10 @@ def start(code, *_):
 sys.monitoring.use_tool_id(4, "monitor")
 sys.monitoring.register_callback(4, events.PY_START, start)
 sys.monitoring.set_events(4, events.PY_START)
-print(all(decide(worker.translate_case(tree, case)).ok for case in cases.values()))
+for case in cases.values():
+    translation, read = worker.translate_case(tree, case)
+    identity = worker.identity_of(case, translation, read)
+    print(decide(translation).ok, identity.program is not None)
 for system in systems.values():
     operators = {name: source.load(text) for name, text in system.operators.items()}
     print(len(tla.generate("M", operators).text) > 0)
@@ -154,7 +157,8 @@ def test_the_examples_run_no_code_and_import_nothing() -> None:
     """An import during a proof would run the import hooks of other packages."""
     command = [sys.executable, "-B", "-c", MONITOR, str(EXAMPLES)]
     run = subprocess.run(command, capture_output=True, text=True)
-    assert run.stdout == "True\nTrue\nset()\n", run.stdout + run.stderr
+    expected = "True True\n" * 3 + "True\nset()\n"  # three cases and one system
+    assert run.stdout == expected, run.stdout + run.stderr
 
 
 IMPORTS = """

@@ -6,6 +6,7 @@ verdict never imports the project. It starts a new process for each version, alw
 state, and it accepts only a complete answer. The answer contains the goals as text.
 """
 
+import hashlib
 import json
 import os
 import pickle
@@ -17,20 +18,21 @@ from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from pyfv.annotations import is_record
 from pyfv.cli import program
 from pyfv.config import Case, ProgramError, System, import_program, read_cases, read_systems
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
-from pyfv.proving import Translation, goals_for, translation_of
+from pyfv.proving import Translation, goals_for, parameters_of, translation_of
 from pyfv.snapshot import (
     File,
     Snapshot,
     Tree,
     enter,
     file_of,
+    fingerprint,
     installed_copies,
     installed_file,
     take,
@@ -60,11 +62,27 @@ class Specification:
 
 
 type Described = dict[str, Specification]
+type Digests = dict[str, tuple[str, str]]  # module -> its file and the hash of its text
+
+
+@dataclass(frozen=True, slots=True)
+class Identity:
+    """What a result of a case depends on. An input for one model says nothing about another one.
+
+    A hash is None if py-fv cannot read this part completely.
+    """
+
+    specification: str | None = None  # the model, its rules, and each type and helper of both
+    program: str | None = None  # everything that the proof reads, so also the code
+    parameters: tuple[Parameter, ...] | None = None  # of the model
+    files: Digests = field(default_factory=dict)
+    problem: str | None = None  # why there is no hash of the specification
 
 
 @dataclass(frozen=True, slots=True)
 class Answer:
     cases: dict[str, Translation]
+    identities: dict[str, Identity]
     systems: dict[str, Operators]
     described: Described | str  # a text says why py-fv cannot compare this version
 
@@ -78,10 +96,7 @@ def run(tree: Tree, cases: Cases, systems: Systems, *, compare: bool, show: bool
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         request, answer, output = (Path(directory, name) for name in ("ask", "answer", "output"))
         request.write_bytes(pickle.dumps((tree, cases, systems, compare)))
-        # The worker loads py-fv from the clean path of this process, and then uses the one of
-        # the project.
-        code = program("worker", str(request), str(answer), path=sys.path)
-        command = [sys.executable, *tree.options, "-P", "-B", "-c", code]
+        command = command_for(tree, "worker", str(request), str(answer))
         sys.stdout.flush()
         # A pipe would stay open if the project starts a program that continues to run.
         with output.open("wb") as file:
@@ -104,30 +119,52 @@ def run(tree: Tree, cases: Cases, systems: Systems, *, compare: bool, show: bool
         content = json.loads(answer.read_text())
     if "error" in content:
         raise ProgramError(content["error"])
-    if content["cases"].keys() != cases.keys() or content["systems"].keys() != systems.keys():
+    expected = {"cases": {*cases}, "identities": {*cases}, "systems": {*systems}}
+    if any(content[kind].keys() != names for kind, names in expected.items()):
         raise ProgramError("the worker did not translate all cases and systems")
     described = content["described"]
     if not isinstance(described, str):
         described = {name: read_specification(item) for name, item in described.items()}
     return Answer(
         {name: read_translation(item) for name, item in content["cases"].items()},
+        {name: read_identity(item) for name, item in content["identities"].items()},
         {name: Operators(**with_problems(item)) for name, item in content["systems"].items()},
         described,
     )
 
 
+def command_for(tree: Tree, module: str, *arguments: str) -> list[str]:
+    """Return the command for a new process that can import the project.
+
+    It loads py-fv from the clean path of this process, and then uses the path of the project.
+    """
+    code = program(module, *arguments, path=sys.path)
+    return [sys.executable, *tree.options, "-P", "-B", "-c", code]
+
+
 def read_translation(content: dict[str, Any]) -> Translation:
-    parameters = content["parameters"]
-    if parameters is not None:
-        parameters = tuple(
-            Parameter(**{**item, "limits": tuple(tuple(limit) for limit in item["limits"])})
-            for item in parameters
-        )
+    parameters = read_parameters(content["parameters"])
     return Translation(**{**with_problems(content), "parameters": parameters})
 
 
+def read_identity(content: dict[str, Any]) -> Identity:
+    files = {name: (path, digest) for name, (path, digest) in content["files"].items()}
+    parameters = read_parameters(content["parameters"])
+    return Identity(**{**content, "files": files, "parameters": parameters})
+
+
+def read_parameters(items: list[dict[str, Any]] | None) -> tuple[Parameter, ...] | None:
+    if items is None:
+        return None
+    return tuple(
+        Parameter(**{**item, "limits": tuple(tuple(limit) for limit in item["limits"])})
+        for item in items
+    )
+
+
 def with_problems(content: dict[str, Any]) -> dict[str, Any]:
-    return {**content, "problems": tuple(Problem(**item) for item in content["problems"])}
+    problems = tuple(Problem(**{**p, "path": tuple(p["path"])}) for p in content["problems"])
+    return {**content, "problems": problems}
 
 
 def read_specification(content: dict[str, Any]) -> Specification:
@@ -152,6 +189,11 @@ def main(request: str, answer: str) -> None:
         content = answer_for(tree, cases, systems, compare)
     except ProgramError as error:
         content = {"error": str(error)}
+    finish(answer, content)
+
+
+def finish(answer: str, content: dict[str, Any]) -> NoReturn:
+    """Write the answer and stop. A reader never finds a part of an answer."""
     part = Path(answer).with_suffix(".part")
     part.write_text(json.dumps(content))
     part.replace(answer)
@@ -167,25 +209,67 @@ def answer_for(tree: Tree, cases: Cases, systems: Systems, compare: bool) -> dic
     import_program(tree.project, *(registered if compare else (cases, systems)))
     if os.getpid() != process:  # `os.fork` made a second process, and nobody reads its answer
         os._exit(1)
-    translations = {name: asdict(translate_case(tree, case)) for name, case in cases.items()}
+    translations, identities = {}, {}
+    for name, case in cases.items():
+        translation, modules = translate_case(tree, case)
+        translations[name] = asdict(translation)
+        identities[name] = asdict(identity_of(case, translation, modules))
     operators = {name: asdict(translate_system(tree, system)) for name, system in systems.items()}
     described: dict[str, Any] | str = {}
     try:
         described = describe(tree, *registered) if compare else {}
     except RuntimeError as error:
         described = str(error)
-    return {"cases": translations, "systems": operators, "described": described}
+    return {
+        "cases": translations,
+        "identities": identities,
+        "systems": operators,
+        "described": described,
+    }
 
 
-def translate_case(tree: Tree, case: Case) -> Translation:
+def translate_case(tree: Tree, case: Case) -> tuple[Translation, set[str]]:
+    """Return the translation, and all modules that py-fv read for it."""
+    modules = set[str]()
     try:
         with one_proof() as proof:
+            modules = proof.modules
             rules = None if case.rules is None else load(case.rules)
             translation = translation_of(load(case.code), load(case.model), rules)
-        reject_copies(tree, [case.code], proof.modules)
-        return translation
+        reject_copies(tree, [case.code], modules)
+        return translation, modules
     except Exception as error:
-        return Translation(untranslatable=reason_for(error))
+        return Translation(untranslatable=reason_for(error)), modules
+
+
+def identity_of(case: Case, translation: Translation, modules: set[str]) -> Identity:
+    """Hash the text that py-fv read. A problem here must not change the verdict about the case."""
+    references = [case.model, *([] if case.rules is None else [case.rules])]
+    try:
+        with one_proof() as proof:
+            for reference in references:
+                read_everything(load(reference))
+            parameters = parameters_of(load(case.model))
+        files = {name: digest_of(name) for name in proof.modules | modules}
+        # The folders are different on another computer, so hash only names and texts.
+        texts = {name: digest for name, (_, digest) in files.items()}
+        specification = hash_of([references, {name: texts[name] for name in proof.modules}])
+        is_complete = translation.untranslatable is None
+        program = hash_of([case.code, *references, texts]) if is_complete else None
+        return Identity(specification, program, parameters, files)
+    except Exception as error:
+        return Identity(problem=f"py-fv cannot read {case.model}: {reason_for(error)}")
+
+
+def digest_of(module: str) -> tuple[str, str]:
+    path = Module(module).path
+    if path is None:  # a part of the interpreter. The code can use it, but py-fv cannot read it
+        return "", ""
+    return str(path.resolve()), fingerprint(path.read_bytes(), is_python=path.suffix == ".py")
+
+
+def hash_of(content: Any) -> str:
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
 
 
 def translate_system(tree: Tree, system: System) -> Operators:

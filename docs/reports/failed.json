@@ -15,7 +15,9 @@
       "only": "billing",
       "tla": false,
       "base": null,
-      "accept_model_changes": false
+      "accept_model_changes": false,
+      "replay": null,
+      "save": null
     },
     "head": null,
     "dirty": null
@@ -50,6 +52,7 @@
               "display_values": {},
               "is_inside_loop": false,
               "is_result": false,
+              "result_path": null,
               "witness": null
             },
             {
@@ -63,6 +66,7 @@
               "display_values": {},
               "is_inside_loop": false,
               "is_result": false,
+              "result_path": null,
               "witness": null
             },
             {
@@ -79,6 +83,7 @@
               },
               "is_inside_loop": false,
               "is_result": true,
+              "result_path": [],
               "witness": {
                 "status": "candidate",
                 "reason": null,
@@ -101,6 +106,10 @@
           ],
           "not_compared": []
         }
+      },
+      "fingerprints": {
+        "specification": "18b691441252a49141b486f362ac3174357d1051c36eb487be5b594cf07b3f90",
+        "program": "2d4e819eccb9b3d34f1318453a03bea2a46631182221915dcf7e47766ed4ba59"
       }
     }
   ],

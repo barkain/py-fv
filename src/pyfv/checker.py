@@ -1,10 +1,12 @@
 """Check every case and system that `pyproject.toml` registers.
 
 This process decides and prints each verdict. It never imports the project: `cli` starts it without
-the folders of the project, and a worker translates the project.
+the folders of the project, and a worker translates the project. With `--replay`, other workers also
+run the functions of one case.
 """
 
 import argparse
+import os
 import signal
 import sys
 from collections.abc import Callable
@@ -14,7 +16,9 @@ from subprocess import SubprocessError
 from pyfv.base import BaseError, compare_with_base, in_repository
 from pyfv.config import Case, ProgramError, System, read_cases, read_systems
 from pyfv.git import GitError
+from pyfv.inputs import InputError, read_inputs
 from pyfv.proving import decide
+from pyfv.replay import WITHOUT_RESULT, Replay, replay, save_differences
 from pyfv.reporting import (
     Compared,
     Issue,
@@ -31,7 +35,8 @@ from pyfv.worker import Answer, run
 
 EXIT_CODES = (
     "Exit codes: 0 = all goals proved, 1 = a goal is not proved, 2 = the check cannot run, "
-    "3 = a person must approve a changed specification."
+    "3 = a person must approve a changed specification. With --replay: 0 = the results are equal "
+    "for all inputs, 1 = they are not, 2 = an input has no result."
 )
 
 type Show = Callable[[list[str]], None]
@@ -80,6 +85,51 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
         raise Stop(Issue("nothing_checked", "Nothing was checked"))
 
 
+def check_replay(
+    found: Run, search_path: list[str], options_of_python: list[str], show: Show
+) -> None:
+    """Run the functions of one case with saved inputs. This does not prove anything."""
+    options = found.options
+    project = Path(options.project).absolute()
+    if os.name != "posix":
+        raise Stop(Issue("replay_unavailable", "--replay needs Linux or macOS"))
+    select(found, project)
+    found.subjects = [s for s in found.subjects if isinstance(s.registered, Case)]
+    if not found.subjects:
+        raise Stop(Issue("no_match", f"{options.only} is not a case"))
+    [subject] = found.subjects
+    name, case = subject.name, subject.registered
+    assert isinstance(case, Case) and options.replay is not None
+    try:
+        given = read_inputs(Path(options.replay), name)
+    except InputError as error:
+        raise Stop(Issue("invalid_input", str(error))) from error
+    if not given.inputs:
+        raise Stop(Issue("nothing_checked", f"{options.replay} has no failed input for {name}"))
+    start = (tuple([str(project), *search_path]), Path.cwd(), tuple(options_of_python))
+    tree = Tree(project, project, frozenset(), *start)
+    try:
+        answer = run(tree, {name: case}, {}, compare=False, show=True)
+    except (ProgramError, OSError) as error:
+        raise Stop(Issue("program_error", str(error))) from error
+    identity = subject.identity = answer.identities[name]
+    if answer.cases[name].depends_on_code:
+        raise Stop(not_independent([subject]))
+    if identity.problem:
+        raise Stop(Issue("program_error", identity.problem, (subject,)))
+    items = replay(tree, case, identity, given.inputs)
+    if options.save is not None:
+        try:
+            items = save_differences(Path(options.save), name, identity, items)
+        except OSError as error:
+            raise Stop(Issue("not_saved", f"Cannot save an input: {error}", (subject,))) from error
+    subject.result = Replay(tuple(items), given.others)
+    show(lines_of(subject))
+    if any(item.outcome in WITHOUT_RESULT for item in items):
+        message = f"Not all inputs of {name} have a result"
+        raise Stop(Issue("incomplete_replay", message, (subject,)))
+
+
 def select(found: Run, project: Path) -> None:
     """Add all selected cases and systems to the run, before any check."""
     options = found.options
@@ -105,6 +155,7 @@ def check_subjects(found: Run, project: Path, answer: Answer, show: Show) -> Non
     trivial, issues = [], []
     for subject in found.subjects:
         if isinstance(subject.registered, Case):
+            subject.identity = answer.identities[subject.name]
             report = subject.result = decide(answer.cases[subject.name])
             trivial += [subject] if report.depends_on_code else []
         elif not subject.is_skipped:
@@ -112,11 +163,15 @@ def check_subjects(found: Run, project: Path, answer: Answer, show: Show) -> Non
             issues += check_one_system(subject, subject.registered, project, operators)
         show(lines_of(subject))
     if trivial:
-        names = ", ".join(subject.name for subject in trivial)
-        message = f"The code and the model must be independent: {names}"
-        issues.append(Issue("not_independent", message, tuple(trivial)))
+        issues.append(not_independent(trivial))
     if issues:
         raise Stop(*issues)
+
+
+def not_independent(subjects: list[Subject]) -> Issue:
+    names = ", ".join(subject.name for subject in subjects)
+    message = f"The code and the model must be independent: {names}"
+    return Issue("not_independent", message, tuple(subjects))
 
 
 def check_one_system(
@@ -154,7 +209,26 @@ def main(argv: list[str], search_path: list[str], options_of_python: list[str]) 
         default="text",
         help="the form of the results on the standard output",
     )
+    parser.add_argument(
+        "--replay",
+        metavar="PATH",
+        help="RUN the code and the model of the case --only NAME with the inputs from a JSON "
+        "report, from a saved input, or from a folder of them. This is not a proof",
+    )
+    parser.add_argument(
+        "--save", metavar="FOLDER", help="save each input for which --replay finds a difference"
+    )
     options = parser.parse_args(argv)
+    if options.replay is not None and options.only is None:
+        parser.error("--replay runs the functions of the project, so it needs --only NAME")
+    if options.replay is not None and (
+        options.tla or options.base is not None or options.accept_model_changes
+    ):
+        parser.error("--replay is not a check. Use it without --tla and --base")
+    if options.save is not None and options.replay is None:
+        parser.error("--save needs --replay")
+    if "" in (options.replay, options.save):
+        parser.error("--replay and --save need a path")
     found = Run(
         Options(
             project=str(options.project),
@@ -162,11 +236,14 @@ def main(argv: list[str], search_path: list[str], options_of_python: list[str]) 
             tla=options.tla,
             base=options.base,
             accepts_changes=options.accept_model_changes,
+            replay=options.replay,
+            save=options.save,
         )
     )
     is_text = options.format == "text"
     try:
-        check(found, search_path, options_of_python, show_text if is_text else lambda _: None)
+        work = check if options.replay is None else check_replay
+        work(found, search_path, options_of_python, show_text if is_text else lambda _: None)
     except Stop as stop:
         found.issues += stop.issues
         print(*(issue.message for issue in stop.issues), sep="\n", file=sys.stderr)

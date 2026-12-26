@@ -15,7 +15,9 @@
       "only": "billing",
       "tla": false,
       "base": "HEAD",
-      "accept_model_changes": false
+      "accept_model_changes": false,
+      "replay": null,
+      "save": null
     },
     "head": null,
     "dirty": null
@@ -50,6 +52,7 @@
               "display_values": {},
               "is_inside_loop": false,
               "is_result": false,
+              "result_path": null,
               "witness": null
             },
             {
@@ -63,6 +66,7 @@
               "display_values": {},
               "is_inside_loop": false,
               "is_result": false,
+              "result_path": null,
               "witness": null
             },
             {
@@ -76,11 +80,16 @@
               "display_values": {},
               "is_inside_loop": false,
               "is_result": true,
+              "result_path": [],
               "witness": null
             }
           ],
           "not_compared": []
         }
+      },
+      "fingerprints": {
+        "specification": "2ccb0d65a38faf10af8c8d88315b88b5259bdd5d9705f444f6a2c5ffbc8bf851",
+        "program": "b8f28a8398522d4acff02ff5fba80301ae389588a939f163b680e91507b97322"
       }
     }
   ],
@@ -127,6 +136,7 @@
                 "display_values": {},
                 "is_inside_loop": false,
                 "is_result": false,
+                "result_path": null,
                 "witness": null
               },
               {
@@ -140,6 +150,7 @@
                 "display_values": {},
                 "is_inside_loop": false,
                 "is_result": false,
+                "result_path": null,
                 "witness": null
               },
               {
@@ -153,6 +164,7 @@
                 "display_values": {},
                 "is_inside_loop": false,
                 "is_result": true,
+                "result_path": [],
                 "witness": null
               }
             ],

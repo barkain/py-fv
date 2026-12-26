@@ -18,6 +18,7 @@ The standard output contains exactly one JSON object. The output of the project 
 | [`failed.json`](reports/failed.json) | `price - paid` is replaced by `price` in the code. | 1 |
 | [`error.json`](reports/error.json) | The base version does not exist. | 2 |
 | [`review.json`](reports/review.json) | The model changed, and gives the same results as before. | 3 |
+| [`replay.json`](reports/replay.json) | `--replay` runs the functions with the input of `failed.json`. | 1 |
 
 ## How to read it
 
@@ -26,9 +27,11 @@ Read the fields in this order:
 1. **`schema_version`** must be `1`. Reject another version.
 2. **`exit_code`** is the same as the exit code of the process. `0` is the only success.
 3. **`complete`** is `false` if a selected check has no result, or if the comparison did not run. `issues` gives the reason.
-4. **`scope`** is `local` if the run included each registered case and system. It is `partial` if `--only` left out a case or a system, and also if a system was skipped because `--tla` is missing. So `--only` can also give `local`, if it selects everything.
+4. **`scope`** is `local` if the run included each registered case and system. It is `partial` if `--only` left out a case or a system, and also if a system was skipped because `--tla` is missing. So `--only` can also give `local`, if it selects everything. It is `replay` if the run used `--replay`. Such a run proves nothing.
 5. **`subjects`** contains each selected case and system with its result.
 6. **`comparison`** contains the result of `--base`. It is `null` without this option.
+
+`fingerprints` of a case contains two hashes. `specification` belongs to the model, its rules, and their types and helpers. `program` also contains the code. Two reports with the same `program` are about the same functions. A hash is `null` if py-fv cannot read this part.
 
 A report can contain a failed proof, a changed model and an issue at the same time. So look at all three.
 
@@ -78,8 +81,23 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 - **An argument can be missing in `display_values`.** z3 gives no value for a parameter that does not change this failure. The witness then contains `0` or `false` for it. The calculation includes this value too.
 - **Nobody ran the functions.** So a candidate does not confirm a difference, and it never changes the result of the proof.
 - **The results can also be equal.** A goal is about the results only if `is_result` is `true`. Another goal can fail for a different reason: for example, the code gives a helper function a number outside of its type. So a different result confirms only the goals with `is_result`, also if another goal has the same arguments.
-- **An old report has no `witness` and no `is_result`.** Then treat the input as `unavailable`.
-- **Check the arguments before you use them.** `arguments_from` in [`witness.py`](../src/pyfv/witness.py) does this. It needs the parameters of the approved model, and rejects each other name, type, order or form.
+- **A goal can be about one field of the result.** `result_path` contains the names, for example `["payment", "paid"]`. It is empty for the complete result, and `null` if `is_result` is `false`. A difference in one field does not confirm a goal about another field.
+- **An old report has no `witness`, no `is_result` and no `result_path`.** Then treat the input as `unavailable`.
+- **Check the arguments before you use them.** `arguments_from` in [`witness.py`](../src/pyfv/witness.py) does this. It needs the parameters of the approved model, and rejects each other name, type, order or form. The option `--replay` does all of this for you.
+
+## The result of a replay
+
+With [`--replay`](REPLAY.md), `methods.replay` contains the result, and `methods.prove.summary` is always `NOT RUN`.
+
+| Field | Content |
+| --- | --- |
+| `summary` | `SAME RESULTS`, `DIFFERENT RESULTS` or `NO CONCLUSION`. One difference is enough for `DIFFERENT RESULTS`. So look at each input. |
+| `inputs` | One entry for each failed goal of a report, or for each saved input. `outcome` is one of the [results](REPLAY.md#the-result-for-each-input). `model` and `code` contain what the functions did. |
+| `inputs[].confirms_goal` | `true` if this input shows the failure of exactly this goal, for exactly the program of the report. |
+| `confirmation` | The fact `replay` for the [strict rules](GATE.md). It is `confirmed` only if `confirms_goal` is `true` for each entry. |
+| `inputs_of_other_cases` | The number of saved inputs in the folder that belong to other cases. |
+
+A confirmation belongs only to the program with the same `fingerprints.program`. After each change of the code, the proof must run again.
 
 ## Issues
 
@@ -94,7 +112,11 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 | `not_independent` | The code and the model of a case use each other. |
 | `tool_error` | TLC cannot run, for example because Java is missing. |
 | `base_unavailable` | The comparison with `--base` is not possible. |
-| `nothing_checked` | No selected case or system was checked. |
+| `nothing_checked` | No selected case or system was checked. Or the path after `--replay` has no input for the case. |
+| `invalid_input` | A file after `--replay` does not exist or is not valid. |
+| `incomplete_replay` | At least one input is `stale` or `failed`. |
+| `not_saved` | py-fv cannot write into the folder after `--save`. |
+| `replay_unavailable` | `--replay` does not work on Windows. |
 
 ## Limits of version 1
 

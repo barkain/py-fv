@@ -78,6 +78,7 @@ class Goal:
     origin: Origin = Origin.INNER
     is_inside_loop: bool = False  # it starts from any loop totals, also from impossible ones
     is_result: bool = False  # it compares the results of the code and the model
+    path: tuple[str, ...] = ()  # the field of the result that it compares, or the complete result
 
     @property
     def formula(self) -> Term:
@@ -300,6 +301,7 @@ class Translator:
         origin: Origin = Origin.INNER,
         *,
         is_result: bool = False,
+        path: tuple[str, ...] = (),
     ) -> None:
         """Add a goal. Later goals in the same scope may assume it.
 
@@ -308,7 +310,7 @@ class Translator:
         known = (*self.premises, *self.claimed)
         if any(claim.eq(other) for other in known):
             return
-        goal = Goal(name, where, known, claim, origin, self.is_inside_loop, is_result)
+        goal = Goal(name, where, known, claim, origin, self.is_inside_loop, is_result, path)
         self.goals.append(goal)
         self.claimed.append(claim)
 

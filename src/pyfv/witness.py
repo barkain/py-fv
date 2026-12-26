@@ -164,16 +164,20 @@ def as_data(witness: Witness) -> dict[str, Any]:
     return {
         "status": witness.status,
         "reason": witness.reason,
-        "arguments": [
-            {
-                "name": argument.name,
-                "kind": argument.kind,
-                "type": type(argument.value).__name__,
-                "value": argument.value if type(argument.value) is bool else str(argument.value),
-            }
-            for argument in witness.arguments
-        ],
+        "arguments": arguments_as_data(witness.arguments),
     }
+
+
+def arguments_as_data(arguments: Iterable[Argument]) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": argument.name,
+            "kind": argument.kind,
+            "type": type(argument.value).__name__,
+            "value": argument.value if type(argument.value) is bool else str(argument.value),
+        }
+        for argument in arguments
+    ]
 
 
 def arguments_from(data: Any, parameters: Sequence[Parameter]) -> tuple[Argument, ...]:

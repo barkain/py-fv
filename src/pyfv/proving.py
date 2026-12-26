@@ -334,16 +334,23 @@ def compare_state(t: Translator, name: str, code: Env, model: Env) -> None:
 
 
 def compare(
-    t: Translator, name: str, code: Value, model: Value, *, is_result: bool = False
+    t: Translator,
+    name: str,
+    code: Value,
+    model: Value,
+    *,
+    is_result: bool = False,
+    path: tuple[str, ...] = (),
 ) -> None:
     if isinstance(code, Record) and isinstance(model, Record) and code.cls is model.cls:
         for key in model.fields:
             ours, theirs = code.fields[key], model.fields[key]
-            compare(t, f"{name}.{key}", ours, theirs, is_result=is_result)
+            compare(t, f"{name}.{key}", ours, theirs, is_result=is_result, path=(*path, key))
     elif isinstance(code, Record) or isinstance(model, Record) or code.sort() != model.sort():
         raise Untranslatable(f"{name}: the code and the model have different types")
     else:
-        t.require(f"{name} equals the model", "", code == model, is_result=is_result)
+        claim = code == model
+        t.require(f"{name} equals the model", "", claim, is_result=is_result, path=path)
 
 
 find_generated()

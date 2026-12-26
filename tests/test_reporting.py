@@ -3,17 +3,26 @@
 import json
 import re
 import shutil
-import subprocess
-import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import replace as replace_in
 from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import EXAMPLES
 from jsonschema import Draft202012Validator
+from projects import (
+    DEFECT,
+    DOCS,
+    SCHEMA,
+    VALIDATOR,
+    Edit,
+    Json,
+    git,
+    pyfv,
+    replace,
+    write_case,
+)
 
 from pyfv.base import Comparison, OldModel, Summary, old_model_of
 from pyfv.config import Case, System
@@ -23,48 +32,7 @@ from pyfv.solve import Answer, Check, Status
 from pyfv.tla import Result
 from pyfv.witness import Witness, WitnessStatus
 
-DOCS = Path(__file__).parent.parent / "docs"
-SCHEMA = json.loads((DOCS / "report.schema.json").read_text())
-Draft202012Validator.check_schema(SCHEMA)
-
-type Edit = Callable[[Path], None]
-type Json = dict[str, Any]
-
-
-def closed(schema: Any) -> Any:
-    """Reject each field that the schema does not describe. A reader must accept a new one."""
-    if isinstance(schema, list):
-        return [closed(item) for item in schema]
-    if not isinstance(schema, dict):
-        return schema
-    found = {key: closed(value) for key, value in schema.items()}
-    return found | ({"additionalProperties": False} if "properties" in found else {})
-
-
-VALIDATOR = Draft202012Validator(closed(SCHEMA))
-
-
 # --- Projects --------------------------------------------------------------------------------
-
-
-@pytest.fixture
-def project(tmp_path: Path) -> Path:
-    folder = tmp_path / "repository/examples"
-    shutil.copytree(EXAMPLES, folder, ignore=shutil.ignore_patterns("__pycache__"))
-    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
-        git(folder, *command)
-    return folder
-
-
-def git(folder: Path, *arguments: str) -> None:
-    identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
-    settings = [*identity, "-c", "commit.gpgsign=false"]
-    subprocess.run(["git", *settings, *arguments], cwd=folder, check=True, capture_output=True)
-
-
-def pyfv(project: Path, *options: str) -> subprocess.CompletedProcess[str]:
-    command = [sys.executable, "-B", "-m", "pyfv.cli", project.name, *options]
-    return subprocess.run(command, cwd=project.parent, capture_output=True, text=True)
 
 
 def report_of(project: Path, *options: str) -> Json:
@@ -93,15 +61,6 @@ def goals_in(part: Any) -> Iterator[Json]:
         yield from goals_in(item)
 
 
-def replace(file: str, old: str, new: str) -> Edit:
-    def edit(project: Path) -> None:
-        text = (project / file).read_text()
-        assert old in text
-        (project / file).write_text(text.replace(old, new))
-
-    return edit
-
-
 def prove(report: Json, name: str = "billing") -> Json:
     [subject] = [s for s in report["subjects"] if (s["kind"], s["name"]) == ("case", name)]
     found: Json = subject["methods"]["prove"]
@@ -112,7 +71,6 @@ def codes(report: Json) -> list[str]:
     return [issue["code"] for issue in report["issues"]]
 
 
-DEFECT = replace("shop/billing.py", "price - paid if", "price if")
 SAME_MODEL = replace("models/billing.py", "max(price - paid, 0)", "max(0, price - paid)")
 
 
@@ -320,15 +278,6 @@ LOOP = (
     "def f(xs: tuple[int, ...]) -> int:\n    {} = {}\n    for x in xs:\n        {}\n    return {}\n"
 )
 FLAT = "def f(x: int) -> int:\n    return {}\n"
-
-
-def write_case(folder: Path, code: str, model: str) -> Path:
-    folder.mkdir(exist_ok=True)
-    case = 'f = { code = "implementation:f", model = "reference:f" }'
-    (folder / "pyproject.toml").write_text(f"[tool.pyfv.cases]\n{case}\n")
-    (folder / "implementation.py").write_text(code)
-    (folder / "reference.py").write_text(model)
-    return folder
 
 
 @pytest.mark.parametrize(

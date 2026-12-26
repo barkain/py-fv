@@ -243,6 +243,24 @@ Three limits stay:
 - Python itself can load files before py-fv starts, for example `sitecustomize.py` and the `.pth` files of installed packages. These files belong to the environment.
 - The Python function `prove` has no other process, because its caller has already imported the program. In CI, use the command.
 
+### 5.4 A replay is the only place that runs a function
+
+The option [`--replay`](REPLAY.md) runs the code and the model with the exact input of a failed goal. It is the only part of py-fv that calls a function of the project, and only the command line can start it.
+
+```
+checker ─▶ worker: describes the model ─▶ parameters and hashes
+   │
+   ├─▶ trial: the model ─▶ outcome ─┐
+   ├─▶ trial: the code  ─▶ outcome ─┼─▶ the checker compares, two times
+   └─▶ ...                          ┘
+```
+
+- **The checker** reads the input, compares its hash with the present model, and checks each argument. Only then it starts a function.
+- **A trial** is a new process for one call of one function. It compares the hashes of its files, limits its own resources, calls the function, and writes the outcome as its last step. An outcome is data: the exact type and value, or the class of the error.
+- **The checker compares** the outcomes of two complete runs. It accepts only a complete answer of the correct trial.
+
+A replay can never improve a verdict. It confirms a failed goal, or shows a contradiction: if the program is the same and Python shows no difference, then py-fv itself, a solver or the environment has an error.
+
 ## 6. When the code changes
 
 - **The code changes, the policy does not.** The proof runs again. A correct refactor passes with no extra work.
@@ -352,6 +370,8 @@ The checker imports the modules that it checks, so their top-level code runs. Wi
 | D12 | The text and the JSON report come from the same objects. | Nobody has to read a verdict from printed text. Text of the project could look like a verdict. |
 | D13 | The decision about a merge is a [pure function](GATE.md), separate from the checks. | Its rules can then be tested without a project or a solver. An approval is a fact for the decision, and never changes a result. |
 | D14 | An exact input is separate from the text for a person, and py-fv calculates the goal again with it. | A program must never read a printed value as code. The source of a value is then not important: z3 gives no value for a parameter that does not change the failure. |
+| D15 | A run of the functions needs its own option and the name of the case. | A proof runs no code of the project, and this must stay true. The project must not decide what runs. |
+| D16 | A saved input belongs to a hash of the model. | An input for another model says nothing. A person must decide about it, so py-fv stops and never ignores it. |
 
 D1 to D3 replace the design of draft v0.2, which used annotations in the code and specs in the language of each prover.
 

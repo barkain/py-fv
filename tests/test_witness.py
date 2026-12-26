@@ -12,8 +12,9 @@ import pytest
 import z3
 from conftest import MakeModule
 from models.billing import additional_charge
+from projects import DEFECT, VALIDATOR, Json
 from random_programs import exact_pair
-from test_reporting import DEFECT, VALIDATOR, Json, project, prove, report_of  # noqa: F401
+from test_reporting import prove, report_of
 
 import pyfv
 from pyfv import second

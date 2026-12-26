@@ -246,6 +246,15 @@ If the code and the model call the same function, the result names it. The proof
 
 Exit code 0 means that all cases are `PROVED`. With `--tla`, all systems must also be `CHECKED`. If py-fv checked nothing, the exit code is 2.
 
+If the proof fails, py-fv can run both functions with the input that it found. This confirms the difference in real Python, and saves the input for later:
+
+```bash
+uv run pyfv examples --only billing --format json > report.json
+uv run pyfv examples --only billing --replay report.json --save regressions
+```
+
+The [replay guide](docs/REPLAY.md) explains the results. A replay is never a proof.
+
 A program can read the same results as JSON with `--format json`. The [report guide](docs/REPORT.md) describes the format.
 
 ## Why you can trust a result
@@ -254,6 +263,7 @@ A program can read the same results as JSON with `--format json`. The [report gu
 - **Protected model.** The option `--base` finds each change to the model, its rules and its types.
 - **No silent skip.** py-fv stops if it finds Python that it does not support.
 - **Separate verdict.** Your project runs in a process of its own, which only translates. Another process runs the solvers and prints the results.
+- **No calls.** A check imports your modules, but it never calls your functions. Only the option `--replay` does.
 - **Tested translation.** The tests compare the translation with real Python on random inputs.
 
 ## What a proof does not include

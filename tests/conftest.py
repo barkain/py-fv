@@ -1,5 +1,6 @@
 import importlib
 import itertools
+import shutil
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -7,6 +8,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from projects import git
 
 from pyfv import Report, Untranslatable
 from pyfv.proving import decide, translation_of
@@ -34,6 +36,15 @@ def make_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MakeModule:
         return importlib.import_module(name)
 
     return make
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    folder = tmp_path / "repository/examples"
+    shutil.copytree(EXAMPLES, folder, ignore=shutil.ignore_patterns("__pycache__"))
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+        git(folder, *command)
+    return folder
 
 
 def prove_alone(function: Callable[..., Any], rules: Callable[..., bool] | None = None) -> Report:

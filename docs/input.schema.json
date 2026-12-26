@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/barkain/py-fv/blob/main/docs/input.schema.json",
+  "title": "A saved input for `pyfv --replay`",
+  "description": "Version 1. An input for which the code and the model once gave different results.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "case",
+    "specification",
+    "arguments",
+    "expected",
+    "origin"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "case": {
+      "description": "The registered name.",
+      "type": "string"
+    },
+    "specification": {
+      "description": "`fingerprints.specification` of the case. The input belongs only to this version of the model.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "arguments": {
+      "$ref": "report.schema.json#/$defs/arguments"
+    },
+    "expected": {
+      "description": "What the model returned.",
+      "$ref": "report.schema.json#/$defs/outcome"
+    },
+    "origin": {
+      "description": "Where the input comes from. py-fv reads only `program`. Another program can add fields, for example a commit.",
+      "type": "object",
+      "required": [
+        "program"
+      ],
+      "properties": {
+        "program": {
+          "description": "`fingerprints.program` of the program that failed.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "goals": {
+          "description": "The failed goals.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "code": {
+          "description": "What the code did.",
+          "$ref": "report.schema.json#/$defs/outcome"
+        },
+        "python": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

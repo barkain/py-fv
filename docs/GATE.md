@@ -15,7 +15,7 @@ A trusted program collects the facts. A change must not be able to edit this pro
 | `integrity` | `valid`, or `partial`, `incomplete` or `stale`. A stale report describes another version. |
 | `comparison` | The specification against the approved one: `unchanged`, `changed`, `weakened`, `bootstrap` (the first version) or `unavailable`. A new case is a change. |
 | `approval` | `owner` approves exactly this change. `reduction` also accepts that a check becomes weaker. `none`, `label` and `stale` approve nothing. |
-| `replay` | `confirmed` only if each difference has an input that gives the same difference again, for this version and this specification. One refuted goal without an input is enough for `unavailable`. Only a [witness](REPORT.md#the-witness-of-a-failed-goal) with the status `candidate` contains an input. The other values are `none`, `unstable` and `contradicts_proof`. |
+| `replay` | `confirmed` only if each difference has an input that gives the same difference again, for this version and this specification. One refuted goal without an input is enough for `unavailable`. Only a [witness](REPORT.md#the-witness-of-a-failed-goal) with the status `candidate` contains an input. The other values are `none`, `unstable` and `contradicts_proof`. The option [`--replay`](REPLAY.md) finds this fact for the report of a failed proof, except `contradicts_proof`. The program that collects the facts must also compare `fingerprints` in both reports. |
 
 Each method has its own outcomes:
 
@@ -66,4 +66,4 @@ An approval never changes a failed check. A failed check gives the exit code 1 o
 
 - **The rules trust the facts.** For example, they do not know the old plan. If somebody removes a case, then `comparison` must say `weakened`.
 - **The rules do not limit a repair.** The program that starts an agent must also check the number of attempts and the files that the agent changed.
-- **The facts are not complete yet.** py-fv has no replay of an input and no generated tests. The result of TLC does not name its cause as a fixed value, and nobody must read it from the text.
+- **The facts are not complete yet.** py-fv has no generated tests. No program collects the facts from the report of a check and the report of a replay. The result of TLC does not name its cause as a fixed value, and nobody must read it from the text.

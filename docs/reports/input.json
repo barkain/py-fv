@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "case": "billing",
+  "specification": "18b691441252a49141b486f362ac3174357d1051c36eb487be5b594cf07b3f90",
+  "arguments": [
+    {
+      "name": "price",
+      "kind": "positional_or_keyword",
+      "type": "int",
+      "value": "2"
+    },
+    {
+      "name": "paid",
+      "kind": "positional_or_keyword",
+      "type": "int",
+      "value": "1"
+    }
+  ],
+  "expected": {
+    "returned": {
+      "type": "int",
+      "value": "1"
+    }
+  },
+  "origin": {
+    "goals": [
+      "result equals the model"
+    ],
+    "code": {
+      "returned": {
+        "type": "int",
+        "value": "2"
+      }
+    },
+    "program": "2d4e819eccb9b3d34f1318453a03bea2a46631182221915dcf7e47766ed4ba59",
+    "python": "3.13.18"
+  }
+}

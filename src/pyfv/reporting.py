@@ -13,9 +13,12 @@ from typing import Any
 
 from pyfv.base import Comparison, OldModel
 from pyfv.config import Case, System
+from pyfv.outcome import shown
 from pyfv.proving import Report
+from pyfv.replay import Outcome, Replay
 from pyfv.tla import TOOLS_VERSION, Result
-from pyfv.witness import Witness, as_data
+from pyfv.witness import Witness, arguments_as_data, as_data
+from pyfv.worker import Identity
 
 SCHEMA_VERSION = 1  # a change that is not only an addition needs a new number
 LONGEST = 10_000  # the characters of one text, because a project can make a text very long
@@ -34,6 +37,8 @@ class Options:
     tla: bool = False
     base: str | None = None
     accepts_changes: bool = False
+    replay: str | None = None  # a file or a folder with inputs
+    save: str | None = None
 
 
 @dataclass(slots=True)
@@ -42,7 +47,8 @@ class Subject:
 
     name: str
     registered: Case | System
-    result: Report | Result | None = None  # None if no check ran
+    result: Report | Result | Replay | None = None  # None if no check ran
+    identity: Identity | None = None  # of a case
     is_skipped: bool = False  # a system without `--tla`
 
     @property
@@ -86,6 +92,12 @@ class Run:
         return self.is_planned and has_results and has_comparison
 
     @property
+    def scope(self) -> str:
+        if self.options.replay is not None:
+            return "replay"
+        return "partial" if self.is_partial or not self.is_planned else "local"
+
+    @property
     def exit_code(self) -> int:
         results = [subject.result for subject in self.subjects if subject.result]
         needs_approval = self.compared is not None and self.compared.needs_approval
@@ -118,7 +130,27 @@ def lines_of(subject: Subject) -> list[str]:
         return [f"{name}: NOT CHECKED (use --tla)"]
     if isinstance(result, Report):
         return result.lines(name)
+    if isinstance(result, Replay):
+        return lines_of_replay(name, result)
     return [f"{name}: {result.summary}", *indented(result.details)] if result else []
+
+
+def lines_of_replay(name: str, result: Replay) -> list[str]:
+    equal = sum(item.outcome is Outcome.EQUAL for item in result.items)
+    lines = []
+    for item in result.items:
+        values = ", ".join(f"{a.name}={a.value}" for a in item.arguments) or item.input.file
+        goal = f" ({item.input.goal})" if item.input.goal else ""
+        lines.append(f"{item.outcome}: {values}{goal}")
+        if item.outcome is not Outcome.EQUAL and item.model and item.code:
+            lines.append(f"  the model {shown(item.model)}, and the code {shown(item.code)}")
+        lines += [f"  {item.reason}"] if item.reason else []
+        lines += [f"  saved in {item.saved_as}"] if item.saved_as else []
+    if result.others:
+        lines.append(f"Not used: {result.others} saved inputs of other cases")
+    lines.append("This is not a proof. Run the check again without --replay.")
+    head = f"{name}: {result.summary} ({equal}/{len(result.items)} inputs are equal)"
+    return [head, *indented(printable(short(line)) for line in lines)]
 
 
 def lines_of_comparison(ref: str, compared: Compared) -> list[str]:
@@ -134,6 +166,11 @@ def indented(lines: Iterable[str]) -> list[str]:
     return [f"  {line}" for line in lines]
 
 
+def printable(line: str) -> str:
+    """Return exactly one line. The name of a class can contain `\\n`, and then imitate a result."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in line)
+
+
 # --- JSON ------------------------------------------------------------------------------------
 
 
@@ -142,7 +179,7 @@ def as_json(run: Run) -> str:
     options = run.options
     content = {
         "schema_version": SCHEMA_VERSION,
-        "scope": "partial" if run.is_partial or not run.is_planned else "local",
+        "scope": run.scope,
         "complete": run.is_complete,
         "run": {
             "versions": versions(),
@@ -152,6 +189,8 @@ def as_json(run: Run) -> str:
                 "tla": options.tla,
                 "base": options.base,
                 "accept_model_changes": options.accepts_changes,
+                "replay": options.replay,
+                "save": options.save,
             },
             # py-fv does not know them. A trusted runner must add them itself.
             "head": None,
@@ -185,18 +224,23 @@ def versions() -> dict[str, str | None]:
 
 def subject_as_json(subject: Subject, project: str) -> dict[str, Any]:
     method = "prove" if subject.kind == "case" else "tlc"
-    result: dict[str, Any] = {"summary": "SKIPPED" if subject.is_skipped else "NOT RUN"}
+    methods: dict[str, Any] = {method: {"summary": "SKIPPED" if subject.is_skipped else "NOT RUN"}}
     if isinstance(subject.result, Report):
-        result = report_as_json(subject.result)
+        methods[method] = report_as_json(subject.result)
+    elif isinstance(subject.result, Replay):  # the required proof stays `NOT RUN`
+        methods["replay"] = replay_as_json(subject.result)
     elif subject.result:
-        result = result_as_json(subject.result)
+        methods[method] = result_as_json(subject.result)
+    known = subject.identity or Identity()
+    identity = {"specification": known.specification, "program": known.program}
     return {
         "project": project,
         "kind": subject.kind,
         "name": subject.name,
         "references": asdict(subject.registered),
         "required": [method],
-        "methods": {method: result},
+        "methods": methods,
+        **({"fingerprints": identity} if subject.kind == "case" else {}),
     }
 
 
@@ -215,6 +259,7 @@ def report_as_json(report: Report) -> dict[str, Any]:
                 "display_values": {name: short(text) for name, text in check.example.items()},
                 "is_inside_loop": check.is_inside_loop,
                 "is_result": check.is_result,
+                "result_path": list(check.path) if check.is_result else None,
                 "witness": check.witness and witness_as_json(check.witness),
             }
             for check in report.checks
@@ -225,6 +270,28 @@ def report_as_json(report: Report) -> dict[str, Any]:
 
 def witness_as_json(witness: Witness) -> dict[str, Any]:
     return as_data(witness) | {"reason": short(witness.reason) if witness.reason else None}
+
+
+def replay_as_json(result: Replay) -> dict[str, Any]:
+    return {
+        "summary": result.summary,
+        "confirmation": result.confirmation,
+        "inputs": [
+            {
+                "file": item.input.file,
+                "goal": item.input.goal,
+                "outcome": item.outcome,
+                "reason": short(item.reason) if item.reason else None,
+                "confirms_goal": item.confirms_goal,
+                "arguments": arguments_as_data(item.arguments),
+                "model": item.model,
+                "code": item.code,
+                "saved_as": item.saved_as,
+            }
+            for item in result.items
+        ],
+        "inputs_of_other_cases": result.others,
+    }
 
 
 def result_as_json(result: Result) -> dict[str, Any]:
