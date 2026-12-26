@@ -15,12 +15,12 @@ from projects import (
     DEFECT,
     DOCS,
     SCHEMA,
-    VALIDATOR,
     Edit,
     Json,
     git,
     pyfv,
     replace,
+    validate,
     write_case,
 )
 
@@ -29,6 +29,7 @@ from pyfv.config import Case, System
 from pyfv.proving import Report
 from pyfv.reporting import LONGEST, MOST, Compared, Issue, Options, Run, Subject, as_json
 from pyfv.solve import Answer, Check, Status
+from pyfv.strict_json import FormError
 from pyfv.tla import Result
 from pyfv.witness import Witness, WitnessStatus
 
@@ -39,7 +40,7 @@ def report_of(project: Path, *options: str) -> Json:
     """Run both forms. They must agree about the exit code and the messages."""
     text, run = pyfv(project, *options), pyfv(project, *options, "--format", "json")
     report: Json = json.loads(run.stdout)  # so the output contains nothing else
-    VALIDATOR.validate(report)
+    validate(report)
     assert report["exit_code"] == run.returncode == text.returncode
     assert run.stderr == text.stderr
     for goal in goals_in(report):
@@ -407,12 +408,15 @@ CASE, SYSTEM = Case("a:f", "b:f"), System("a.tla", {"F": "b:f"})
 
 def goal(status: Status, z3: Answer, cvc5: Answer, *, is_inside_loop: bool = False) -> Check:
     answers = {"z3": z3, "cvc5": cvc5}
-    return Check("result equals the model", "", status, answers, {}, is_inside_loop, is_result=True)
+    kind = WitnessStatus.INTERMEDIATE if is_inside_loop else WitnessStatus.UNAVAILABLE
+    witness = Witness(kind, "no values") if Answer.REFUTED in (z3, cvc5) else None
+    name = "result equals the model"
+    return Check(name, "", status, answers, {}, is_inside_loop, is_result=True, witness=witness)
 
 
 def json_of(run: Run) -> Json:
     report: Json = json.loads(as_json(run))
-    VALIDATOR.validate(report)
+    validate(report)
     return report
 
 
@@ -452,9 +456,6 @@ def test_a_gap_is_never_a_success() -> None:
     def without_plan(found: Run) -> None:
         found.is_planned = False
 
-    def without_goals(found: Run) -> None:
-        found.subjects[0].result = Report(())
-
     def with_only_a_skipped_system(found: Run) -> None:
         del found.subjects[0]
 
@@ -466,7 +467,6 @@ def test_a_gap_is_never_a_success() -> None:
         without_result,
         without_comparison,
         without_plan,
-        without_goals,
         with_only_a_skipped_system,
         with_an_issue,
     ):
@@ -475,6 +475,11 @@ def test_a_gap_is_never_a_success() -> None:
         report = json_of(found)
         assert report["exit_code"] in (1, 2), damage
         assert report["next_action"] in ("hold", "investigate"), damage
+    found = run()
+    found.subjects[0].result = Report(())  # py-fv never makes a proof without a goal
+    assert found.exit_code == 1
+    with pytest.raises(FormError, match="the goals do not give the summary FAILED"):
+        json_of(found)
 
 
 @pytest.mark.parametrize(
@@ -565,7 +570,7 @@ def test_the_examples_in_the_documents(
     if edit:
         edit(project)
     example = json.loads((DOCS / f"reports/{name}.json").read_text())
-    VALIDATOR.validate(example)
+    validate(example)
     assert comparable(example) == comparable(report_of(project, *options))
 
 
@@ -577,7 +582,7 @@ def test_the_schema_accepts_an_old_report(name: str) -> None:
     assert "witness" not in text
     assert "is_result" not in text
     Draft202012Validator(SCHEMA).validate(old)
-    VALIDATOR.validate(old)
+    validate(old)
     new = json.loads((DOCS / f"reports/{name}.json").read_text())
     assert old["schema_version"] == new["schema_version"] == 1
     assert all({"witness", "is_result"} <= goal.keys() for goal in goals_in(new))

@@ -5,7 +5,14 @@ makes one character from two escaped surrogates. So two different texts could be
 """
 
 import json
+import re
 from typing import Any
+
+HASH = re.compile(r"[0-9a-f]{64}")
+
+
+class FormError(ValueError):
+    """The data is JSON, but it does not have the correct form."""
 
 
 def encode(content: Any) -> bytes:
@@ -28,3 +35,30 @@ def without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(found) != len(pairs):
         raise ValueError("a name appears two times in one object")
     return found
+
+
+# --- The form of an object -------------------------------------------------------------------
+
+
+def require(is_correct: bool, reason: str) -> None:
+    if not is_correct:
+        raise FormError(reason)
+
+
+def part(data: Any, name: str, *kinds: type) -> Any:
+    """Return a field. Its type must be exactly one of `kinds`, because `True` is also an `int`."""
+    is_correct = type(data) is dict and name in data and type(data[name]) in kinds
+    require(is_correct, f"{name} is missing or not valid")
+    return data[name]
+
+
+def texts_in(data: Any, name: str) -> tuple[str, ...]:
+    texts = part(data, name, list)
+    require(all(type(text) is str for text in texts), f"{name} must contain texts")
+    return tuple(texts)
+
+
+def hash_in(data: Any, name: str) -> str | None:
+    value: str | None = part(data, name, str, type(None))
+    require(value is None or HASH.fullmatch(value) is not None, f"{name} is not a hash")
+    return value

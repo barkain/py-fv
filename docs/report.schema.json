@@ -910,7 +910,7 @@
           }
         },
         "inputs_of_other_cases": {
-          "description": "The number of saved inputs that this run did not use.",
+          "description": "The number of inputs of other cases: saved inputs, and failed goals of a report. This run did not use them.",
           "type": "integer",
           "minimum": 0
         }

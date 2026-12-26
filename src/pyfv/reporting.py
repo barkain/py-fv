@@ -16,6 +16,7 @@ from pyfv.config import Case, System
 from pyfv.outcome import shown
 from pyfv.proving import Report
 from pyfv.replay import Outcome, Replay
+from pyfv.reports import exit_code_of
 from pyfv.tla import TOOLS_VERSION, Result
 from pyfv.witness import Witness, arguments_as_data, as_data
 from pyfv.worker import Identity
@@ -99,15 +100,12 @@ class Run:
 
     @property
     def exit_code(self) -> int:
-        results = [subject.result for subject in self.subjects if subject.result]
         needs_approval = self.compared is not None and self.compared.needs_approval
-        if self.issues or not self.is_complete:
-            return 2
-        if not all(result.ok for result in results):
-            return 1
-        if needs_approval and not self.options.accepts_changes:
-            return 3
-        return 0 if results else 2
+        return exit_code_of(
+            [subject.result.ok for subject in self.subjects if subject.result],
+            is_complete=self.is_complete and not self.issues,
+            needs_approval=needs_approval and not self.options.accepts_changes,
+        )
 
     @property
     def next_action(self) -> str:
@@ -147,7 +145,7 @@ def lines_of_replay(name: str, result: Replay) -> list[str]:
         lines += [f"  {item.reason}"] if item.reason else []
         lines += [f"  saved in {item.saved_as}"] if item.saved_as else []
     if result.others:
-        lines.append(f"Not used: {result.others} saved inputs of other cases")
+        lines.append(f"Not used: {result.others} inputs of other cases")
     lines.append("This is not a proof. Run the check again without --replay.")
     head = f"{name}: {result.summary} ({equal}/{len(result.items)} inputs are equal)"
     return [head, *indented(short(line) for line in lines)]

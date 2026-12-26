@@ -132,7 +132,9 @@ def run(
                     check=False,
                 ).returncode
             text = output.read_text(errors="replace")
-        if not answer.exists():  # the exit code can be 0, for example after `os._exit(0)`
+        # Each one alone is not enough. The program can stop with `os._exit(0)` before the answer,
+        # and it can fail after the answer.
+        if status != 0 or not answer.exists():
             lines = text.splitlines()
             reason = f": {lines[-1]}" if lines else ""
             raise ProgramError(f"the program stops its process with the exit code {status}{reason}")
@@ -166,8 +168,9 @@ def command_for(tree: Tree, module: str, *arguments: str) -> list[str]:
 
 
 def read_translation(content: dict[str, Any]) -> Translation:
+    texts = {key: tuple(content[key]) for key in ("texts", "shared")}  # JSON has only lists
     parameters = read_parameters(content["parameters"])
-    return Translation(**{**with_problems(content), "parameters": parameters})
+    return Translation(**{**with_problems(content), **texts, "parameters": parameters})
 
 
 def read_identity(content: dict[str, Any]) -> Identity:

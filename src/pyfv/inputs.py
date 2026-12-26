@@ -6,21 +6,28 @@ model decides which arguments are possible, and no text becomes Python code.
 
 import hashlib
 import json
+import os
 import re
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
 
+from z3 import Z3Exception
+
+from pyfv.config import Case
 from pyfv.outcome import Data, OutcomeError, check_outcome, is_comparable, is_different
-from pyfv.solve import Answer, Problem, Status, combine
-from pyfv.strict_json import decode
+from pyfv.proving import Translation
+from pyfv.reports import Proof, check_proofs, proofs_in
+from pyfv.solve import Check
+from pyfv.strict_json import FormError, decode, hash_in, part, require
+from pyfv.witness import WitnessStatus, arguments_as_data, arguments_in
 
 VERSION = 1
 LARGEST = 100 * 2**20  # bytes of one file
-HASH = re.compile(r"[0-9a-f]{64}")
-FAILURES = (Status.REFUTED, Status.CONFLICT)
 KEYS = {"schema_version", "case", "specification", "arguments", "expected", "origin"}
+ONLY_SAVED = KEYS - {"schema_version"}  # a report has none of these fields
 
 
 class InputError(ValueError):
@@ -41,26 +48,27 @@ class Input:
     expected: Data | None = None  # what the model did, for a saved input
 
 
-# The name of a goal, if it is inside a loop, and the field of the result that it compares.
-type Goal = tuple[str, bool, tuple[str, ...] | None]
-
-
 @dataclass(frozen=True, slots=True)
 class Source:
-    """The result of one case in a report."""
+    """A report with a proof of the case."""
 
     file: str
     digest: str  # the hash of the file
-    program: str | None
-    goals: tuple[Goal, ...]
+    proof: Proof
 
 
 @dataclass(frozen=True, slots=True)
 class Found:
     inputs: tuple[Input, ...]
-    others: int  # saved inputs of other cases
+    others: int  # inputs of other cases
     reports: tuple[Source, ...] = ()
     saved: dict[str, Input] = field(default_factory=dict)  # key -> a saved input of any case
+
+    @property
+    def used_reports(self) -> tuple[Source, ...]:
+        """Return each report that gives an input."""
+        files = {given.file for given in self.inputs}
+        return tuple(report for report in self.reports if report.file in files)
 
 
 def read_inputs(place: Path, case: str) -> Found:
@@ -70,17 +78,21 @@ def read_inputs(place: Path, case: str) -> Found:
         try:
             content = read(file)
             data = parsed(content)
-            if "subjects" in data:
+            if ONLY_SAVED.isdisjoint(data):  # then it must be a report
                 digest = hashlib.sha256(content).hexdigest()
-                found, report = from_report(str(file), digest, data, case)
-                inputs += found
-                reports += [report] if report else []
+                for proof in proofs_in(data):
+                    given = inputs_of(str(file), proof)
+                    if proof.name == case:
+                        reports.append(Source(str(file), digest, proof))
+                        inputs += given
+                    else:
+                        others += len(given)
                 continue
             saved = from_saved(str(file), data)
             key = key_of(data["case"], data["specification"], data["arguments"])
             if key in known:
                 raise InputError(f"the same input as in {known[key].file}")
-        except (InputError, OSError) as error:
+        except (ValueError, OSError) as error:
             raise InputError(f"{file}: {error}") from error
         known[key] = saved
         if data["case"] == case:
@@ -97,11 +109,11 @@ def files_in(place: Path) -> list[Path]:
         raise InputError(f"py-fv cannot read the complete folder: {error}") from error
 
     if not place.is_dir():
-        return [place]
+        return [place]  # `read` rejects everything that is not a file
     found = []
     for folder, _, names in place.walk(on_error=stop):
         for file in (folder / name for name in names):
-            is_input = file.suffix.lower() == ".json"
+            is_input = file.name.lower().endswith(".json")  # `.json` alone has no `suffix`
             # `walk` does not follow a link to a folder, because the path can have no end.
             if (is_input or file.is_symlink()) and not file.is_file():
                 raise InputError(f"{file} is not a file, and py-fv does not follow it")
@@ -110,8 +122,12 @@ def files_in(place: Path) -> list[Path]:
 
 
 def read(file: Path) -> bytes:
-    require(file.stat().st_size <= LARGEST, "the file is too large")
-    return file.read_bytes()
+    """Read a file. A pipe or a device can have no end, so look at what py-fv really opened."""
+    with os.fdopen(os.open(file, os.O_RDONLY | os.O_NONBLOCK), "rb") as opened:
+        require(stat.S_ISREG(os.fstat(opened.fileno()).st_mode), "it is not a file")
+        content = opened.read(LARGEST + 1)  # some files of the system have a wrong size
+    require(len(content) <= LARGEST, "the file is too large")
+    return content
 
 
 def parsed(content: bytes) -> dict[str, Any]:
@@ -126,112 +142,50 @@ def parsed(content: bytes) -> dict[str, Any]:
     return found
 
 
-def require(is_correct: bool, reason: str) -> None:
-    if not is_correct:
-        raise InputError(reason)
-
-
 # --- A report --------------------------------------------------------------------------------
 
 
-def from_report(
-    file: str, digest: str, report: dict[str, Any], case: str
-) -> tuple[list[Input], Source | None]:
+def inputs_of(file: str, proof: Proof) -> list[Input]:
     """Return one input for each goal that a solver refuted.
 
     Each goal stays in the list, also without arguments. So a confirmed goal never hides another
     one that nobody can confirm.
     """
-    subjects = [
-        subject
-        for subject in part(report, "subjects", list)
-        if (part(subject, "kind", str), part(subject, "name", str)) == ("case", case)
-    ]
-    require(len(subjects) < 2, f"it contains {case} two times")
-    if not subjects:
-        return [], None
-    [subject] = subjects
-    proof = part(part(subject, "methods", dict), "prove", dict)
-    if "goals" not in proof:  # no proof ran
-        return [], None
-    goals = part(proof, "goals", list)
-    require(part(proof, "goal_count", int) == len(goals), "goal_count is not the number of goals")
-    hashes = subject.get("fingerprints", {"specification": None, "program": None})
-    specification, program = (hash_in(hashes, name) for name in ("specification", "program"))
-    if specification is None:  # also in a report of an older version
-        failed = [goal for goal in goals if part(goal, "status", str) in FAILURES]
-        names = [part(goal, "name", str) for goal in failed]
-        reason = "the report does not name the model"
-        return [Input(file, None, None, None, reason, name) for name in names], None
-    found, known = list[Input](), list[Goal]()
-    for goal in goals:
-        check_goal(goal)
-        path = goal["result_path"]
-        known.append((goal["name"], goal["is_inside_loop"], None if path is None else tuple(path)))
-        if goal["status"] in FAILURES:
-            why = arguments_of(goal)
-            place = Input(file, specification, program, *why, goal["name"], tuple(path or ()))
-            found.append(place)
-    return found, Source(file, digest, program, tuple(known))
+    found = []
+    for check in proof.failures:
+        arguments, problem = arguments_of(proof, check)
+        hashes = proof.specification, proof.program
+        found.append(Input(file, *hashes, arguments, problem, check.name, check.path))
+    return found
 
 
-def check_goal(goal: Any) -> None:
-    """Reject a goal whose parts do not belong together. py-fv never writes such a goal."""
-    name, is_inside_loop = part(goal, "name", str), part(goal, "is_inside_loop", bool)
-    path, witness = goal.get("result_path"), goal.get("witness")
-    require({"result_path", "witness"} <= goal.keys(), f"{name}: a field is missing")
-    is_path = type(path) is list and all(type(item) is str for item in path)
-    require(path is None or is_path, f"{name}: result_path must contain texts")
-    is_about_result = part(goal, "is_result", bool)
-    require(is_about_result == is_path, f"{name}: is_result and result_path do not agree")
-    answers = part(goal, "answers", dict)
-    is_known = answers.keys() == {"z3", "cvc5"} and all(a in [*Answer] for a in answers.values())
-    require(is_known, f"{name}: the answers of the solvers are not valid")
-    first, second = Answer(answers["z3"]), Answer(answers["cvc5"])
-    status = part(goal, "status", str)
-    require(status == combine(first, second), f"{name}: the answers do not give {status}")
-    is_refuted = Answer.REFUTED in (first, second)
-    require(is_refuted == (witness is not None), f"{name}: the witness does not belong to {status}")
-    if witness is not None:
-        is_exact = part(witness, "status", str) == "candidate"
-        require(not (is_exact and is_inside_loop), f"{name}: a loop has no exact input")
-
-
-def arguments_of(goal: dict[str, Any]) -> tuple[Any, str | None]:
+def arguments_of(proof: Proof, check: Check) -> tuple[Any, str | None]:
     """Return the arguments, or the reason why a comparison of results cannot confirm the goal."""
-    witness = goal["witness"]
-    if goal["result_path"] is None:
+    if proof.specification is None:  # also in a report of an older version
+        return None, "the report does not name the model"
+    if not check.is_result:
         return None, "the goal is not about the results"
-    if witness["status"] != "candidate":
-        return None, f"the goal has no exact input: {witness.get('reason')}"
-    return part(witness, "arguments", list), None
+    witness = check.witness
+    if witness is None or witness.status is not WitnessStatus.CANDIDATE:
+        return None, f"the goal has no exact input: {witness and witness.reason}"
+    return arguments_as_data(witness.arguments), None
 
 
-def check_reports(found: Found, program: str | None, problems: Sequence[Problem]) -> None:
+def check_reports(found: Found, case: Case, program: str | None, translation: Translation) -> None:
     """Compare each report about the present program with the goals that this program really has.
 
-    Only then an input can confirm a goal. A person can still give a goal another status together
-    with other answers. So a confirmation belongs to exactly one file (`Source.digest`).
+    Only then an input can confirm a goal. A person can still change all parts of a goal together.
+    So a confirmation belongs to exactly one file (`Source.digest`).
     """
-    goals = tuple((p.name, p.is_inside_loop, p.path if p.is_result else None) for p in problems)
-    for report in found.reports:
-        if report.program == program and report.goals != goals:
-            reason = "its goals are not the goals of this program"
-            raise InputError(f"{report.file}: {reason}. Write a new report with this py-fv")
-
-
-def part(data: Any, name: str, kind: type) -> Any:
-    require(type(data) is dict and type(data.get(name)) is kind, f"{name} is missing or not valid")
-    return data[name]
-
-
-def hash_in(data: Any, name: str) -> str | None:
-    require(type(data) is dict and name in data, f"{name} is missing")
-    value = data[name]
-    is_hash = value is None or (type(value) is str and HASH.fullmatch(value) is not None)
-    require(is_hash, f"{name} is not a hash")
-    found: str | None = value
-    return found
+    proofs = {
+        report.file: report.proof
+        for report in found.reports
+        if program is not None and report.proof.program == program
+    }
+    try:
+        check_proofs(proofs, case, translation)
+    except (FormError, Z3Exception) as error:
+        raise InputError(str(error)) from error
 
 
 # --- A saved input ---------------------------------------------------------------------------
@@ -248,8 +202,8 @@ def from_saved(file: str, data: dict[str, Any]) -> Input:
         raise InputError(f"expected: {error}") from error
     require(is_comparable(expected), "expected: the model must return a value")
     program = hash_in(part(data, "origin", dict), "program")
-    arguments = part(data, "arguments", list)
-    return Input(file, specification, program, arguments, expected=expected)
+    arguments_in(data["arguments"])
+    return Input(file, specification, program, data["arguments"], expected=expected)
 
 
 def key_of(case: str, specification: str, arguments: Any) -> str:

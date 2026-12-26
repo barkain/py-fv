@@ -53,7 +53,7 @@ pyfv examples --only billing
 
 | Option | Meaning |
 | --- | --- |
-| `--replay PATH` | Run the functions with the inputs from `PATH`: a JSON report, a saved input, or a folder. In a folder, py-fv reads all `.json` files, also in its folders. It stops if it cannot read one of them, or if it finds a link to another folder. |
+| `--replay PATH` | Run the functions with the inputs from `PATH`: a JSON report, a saved input, or a folder. In a folder, py-fv reads each file with a name that ends with `.json`, also in its folders. It stops if one of them is not valid, also if this file is about another case. It does not read a pipe or a device, and it does not follow a link to another folder. |
 | `--only NAME` | The case. `--replay` needs it, because this is the permission to run the functions of the case. |
 | `--save FOLDER` | Save each input of a report that shows a difference. py-fv reads the complete folder first. It saves the same input for the same model only one time, also if a person gave the file another name. It never replaces a file. If the folder has another result for the same input, the exit code is 2. |
 | `--format json` | Print a [JSON report](REPORT.md#the-result-of-a-replay). |
@@ -85,8 +85,9 @@ The exit code is the highest one of all inputs. It is 0 only if there is at leas
 - **Each goal alone.** Two goals can fail for different fields of a result. An input confirms a goal only if exactly the field of this goal is different.
 - **Checked before a run.** The arguments must agree with the names, types and limits of the present model. A text from a file never becomes Python code.
 - **The correct files.** Each process compares the hashes of its files with the ones that the checker knows. It also compiles the source again, and never uses old bytecode from `__pycache__`.
-- **The correct report.** The parts of each goal must agree with each other. If the report is about the present program, it must also contain exactly the goals of this program. If not, the exit code is 2. A report about another program confirms nothing.
-- **Two independent functions.** Code that calls its own model always gives the same result. py-fv cannot translate each code, so it also looks at what runs: the model must not start in the process of the code. The opposite is also not permitted.
+- **The correct report.** py-fv reads the complete report, and calculates each part again that it can calculate. For example, the answers of the solvers give the status of a goal, and all goals give the summary. If a part is missing or different, the exit code is 2.
+- **The correct goals.** A report about the present program must contain exactly the goals of this program. Each input must break its own goal, and it must not break a proved goal. py-fv puts the values into the goals for this, so no solver searches. If a report contradicts the program, the exit code is 2. A report about another program confirms nothing.
+- **Two independent functions.** Code that calls its own model always gives the same result. py-fv cannot translate each code, so it also looks at what runs: the model must not start in the process of the code, also not through another name of its file. The opposite is also not permitted.
 
 These limits apply to each process, also to the one that finds the hashes before the first run:
 
@@ -114,13 +115,24 @@ Put the files into your repository, and let a person review them. Protect the fo
 - The input is still useful: change `specification` to the new hash, and `expected` to the new correct result. The new hash is in the JSON report of a normal check, in `fingerprints.specification`.
 - The input is not valid any more: delete the file in the same reviewed change.
 
+## Use a confirmation in another program
+
+For example, a CI job can use the confirmation to accept that a failure is real. This program must check four things:
+
+1. **It has the report from its own run.** Nobody who writes the repair can change this file.
+2. **The hash is the same.** `sha256` in `reports` is the hash of this file.
+3. **The functions are the same.** Both `fingerprints` in the result of the replay are equal to the ones in this file.
+4. **The goals are the same.** `inputs` contains exactly the failed goals of this file.
+
+After a repair, a replay is not enough. The proof must pass, and `not_compared` in its report must be empty or approved by a person. A function in `not_compared` is a helper of both sides. If the code calls a helper of the model for the complete calculation, each comparison gives equal results.
+
 ## Limits
 
 - **Only `int` and `bool` parameters** have exact inputs now. The result can also be a `Literal` text or a dataclass. py-fv does not compare a text that is not valid Unicode.
 - **py-fv must find the text of the function.** So it does not run, for example, a function with a decorator, or one that calls a local name. The result is then `failed`.
 - **Side effects.** Nothing stops a function from writing a file or using the network. Four runs also cause each side effect four times. Run a replay in a job without passwords or access to production.
 - **It is not a sandbox.** The limits stop mistakes. They do not stop a program that wants to do damage. For example, a program can leave the group of its process, and continue to run.
-- **A changed report.** A person can change the status of a goal, both answers and the witness together. Only a new proof can notice this. So a confirmation belongs only to the file that `reports` names with its hash. The program that uses the confirmation must compare this hash with its own report.
+- **A changed report.** A person can change the status of a goal, both answers and the witness together. Often, only a new proof can notice this. So a confirmation belongs only to the file that `reports` names with its hash. See [Use a confirmation in another program](#use-a-confirmation-in-another-program).
 - **The code can use the model in another way.** For example, it can start a new Python process, or call a helper function of the model. py-fv notices only the two functions of the case, in the same process.
 - **Two equal runs** do not show that a function is always stable.
 - **No rules.** A replay compares only the results. It does not check the rules of the case.

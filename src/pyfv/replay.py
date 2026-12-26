@@ -70,7 +70,7 @@ class Item:
 @dataclass(frozen=True, slots=True)
 class Replay:
     items: tuple[Item, ...]
-    others: int = 0  # saved inputs of other cases
+    others: int = 0  # inputs of other cases
     reports: tuple[Source, ...] = ()
 
     @property

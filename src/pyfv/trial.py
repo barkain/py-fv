@@ -74,13 +74,13 @@ def watch(place: tuple[str, str] | None) -> Iterator[list[str]]:
     if place is None:
         yield started
         return
-    file, name = Path(place[0]), place[1]
+    file, name = place
     tool = next((number for number in range(6) if not monitoring.get_tool(number)), None)
     if tool is None:
         raise Untranslatable("other tools use all places of sys.monitoring")
 
     def start(code: CodeType, *_: object) -> object:
-        if code.co_qualname == name and Path(code.co_filename).resolve() == file:
+        if code.co_qualname == name and is_same_file(code.co_filename, file):
             started.append(name)
         return monitoring.DISABLE  # one report for each function is enough
 
@@ -92,6 +92,13 @@ def watch(place: tuple[str, str] | None) -> Iterator[list[str]]:
     finally:
         monitoring.set_events(tool, 0)
         monitoring.free_tool_id(tool)
+
+
+def is_same_file(first: str, second: str) -> bool:
+    """Compare the files and not their names. One file can have two names in the file system."""
+    with suppress(OSError):  # for example, `<string>` is not a file
+        return os.path.samefile(first, second)
+    return False
 
 
 def outcome_of(trial: Trial) -> Data:

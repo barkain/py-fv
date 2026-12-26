@@ -9,6 +9,8 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from pyfv.reports import proofs_in
+
 DOCS = Path(__file__).parent.parent / "docs"
 SCHEMA = json.loads((DOCS / "report.schema.json").read_text())
 Draft202012Validator.check_schema(SCHEMA)
@@ -72,10 +74,16 @@ def edit(file: Path, old: str, new: str) -> None:
     file.write_text(text.replace(old, new))
 
 
+def validate(report: Json) -> None:
+    """Each report has the form of the schema, and py-fv can read it again."""
+    VALIDATOR.validate(report)
+    proofs_in(report)
+
+
 def report_of(project: Path, *options: str) -> Json:
     run = pyfv(project, *options, "--format", "json")
     report: Json = json.loads(run.stdout)
-    VALIDATOR.validate(report)
+    validate(report)
     assert report["exit_code"] == run.returncode
     return report
 

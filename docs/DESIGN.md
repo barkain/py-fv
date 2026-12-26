@@ -255,7 +255,7 @@ checker ─▶ worker: describes the model ─▶ parameters and hashes
    └─▶ ...                          ┘
 ```
 
-- **The checker** reads the input, compares its hash with the present model, and checks each argument. A report about the present program must have exactly the goals of its translation. Only then it starts a function.
+- **The checker** reads the input, compares its hash with the present model, and checks each argument. It accepts only a report that py-fv can write, and calculates its derived parts again. A report about the present program must have exactly the goals of its translation, and each input must break its goal. Only then the checker starts a function.
 - **A trial** is a new process for one call of one function. It compiles the source again, compares the hashes of its files, limits its own resources, calls the function, and writes the outcome as its last step. It gives no outcome if the other function of the case starts too. An outcome is data: the exact type and value, or the class of the error.
 - **The checker compares** the outcomes of two complete runs. It accepts only a complete answer of the correct trial.
 

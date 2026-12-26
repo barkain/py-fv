@@ -686,6 +686,7 @@ def saved_input(**changes: Any) -> Json:
         {"specification": "0" * 63},
         {"specification": "O" * 64},
         {"arguments": {}},
+        {"arguments": [{"name": "x"}]},
         {"arguments": ...},
         {"expected": ERROR},
         {"expected": NONE},
@@ -704,9 +705,6 @@ def test_a_saved_input_that_is_not_valid(tmp_path: Path, changes: Json) -> None:
     assert len(read_inputs(file, "f").inputs) == 1
     SAVED.validate(saved_input())
     file.write_text(json.dumps(saved_input(**changes)))
-    if "subjects" in changes:  # then it is a report without a result for this case
-        assert read_inputs(file, "f").inputs == ()
-        return
     with pytest.raises(InputError, match=re.escape(str(file))):
         read_inputs(file, "f")
 
@@ -785,16 +783,37 @@ def test_arguments_that_the_model_does_not_allow(
 
 def report(goals: list[Json], **subject: Any) -> Json:
     hashes = {"specification": HASH, "program": HASH}
-    methods = {"prove": {"goal_count": len(goals), "goals": goals}}
-    found = {"kind": "case", "name": "f", "fingerprints": hashes, "methods": methods}
-    return {"schema_version": 1, "subjects": [found | subject]}
+    proof = {"summary": "FAILED", "reason": None, "goal_count": len(goals), "goals": goals}
+    methods: Json = {"prove": proof | {"not_compared": []}}
+    found = {
+        "kind": "case",
+        "name": "f",
+        "references": {"code": "a:f", "model": "b:f", "rules": None},
+        "required": ["prove"],
+        "fingerprints": hashes,
+        "methods": methods,
+    }
+    return {
+        "schema_version": 1,
+        "scope": "local",
+        "complete": True,
+        "run": {"options": {"accept_model_changes": False, "base": None, "replay": None}},
+        "subjects": [found | subject],
+        "comparison": None,
+        "issues": [],
+        "next_action": "investigate",
+        "exit_code": 1,
+    }
 
 
 WITNESS = {"status": "candidate", "reason": None, "arguments": [NUMBER]}
-GOAL = {
+NO_INPUT = {"status": "intermediate", "reason": "x", "arguments": []}
+GOAL: Json = {
     "name": "result",
+    "where": None,
     "status": "refuted",
     "answers": {"z3": "refuted", "cvc5": "refuted"},
+    "display_values": {},
     "is_inside_loop": False,
     "is_result": True,
     "result_path": [],
@@ -808,8 +827,9 @@ CONFLICT = {"status": "conflict", "answers": {"z3": "refuted", "cvc5": "proved"}
     ("change", "reason"),
     [
         ({"result_path": None, "is_result": False}, "not about the results"),
-        ({"witness": WITNESS | {"status": "intermediate"}}, "no exact input"),
-        ({"witness": WITNESS | {"status": "incomplete"}}, "no exact input"),
+        ({"witness": NO_INPUT, "is_inside_loop": True}, "no exact input"),
+        ({"witness": NO_INPUT | {"status": "incomplete"}}, "no exact input"),
+        ({"witness": NO_INPUT | {"status": "unavailable"}}, "no exact input"),
     ],
 )
 def test_a_failed_goal_without_an_input_stays_in_the_list(
@@ -834,9 +854,10 @@ def test_a_report_that_is_not_valid(tmp_path: Path) -> None:
     file = tmp_path / "report.json"
     two = report([GOAL])
     two["subjects"] *= 2
+    proof = report([GOAL])["subjects"][0]["methods"]["prove"]
     for content in (
         two,
-        report([GOAL], methods={"prove": {"goal_count": 2, "goals": [GOAL]}}),
+        report([GOAL], methods={"prove": proof | {"goal_count": 2}}),
         report([GOAL | {"status": None}]),
         report([GOAL | {"name": 1}]),
         report([GOAL | {"result_path": [1]}]),

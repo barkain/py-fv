@@ -109,7 +109,9 @@ def check_replay(
         raise Stop(Issue("invalid_input", str(error))) from error
     folder, saved = Path(options.save) if options.save is not None else None, {}
     try:
-        if folder and folder.exists():
+        if folder and os.path.lexists(folder):
+            if not folder.is_dir():
+                raise InputError(f"{folder} is not a folder")
             saved = read_inputs(folder, name).saved
     except (InputError, OSError) as error:
         raise Stop(Issue("not_saved", f"Cannot save an input: {error}", (subject,))) from error
@@ -127,7 +129,7 @@ def check_replay(
     if identity.problem:
         raise Stop(Issue("program_error", identity.problem, (subject,)))
     try:
-        check_reports(given, identity.program, answer.cases[name].problems)
+        check_reports(given, case, identity.program, answer.cases[name])
     except InputError as error:
         raise Stop(Issue("invalid_input", str(error), (subject,))) from error
     items = replay(tree, case, identity, given.inputs)
@@ -137,7 +139,7 @@ def check_replay(
             items = save_differences(folder, saved, name, identity, items)
         except (InputError, OSError) as error:
             problem = Issue("not_saved", f"Cannot save an input: {error}", (subject,))
-    subject.result = Replay(tuple(items), given.others, given.reports)
+    subject.result = Replay(tuple(items), given.others, given.used_reports)
     show(lines_of(subject))
     if problem:
         raise Stop(problem)
