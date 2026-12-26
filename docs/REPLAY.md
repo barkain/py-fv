@@ -69,7 +69,7 @@ pyfv examples --only billing
 | `equal` | The code and the model do the same. | 0 |
 | `different` | They return different values, or the code raises an error. | 1 |
 | `contradiction` | They do the same now. But this exact program had a difference before, in the proof or in an earlier replay. So py-fv, a solver or the environment is wrong. | 1 |
-| `unstable` | A function did not do the same two times. Or the model does not return the saved value any more. | 1 |
+| `unstable` | A function did not do the same two times. For example, the module of the model changes a value that the code uses. Or the model does not return the saved value any more. | 1 |
 | `model error` | The model raises an error, or its result has a type that py-fv cannot compare. A person must look at the model. | 1 |
 | `no input` | A goal of the report is not proved, but no comparison of results can confirm it. For example, it is about the argument of a helper function or the middle of a loop, or a solver gave no answer. Or the proof failed without any goal. | 1 |
 | `stale` | The input or the goal belongs to another version of the model. This is more important than `no input`. | 2 |
