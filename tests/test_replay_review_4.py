@@ -313,7 +313,7 @@ def test_an_input_for_an_older_model_next_to_a_genuine_proof(project: Path) -> N
         ({"x": "0", "b": "False"}, True),
         ({"x": "0"}, True),
         ({}, True),  # z3 can leave out a value
-        ({"another": "1"}, True),
+        ({"another": "1"}, False),  # the values belong to parameters
     ],
     ids=str,
 )

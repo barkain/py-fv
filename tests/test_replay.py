@@ -364,12 +364,21 @@ def test_a_stopped_checker_stops_the_function(tmp_path: Path) -> None:
 
 
 def test_each_run_has_a_new_process(tmp_path: Path) -> None:
-    """The first run cannot change the second one, and the code never sees the model."""
+    """The first run cannot change the second one."""
     code = (
-        "import sys\nCALLS = []\n\ndef f(x: int) -> int:\n    CALLS.append(x)\n"
-        "    return x if len(CALLS) == 1 and 'reference' not in sys.modules else 0\n"
+        "CALLS = []\n\ndef f(x: int) -> int:\n    CALLS.append(x)\n"
+        "    return x if len(CALLS) == 1 else 0\n"
     )
     assert run_code(tmp_path / "project", code).outcome is Outcome.EQUAL
+
+
+@pytest.mark.parametrize("word", ["", "not "])
+def test_code_that_looks_for_the_module_of_the_model(tmp_path: Path, word: str) -> None:
+    """Only one of the two runs imports this module."""
+    test = f"{word}'reference' in sys.modules"
+    code = "import sys\n\n" + CODE.format(f"x if {test} else 0")
+    item = run_code(tmp_path / "project", code)
+    assert item.outcome is Outcome.UNSTABLE
 
 
 def test_code_that_py_fv_cannot_translate(tmp_path: Path) -> None:
@@ -519,7 +528,7 @@ def test_a_goal_about_one_field(tmp_path: Path) -> None:
     # Somebody changes the report: the solver says that the other field is different.
     wrong = json.loads((tmp_path / "report.json").read_text())
     for goal in wrong["subjects"][0]["methods"]["prove"]["goals"]:
-        goal["result_path"] = ["tax"]
+        goal |= {"name": "result.tax equals the model", "result_path": ["tax"]}
     (tmp_path / "wrong.json").write_text(json.dumps(wrong))
     [issue] = report_of(project, "--only", "f", "--replay", "wrong.json")["issues"]
     assert issue["code"] == "invalid_input"
@@ -830,7 +839,7 @@ def report(goals: list[Json], **subject: Any) -> Json:
 WITNESS = {"status": "candidate", "reason": None, "arguments": [NUMBER]}
 NO_INPUT = {"status": "intermediate", "reason": "x", "arguments": []}
 GOAL: Json = {
-    "name": "result",
+    "name": "result equals the model",
     "where": None,
     "status": "refuted",
     "answers": {"z3": "refuted", "cvc5": "refuted"},

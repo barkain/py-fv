@@ -165,7 +165,8 @@ def test_a_field_that_does_not_exist(
     price, tax = report["subjects"][0]["methods"]["prove"]["goals"]
     assert (price["result_path"], tax["result_path"]) == (["bill", "price"], ["bill", "tax"])
     assert price["witness"] != tax["witness"]
-    tax |= {name: price[name] for name in ("witness", "display_values")} | {"result_path": path}
+    tax |= {name: price[name] for name in ("witness", "display_values")}
+    tax |= {"name": f"result.{'.'.join(path)} equals the model", "result_path": path}
     if not is_same_program:
         report["subjects"][0]["fingerprints"]["program"] = "f" * 64
     (tmp_path / "report.json").write_text(json.dumps(report))
