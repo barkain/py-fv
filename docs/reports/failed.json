@@ -48,7 +48,9 @@
                 "cvc5": "proved"
               },
               "display_values": {},
-              "is_inside_loop": false
+              "is_inside_loop": false,
+              "is_result": false,
+              "witness": null
             },
             {
               "name": "additional_charge return type",
@@ -59,7 +61,9 @@
                 "cvc5": "proved"
               },
               "display_values": {},
-              "is_inside_loop": false
+              "is_inside_loop": false,
+              "is_result": false,
+              "witness": null
             },
             {
               "name": "result equals the model",
@@ -73,7 +77,26 @@
                 "paid": "1",
                 "price": "2"
               },
-              "is_inside_loop": false
+              "is_inside_loop": false,
+              "is_result": true,
+              "witness": {
+                "status": "candidate",
+                "reason": null,
+                "arguments": [
+                  {
+                    "name": "price",
+                    "kind": "positional_or_keyword",
+                    "type": "int",
+                    "value": "2"
+                  },
+                  {
+                    "name": "paid",
+                    "kind": "positional_or_keyword",
+                    "type": "int",
+                    "value": "1"
+                  }
+                ]
+              }
             }
           ],
           "not_compared": []

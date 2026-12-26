@@ -48,7 +48,9 @@
                 "cvc5": "proved"
               },
               "display_values": {},
-              "is_inside_loop": false
+              "is_inside_loop": false,
+              "is_result": false,
+              "witness": null
             },
             {
               "name": "additional_charge return type",
@@ -59,7 +61,9 @@
                 "cvc5": "proved"
               },
               "display_values": {},
-              "is_inside_loop": false
+              "is_inside_loop": false,
+              "is_result": false,
+              "witness": null
             },
             {
               "name": "result equals the model",
@@ -70,7 +74,9 @@
                 "cvc5": "proved"
               },
               "display_values": {},
-              "is_inside_loop": false
+              "is_inside_loop": false,
+              "is_result": true,
+              "witness": null
             }
           ],
           "not_compared": []
@@ -119,7 +125,9 @@
                   "cvc5": "proved"
                 },
                 "display_values": {},
-                "is_inside_loop": false
+                "is_inside_loop": false,
+                "is_result": false,
+                "witness": null
               },
               {
                 "name": "additional_charge return type",
@@ -130,7 +138,9 @@
                   "cvc5": "proved"
                 },
                 "display_values": {},
-                "is_inside_loop": false
+                "is_inside_loop": false,
+                "is_result": false,
+                "witness": null
               },
               {
                 "name": "result equals the model",
@@ -141,7 +151,9 @@
                   "cvc5": "proved"
                 },
                 "display_values": {},
-                "is_inside_loop": false
+                "is_inside_loop": false,
+                "is_result": true,
+                "witness": null
               }
             ],
             "not_compared": []

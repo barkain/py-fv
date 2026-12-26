@@ -5,6 +5,7 @@ needs the same mistake in two separate programs.
 """
 
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -13,6 +14,7 @@ import z3
 from pyfv import second
 from pyfv.isolation import Untranslatable, new_state, state
 from pyfv.translate import Goal, Term, shown_name, text_of
+from pyfv.witness import Parameter, Witness, WitnessStatus, witness_of
 
 
 class Answer(StrEnum):
@@ -34,9 +36,10 @@ class Check:
     where: str
     status: Status
     answers: dict[str, Answer]
-    example: dict[str, str]  # values that break the claim
+    example: dict[str, str]  # values that break the claim, for a person
     is_inside_loop: bool = False
     is_result: bool = False
+    witness: Witness | None = None  # the same for a program, if a solver refuted the goal
 
 
 # The solvers look for values that break the claim, so "unsat" means proved.
@@ -70,17 +73,26 @@ def problem_of(goal: Goal) -> Problem:
     return Problem(goal.name, goal.where, text, goal.is_inside_loop, goal.is_result)
 
 
-def solve_all(problems: Sequence[Problem], texts: Sequence[str], timeout_ms: int) -> list[Check]:
+def solve_all(
+    problems: Sequence[Problem],
+    texts: Sequence[str],
+    timeout_ms: int,
+    parameters: Sequence[Parameter] | None = None,
+) -> list[Check]:
     # cvc5 starts with the next problem while z3 works on this one.
     others = second.ask([problem.text for problem in problems], timeout_ms)
     return [
-        solve(problem, texts, timeout_ms, ANSWERS.get(text, Answer.UNKNOWN))
+        solve(problem, texts, timeout_ms, ANSWERS.get(text, Answer.UNKNOWN), parameters)
         for problem, text in zip(problems, others, strict=True)
     ]
 
 
 def solve(
-    problem: Problem, texts: Sequence[str], timeout_ms: int, other: Answer | None = None
+    problem: Problem,
+    texts: Sequence[str],
+    timeout_ms: int,
+    other: Answer | None = None,
+    parameters: Sequence[Parameter] | None = None,
 ) -> Check:
     """Solve one problem. `other` is the answer of cvc5, if it is already known."""
     # Each goal gets its own z3 state. Otherwise earlier goals change the search order, and the
@@ -89,14 +101,25 @@ def solve(
     solver.set("timeout", timeout_ms)
     solver.from_string(problem.text)
     first = ANSWERS.get(str(solver.check()), Answer.UNKNOWN)
+    # The status comes only from the two answers. An error while z3 gives its values, for example
+    # without enough memory, must not remove it.
     example: dict[str, str] = {}
+    found = None
     if first is Answer.REFUTED:
-        found = solver.model()
-        example = {shown_name(d): show(found[d], texts) for d in sorted(found.decls(), key=str)}
+        with suppress(z3.Z3Exception):
+            found = solver.model()
+            example = {shown_name(d): show(found[d], texts) for d in sorted(found.decls(), key=str)}
     other = other or ask_cvc5(problem.text, timeout_ms)
     answers = {"z3": first, "cvc5": other}
     status = combine(first, other)
-    parts = (problem.is_inside_loop, problem.is_result)
+    witness = None
+    if Answer.REFUTED in answers.values():
+        try:
+            claims, is_inside_loop = solver.assertions(), problem.is_inside_loop
+            witness = witness_of(claims, found, parameters, is_inside_loop=is_inside_loop)
+        except z3.Z3Exception as error:
+            witness = Witness(WitnessStatus.UNAVAILABLE, f"z3 stops with an error: {error}")
+    parts = (problem.is_inside_loop, problem.is_result, witness)
     return Check(problem.name, problem.where, status, answers, example, *parts)
 
 

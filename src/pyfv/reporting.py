@@ -15,6 +15,7 @@ from pyfv.base import Comparison, OldModel
 from pyfv.config import Case, System
 from pyfv.proving import Report
 from pyfv.tla import TOOLS_VERSION, Result
+from pyfv.witness import Witness, as_data
 
 SCHEMA_VERSION = 1  # a change that is not only an addition needs a new number
 LONGEST = 10_000  # the characters of one text, because a project can make a text very long
@@ -213,11 +214,17 @@ def report_as_json(report: Report) -> dict[str, Any]:
                 "answers": dict(check.answers),
                 "display_values": {name: short(text) for name, text in check.example.items()},
                 "is_inside_loop": check.is_inside_loop,
+                "is_result": check.is_result,
+                "witness": check.witness and witness_as_json(check.witness),
             }
             for check in report.checks
         ],
         "not_compared": list(report.shared),
     }
+
+
+def witness_as_json(witness: Witness) -> dict[str, Any]:
+    return as_data(witness) | {"reason": short(witness.reason) if witness.reason else None}
 
 
 def result_as_json(result: Result) -> dict[str, Any]:

@@ -146,8 +146,15 @@ def fresh(tp: Any, name: str) -> Value:
     """Create a symbolic value that stands for every value of a type."""
     if is_record(tp):
         return Record(tp, {k: fresh(h, f"{name}.{k}") for k, h in field_types(tp).items()})
-    # The space makes the name different from the words of the solvers, such as `store`.
-    return z3.Const(f"{name} ", sort_of(tp))
+    return z3.Const(symbol_of(name), sort_of(tp))
+
+
+def symbol_of(name: str) -> str:
+    """Return the name of a constant for the solvers.
+
+    The space makes it different from the words of the solvers, such as `store`.
+    """
+    return f"{name} "
 
 
 def shown_name(term: Any) -> str:

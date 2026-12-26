@@ -5,7 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import replace as replace_in
 from pathlib import Path
@@ -21,6 +21,7 @@ from pyfv.proving import Report
 from pyfv.reporting import LONGEST, MOST, Compared, Issue, Options, Run, Subject, as_json
 from pyfv.solve import Answer, Check, Status
 from pyfv.tla import Result
+from pyfv.witness import Witness, WitnessStatus
 
 DOCS = Path(__file__).parent.parent / "docs"
 SCHEMA = json.loads((DOCS / "report.schema.json").read_text())
@@ -73,7 +74,23 @@ def report_of(project: Path, *options: str) -> Json:
     VALIDATOR.validate(report)
     assert report["exit_code"] == run.returncode == text.returncode
     assert run.stderr == text.stderr
+    for goal in goals_in(report):
+        witness = goal["witness"]
+        assert (witness is not None) is ("refuted" in goal["answers"].values())
+        if witness:
+            is_candidate = witness["status"] == "candidate"
+            assert (witness["reason"] is None) is is_candidate
+            assert is_candidate or not witness["arguments"]
+            assert (witness["status"] == "intermediate") is goal["is_inside_loop"]
     return report
+
+
+def goals_in(part: Any) -> Iterator[Json]:
+    """Return each goal of a report, also from the proof against the old model."""
+    if isinstance(part, dict):
+        yield from part.get("goals", [])
+    for item in part.values() if isinstance(part, dict) else part if isinstance(part, list) else []:
+        yield from goals_in(item)
 
 
 def replace(file: str, old: str, new: str) -> Edit:
@@ -418,6 +435,21 @@ def test_the_values_of_a_function_without_a_loop_are_an_input(tmp_path: Path) ->
     assert "Real inputs may never reach" not in pyfv(project).stdout
 
 
+def test_two_goals_can_fail_for_the_same_input(tmp_path: Path) -> None:
+    """The results differ, but this says nothing about the argument of the helper."""
+    text = "def f(x: Annotated[int, Ge(0)]) -> int:\n    return {}\n"
+    head = "from typing import Annotated\nfrom annotated_types import Ge\n"
+    helper = "def helper(x: Annotated[int, Ge(1)]) -> int:\n    return x\n"
+    code = head + helper + text.format("helper(x) + 1 if x == 0 else x")
+    project = write_case(tmp_path / "project", code, head + text.format("x"))
+    failed = [goal for goal in prove(report_of(project), "f")["goals"] if goal["witness"]]
+    found = {goal["name"]: goal["is_result"] for goal in failed}
+    assert found == {"helper(x) type": False, "result equals the model": True}
+    first, last = (goal["witness"] for goal in failed)
+    assert first == last
+    assert (first["status"], first["arguments"][0]["value"]) == ("candidate", "0")
+
+
 # --- Results that a project cannot easily cause ----------------------------------------------
 
 
@@ -524,6 +556,11 @@ def test_long_and_strange_texts() -> None:
     assert found["details"][0] == f"{'a' * LONGEST}… (5 more characters)"
     assert (len(found["details"]), found["omitted_details"]) == (MOST, 2)
     assert (case["name"], case["methods"]["prove"]["reason"]) == (strange, strange)
+    witness = Witness(WitnessStatus.INCOMPLETE, long)
+    refuted = replace_in(goal(Status.REFUTED, Answer.REFUTED, Answer.REFUTED), witness=witness)
+    run = Run(Options("."), [Subject("c", CASE, Report((refuted,)))], is_planned=True)
+    [shown] = goals_in(json_of(run))
+    assert shown["witness"]["reason"] == found["details"][0]
 
 
 # --- The documents ---------------------------------------------------------------------------
@@ -570,9 +607,10 @@ def test_the_examples_in_the_documents(
         report["run"]["versions"] = report["comparison"] and dict.fromkeys(["commit"])
         if report["comparison"]:
             report["comparison"]["commit"] = None
-        for subject in report["subjects"]:
-            for found in subject["methods"].get("prove", {}).get("goals", []):
-                found["display_values"] = sorted(found["display_values"])
+        for found in goals_in(report):
+            found["display_values"] = sorted(found["display_values"])
+            for argument in (found["witness"] or {}).get("arguments", []):
+                argument["value"] = None
         return report
 
     if edit:
@@ -580,6 +618,20 @@ def test_the_examples_in_the_documents(
     example = json.loads((DOCS / f"reports/{name}.json").read_text())
     VALIDATOR.validate(example)
     assert comparable(example) == comparable(report_of(project, *options))
+
+
+@pytest.mark.parametrize("name", ["failed", "review"])
+def test_the_schema_accepts_an_old_report(name: str) -> None:
+    """These files come from the version before `witness`. A new field is never required."""
+    text = (Path(__file__).parent / f"old_reports/{name}.json").read_text()
+    old = json.loads(text)
+    assert "witness" not in text
+    assert "is_result" not in text
+    Draft202012Validator(SCHEMA).validate(old)
+    VALIDATOR.validate(old)
+    new = json.loads((DOCS / f"reports/{name}.json").read_text())
+    assert old["schema_version"] == new["schema_version"] == 1
+    assert all({"witness", "is_result"} <= goal.keys() for goal in goals_in(new))
 
 
 PASSED = goal(Status.PROVED, Answer.PROVED, Answer.PROVED)

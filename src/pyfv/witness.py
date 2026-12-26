@@ -1,0 +1,210 @@
+"""The input that breaks a goal, as exact values.
+
+`Check.example` is text for a person. A witness is for a program that runs the code and the model
+with the same input. Nothing here runs a function, and nothing reads a text as Python code.
+
+The process of the project describes the parameters. The process of the checker takes the values
+from z3 and checks them.
+"""
+
+import operator
+import re
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+import z3
+
+type Exact = int | bool
+
+# Python can always read a number of this length. `sys.set_int_max_str_digits` allows no less.
+MOST_DIGITS = 640
+TOO_BIG: int = 10**MOST_DIGITS
+# Exactly one text for each number.
+NUMBER = re.compile(rf"0|-?[1-9][0-9]{{0,{MOST_DIGITS - 1}}}")
+TYPES: dict[str, type] = {"int": int, "bool": bool}
+LIMITS: dict[str, Callable[[int, int], bool]] = {
+    "ge": operator.ge,
+    "gt": operator.gt,
+    "le": operator.le,
+    "lt": operator.lt,
+}
+
+
+class WitnessError(ValueError):
+    """The data is not a complete input for the parameters."""
+
+
+@dataclass(frozen=True, slots=True)
+class Parameter:
+    """A parameter of the model. It has no object of the project, so another process can use it."""
+
+    name: str
+    symbol: str  # its name in the problems
+    kind: str  # how a caller passes it: the name in `inspect.Parameter`, in lower case
+    type: str | None  # "int", "bool", or None if py-fv has no exact values for its type yet
+    limits: tuple[tuple[str, int], ...] = ()  # for example `("ge", 0)`
+
+
+@dataclass(frozen=True, slots=True)
+class Argument:
+    name: str
+    kind: str
+    value: Exact
+
+
+class WitnessStatus(StrEnum):
+    CANDIDATE = "candidate"  # a complete input with correct types, and the goal fails for it
+    INTERMEDIATE = "intermediate"  # the values start in the middle of a loop
+    INCOMPLETE = "incomplete"  # a parameter has no exact value
+    UNAVAILABLE = "unavailable"  # a solver refuted the goal, but there are no usable values
+
+
+@dataclass(frozen=True, slots=True)
+class Witness:
+    """Only a candidate has arguments. Nobody ran it yet, so it does not confirm a difference."""
+
+    status: WitnessStatus
+    reason: str | None = None  # why it is not a candidate
+    arguments: tuple[Argument, ...] = ()
+
+
+# --- From z3 ---------------------------------------------------------------------------------
+
+
+def witness_of(
+    claims: Sequence[Any],
+    found: Any | None,
+    parameters: Sequence[Parameter] | None,
+    *,
+    is_inside_loop: bool,
+) -> Witness:
+    """Return the input for which all claims of a refuted problem are true.
+
+    `found` is the z3 model, or None if z3 gave none. This raises the errors of z3.
+    """
+    if is_inside_loop:
+        reason = "the goal starts from any loop totals and any loop item"
+        return Witness(WitnessStatus.INTERMEDIATE, reason)
+    if found is None:
+        return Witness(WitnessStatus.UNAVAILABLE, "z3 gave no values")
+    if parameters is None:
+        return Witness(WitnessStatus.INCOMPLETE, "the parameters are not known")
+    arguments, problems = [], []
+    for parameter in parameters:
+        value = value_in(found, parameter)
+        if problem := problem_with(value, parameter):
+            problems.append(problem)
+        else:
+            arguments.append(Argument(parameter.name, parameter.kind, value))
+    if problems:
+        return Witness(WitnessStatus.INCOMPLETE, ", ".join(problems))
+    # z3 gives no value for a parameter that does not change the failure, and `value_in` then takes
+    # a default. So do not trust the source of a value: evaluate the claims with the exact input.
+    values = [
+        (constant(parameter, found.ctx), literal(argument.value, found.ctx))
+        for parameter, argument in zip(parameters, arguments, strict=True)
+    ]
+    # This is a calculation and not a search.
+    if not all(z3.is_true(z3.simplify(z3.substitute(claim, *values))) for claim in claims):
+        return Witness(WitnessStatus.UNAVAILABLE, "the goal does not fail for the values of z3")
+    return Witness(WitnessStatus.CANDIDATE, arguments=tuple(arguments))
+
+
+def constant(parameter: Parameter, state: Any) -> Any:
+    sort = z3.BoolSort(state) if parameter.type == "bool" else z3.IntSort(state)
+    return z3.Const(parameter.symbol, sort)
+
+
+def literal(value: Exact, state: Any) -> Any:
+    return z3.BoolVal(value, state) if type(value) is bool else z3.IntVal(value, state)
+
+
+def value_in(found: Any, parameter: Parameter) -> Any:
+    """Return the value of a parameter in a z3 model, or None. This can add to the model."""
+    value = found.eval(constant(parameter, found.ctx), model_completion=True)
+    if z3.is_int_value(value):
+        return number_from(value.as_string())
+    return z3.is_true(value) if z3.is_true(value) or z3.is_false(value) else None
+
+
+# --- Checks for both directions --------------------------------------------------------------
+
+
+def problem_with(value: Any, parameter: Parameter) -> str | None:
+    """Return the reason why a parameter cannot have this value."""
+    name = parameter.name
+    if parameter.type is None:
+        return f"{name} has a type without exact values"
+    if value is None:
+        return f"{name} has no exact value"
+    kind = type(value)  # `True` is also an `int` for `isinstance`
+    if kind is not TYPES[parameter.type]:
+        return f"{name} has another type than {parameter.type}"
+    if not all(LIMITS[limit](value, bound) for limit, bound in parameter.limits):
+        return f"{name} is outside of the limits of its type"
+    return None
+
+
+def is_short(number: int) -> bool:
+    return abs(number) < TOO_BIG
+
+
+def number_from(text: Any) -> int | None:
+    """Read the text of a number. Python accepts more forms, for example `1_0` and ` 1 `."""
+    return int(text) if type(text) is str and NUMBER.fullmatch(text) else None
+
+
+# --- Data ------------------------------------------------------------------------------------
+
+
+def as_data(witness: Witness) -> dict[str, Any]:
+    """Return a form for JSON. A number is a text, because other programs can round it."""
+    return {
+        "status": witness.status,
+        "reason": witness.reason,
+        "arguments": [
+            {
+                "name": argument.name,
+                "kind": argument.kind,
+                "type": type(argument.value).__name__,
+                "value": argument.value if type(argument.value) is bool else str(argument.value),
+            }
+            for argument in witness.arguments
+        ],
+    }
+
+
+def arguments_from(data: Any, parameters: Sequence[Parameter]) -> tuple[Argument, ...]:
+    """Read the `arguments` of a report again.
+
+    The parameters must come from the approved model. A report cannot say what is allowed.
+    """
+    if type(data) is not list or len(data) != len(parameters):
+        raise WitnessError(f"expected a list with {len(parameters)} arguments")
+    return tuple(argument_from(item, p) for item, p in zip(data, parameters, strict=True))
+
+
+def argument_from(data: Any, parameter: Parameter) -> Argument:
+    expected = {"name": parameter.name, "kind": parameter.kind, "type": parameter.type}
+    if type(data) is not dict or data.keys() != {*expected, "value"}:
+        raise WitnessError(f"{parameter.name}: expected name, kind, type and value")
+    for key, text in expected.items():
+        if type(data[key]) is not str or data[key] != text:
+            raise WitnessError(f"{parameter.name}: another {key} than in the model")
+    value: Any = data["value"] if parameter.type == "bool" else number_from(data["value"])
+    if problem := problem_with(value, parameter):
+        raise WitnessError(problem)
+    return Argument(parameter.name, parameter.kind, value)
+
+
+def as_call(arguments: Iterable[Argument]) -> tuple[list[Exact], dict[str, Exact]]:
+    """Return the arguments by position and by name, for `function(*positions, **names)`."""
+    positions, names = [], {}
+    for argument in arguments:
+        if argument.kind == "keyword_only":
+            names[argument.name] = argument.value
+        else:
+            positions.append(argument.value)
+    return positions, names
