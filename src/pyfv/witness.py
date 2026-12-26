@@ -212,7 +212,10 @@ def arguments_in(data: Any) -> tuple[Argument, ...]:
     """Read arguments without the parameters. So the names, types and limits can be wrong."""
     if type(data) is not list:
         raise WitnessError("expected a list of arguments")
-    return tuple(map(argument_in, data))
+    found = tuple(map(argument_in, data))
+    if len({argument.name for argument in found}) != len(found):
+        raise WitnessError("two arguments have the same name")
+    return found
 
 
 def argument_in(data: Any) -> Argument:

@@ -60,6 +60,17 @@ def test_an_input_with_an_equal_value_of_another_type(tmp_path: Path) -> None:
     assert (found["exit_code"], codes(found)) == (2, ["invalid_input"])
 
 
+def test_two_arguments_with_the_same_name(tmp_path: Path) -> None:
+    """The second one could hide the first one."""
+    project, [_, of_h] = with_three_cases(tmp_path)
+    [goal] = [goal for goal in goals_of(of_h) if goal["witness"]]
+    [argument] = goal["witness"]["arguments"]
+    goal["witness"]["arguments"].append(argument | {"value": "7"})
+    goal["display_values"] = {}
+    write(tmp_path / "saved", of_h, "h.json")
+    assert rejected(project, "two arguments have the same name")
+
+
 # --- The folder of `--save` --------------------------------------------------------------------
 
 
@@ -121,6 +132,28 @@ def test_a_wrong_file_in_the_folder_of_save(
     found = report_of(project, *KEEP)
     assert (found["exit_code"], codes(found)) == (2, ["invalid_input"])
     assert found["issues"][0]["message"] == f"keep/{file.name}: {message}"
+
+
+def test_two_results_for_the_same_input(kept: tuple[Path, Json, Path]) -> None:
+    project, _, _ = kept
+    save(project, 7, returns(7), "keep")
+    assert report_of(project, *KEEP)["exit_code"] == 0
+    [file] = [f for f in (project.parent / "keep").iterdir() if '"value": "7"' in f.read_text()]
+    edit(
+        file,
+        '''"expected": {
+    "returned": {
+      "type": "int",
+      "value": "7"''',
+        '''"expected": {
+    "returned": {
+      "type": "int",
+      "value": "8"''',
+    )
+    found = report_of(project, *KEEP)
+    assert (found["exit_code"], codes(found)) == (2, ["invalid_input"])
+    message = f"saved/{file.name} and keep/{file.name} expect different results"
+    assert found["issues"][0]["message"] == message
 
 
 def test_a_false_proof_in_the_folder_of_save(kept: tuple[Path, Json, Path]) -> None:

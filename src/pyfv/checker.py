@@ -17,7 +17,7 @@ from pyfv.base import BaseError, compare_with_base, in_repository
 from pyfv.config import Case, ProgramError, System, read_cases, read_systems
 from pyfv.evaluation import EvaluationError
 from pyfv.git import GitError
-from pyfv.inputs import InputError, check_reports, read_inputs
+from pyfv.inputs import Found, InputError, check_reports, read_inputs
 from pyfv.limits import SECONDS
 from pyfv.proving import decide
 from pyfv.replay import WITHOUT_RESULT, Replay, replay, save_differences
@@ -108,15 +108,13 @@ def check_replay(
         given = read_inputs(Path(options.replay), name, cases)
     except (InputError, OSError) as error:
         raise Stop(Issue("invalid_input", str(error))) from error
-    folder, saved = Path(options.save) if options.save is not None else None, {}
-    known = given
+    folder = Path(options.save) if options.save is not None else None
+    before = Found((), ())
     try:
         if folder and os.path.lexists(folder):
             if not folder.is_dir():
                 raise InputError(f"{folder} is not a folder")
             before = read_inputs(folder, name, cases)
-            # Its inputs do not run, but its files must not contradict the other ones.
-            known, saved = given | before, before.saved
     except (InputError, OSError) as error:
         raise Stop(Issue("not_saved", f"Cannot save an input: {error}", (subject,))) from error
     if not given.inputs:
@@ -133,6 +131,8 @@ def check_replay(
     if identity.problem:
         raise Stop(Issue("program_error", identity.problem, (subject,)))
     try:
+        # The inputs in the folder do not run, but its files must not contradict the other ones.
+        known = given | before
         check_reports(known, name, cases, identity, answer.cases[name])
     except InputError as error:
         raise Stop(Issue("invalid_input", str(error), (subject,))) from error
@@ -143,7 +143,7 @@ def check_replay(
     problem = None
     if folder:
         try:
-            items = save_differences(folder, saved, case, identity, items, given.reports)
+            items = save_differences(folder, before.saved, case, identity, items, given.reports)
         except (InputError, OSError) as error:
             problem = Issue("not_saved", f"Cannot save an input: {error}", (subject,))
     used = {item.saved_as for item in items}

@@ -108,7 +108,7 @@ After each run, py-fv also stops the programs that the function started.
 A file with a wrong name for its case would lose its inputs, because a run uses only the inputs of one case. So the exit code is 2 in these situations:
 
 - A file contains a case that `pyproject.toml` does not register. For example, somebody changed the name of the case.
-- A file has the functions of the selected case, but the name of another case. Two cases with the same model are permitted.
+- A file has the functions of the selected case, but the name of another case. This also happens if two cases exchange their functions. Two cases with the same model are permitted.
 - The hashes of a file belong to the selected case, but the functions in this file are different.
 - A report about all cases, or about the selected case, has no result for this case. For example, the run stopped before the proof.
 
@@ -164,6 +164,7 @@ The job must have a fixed plan: the project, all required cases and systems with
 
 - **Only `int` and `bool` parameters** have exact inputs now. The result can also be a `Literal` text or a dataclass. py-fv does not compare a text that is not valid Unicode.
 - **py-fv must find the text of the function.** So it does not run, for example, a function with a decorator, or one that calls a local name. The result is then `failed`.
+- **Python must be able to import the module of the model alone.** If two modules import each other, this can depend on the order. The result is then `failed`, although the proof works. Import the missing module first in the module of the model.
 - **Side effects.** Nothing stops a function from writing a file or using the network. Four runs also cause each side effect four times. Run a replay in a job without passwords or access to production.
 - **It is not a sandbox.** The limits stop mistakes. They do not stop a program that wants to do damage. For example, a program can leave the group of its process, and continue to run.
 - **A changed report.** A person can change the status of a goal, both answers and the witness together. Often, only a new proof can notice this. So a confirmation belongs only to the file that `reports` names with its hash. See [Use a confirmation in another program](#use-a-confirmation-in-another-program).

@@ -93,6 +93,10 @@ class Found:
 
     def __or__(self, other: "Found") -> "Found":
         """Return everything from both places. One place can be a part of the other one."""
+        for key in self.saved.keys() & other.saved.keys():
+            first, second = self.saved[key], other.saved[key]
+            if first.expected is None or first.expected != second.expected:
+                raise InputError(f"{first.file} and {second.file} expect different results")
         known = {Path(given.file).resolve() for given in (*self.inputs, *self.others)}
         new = [g for g in (*other.inputs, *other.others) if Path(g.file).resolve() not in known]
         return Found(
