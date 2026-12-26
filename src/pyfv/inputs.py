@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from pyfv.config import Case
-from pyfv.outcome import Data, OutcomeError, check_outcome, is_comparable, is_different
+from pyfv.outcome import Data, OutcomeError, check_outcome, is_comparable
 from pyfv.proving import Translation
 from pyfv.reports import Proof, arguments_of, check_proofs, functions_in, proofs_in
 from pyfv.schema import INPUT, check_form
@@ -57,7 +57,7 @@ class Input:
 
 @dataclass(frozen=True, slots=True)
 class Source:
-    """A report with a proof of the case."""
+    """One proof in a report. The report can contain several ones."""
 
     file: str
     digest: str  # the hash of the file
@@ -80,29 +80,27 @@ class Unused:
 class Found:
     inputs: tuple[Input, ...]
     others: tuple[Input, ...]  # they do not run: of other cases, or in the folder of `--save`
-    reports: tuple[Source, ...] = ()
+    reports: tuple[Source, ...] = ()  # the proofs of all cases
     saved: dict[str, Input] = field(default_factory=dict)  # key -> a saved input of any case
     # Each exact input that this run read -> its file, also for another case or an older model.
     arguments: dict[tuple[Argument, ...], str] = field(default_factory=dict)
 
     @property
     def used_reports(self) -> tuple[Source, ...]:
-        """Return each report that gives an input."""
-        files = {given.file for given in self.inputs}
-        return tuple(report for report in self.reports if report.file in files)
+        """Return each report that gives an input, with its proof of the case."""
+        used = {(given.file, given.case) for given in self.inputs}
+        return tuple(r for r in self.reports if (r.file, r.proof.name) in used)
 
     def __or__(self, other: "Found") -> "Found":
         """Return everything from both places. One place can be a part of the other one."""
-        for key in self.saved.keys() & other.saved.keys():
-            first, second = self.saved[key], other.saved[key]
-            if first.expected is None or first.expected != second.expected:
-                raise InputError(f"{first.file} and {second.file} expect different results")
-        known = {Path(given.file).resolve() for given in (*self.inputs, *self.others)}
+        files = [given.file for given in (*self.inputs, *self.others)]
+        known = {Path(file).resolve() for file in (*files, *(r.file for r in self.reports))}
         new = [g for g in (*other.inputs, *other.others) if Path(g.file).resolve() not in known]
+        reports = [r for r in other.reports if Path(r.file).resolve() not in known]
         return Found(
             self.inputs,
             (*self.others, *new),
-            (*self.reports, *other.reports),
+            (*self.reports, *reports),
             arguments=self.arguments | other.arguments,
         )
 
@@ -129,7 +127,7 @@ def read_inputs(place: Path, name: str, cases: Mapping[str, Case]) -> Found:
                 proofs = proofs_in(data)
                 check_names(data, name, cases)
                 digest = hashlib.sha256(content).hexdigest()
-                reports += [Source(str(file), digest, p) for p in proofs if p.name == name]
+                reports += [Source(str(file), digest, proof) for proof in proofs]
                 inputs += [given for proof in proofs for given in inputs_of(str(file), proof)]
                 exact |= dict.fromkeys(arguments_of(data), str(file))
                 continue
@@ -233,22 +231,33 @@ def problem_with(proof: Proof, check: Check) -> str | None:
 def check_reports(
     found: Found, name: str, cases: Mapping[str, Case], identity: Identity, proof: Translation
 ) -> None:
-    """Compare the files with the present program.
+    """Compare the files with each other and with the present program.
+
+    A hash says what a proof or a saved input is about, and not the name of its case. Two cases can
+    have the same functions.
 
     A report about this program must contain the goals that the program really has. Only then an
     input can confirm a goal. A person can still change all parts of a goal together. So a
     confirmation belongs to exactly one file (`Source.digest`).
     """
-    program = identity.program
+    case, program = cases[name], identity.program
+    results = dict[tuple[str | None, frozenset[Argument]], Input]()
     for given in (*found.inputs, *found.others):
-        check_functions(given.file, given, given.case, name, cases, identity)
-    for report in found.reports:  # also a report without any input
-        check_functions(report.file, report.proof, name, name, cases, identity)
-    proofs = {
-        report.file: report.proof
+        check_functions(given.file, given, case, identity)
+        if given.functions == case and cases[given.case] != case:  # a run would not use this input
+            raise InputError(f"{given.file}: {given.case} is the wrong name for the case {name}")
+        if given.expected is not None:
+            question = given.specification, frozenset(given.arguments or ())
+            first = results.setdefault(question, given)
+            if first.expected != given.expected:
+                raise InputError(f"{first.file} and {given.file} expect different results")
+    for report in found.reports:  # also a proof without any input
+        check_functions(report.file, report.proof, case, identity)
+    proofs = [
+        (report.file, report.proof)
         for report in found.reports
         if program is not None and report.proof.program == program
-    }
+    ]
     inputs, parameters = dict[tuple[Argument, ...], str](), identity.parameters or ()
     for arguments, file in found.arguments.items():
         # Only the values are important. Another function can have more parameters or other kinds.
@@ -262,28 +271,15 @@ def check_reports(
         raise InputError(str(error)) from error
 
 
-def check_functions(
-    file: str,
-    found: Input | Proof,
-    named: str,
-    name: str,
-    cases: Mapping[str, Case],
-    identity: Identity,
-) -> None:
-    """Reject an input of the case `name` if its file has the name of another case, `named`.
-
-    A run would not use this input. Each file has the functions for which the input was found, and
-    a hash depends on their names. Two cases can have the same model, or even the same functions.
-    """
-    functions, case = found.functions, cases[name]
+def check_functions(file: str, found: Input | Proof, case: Case, identity: Identity) -> None:
+    """Reject the hashes of the present case with other functions. A hash depends on their names."""
+    functions = found.functions
     is_same_model = found.specification == identity.specification
     is_same_program = found.program is not None and found.program == identity.program
     has_model = (functions.model, functions.rules) == (case.model, case.rules)
     is_correct = has_model or not is_same_model
     if not is_correct or (is_same_program and functions != case):
         raise InputError(f"{file}: its functions do not belong to its hashes")
-    if functions == case and cases[named] != case:
-        raise InputError(f"{file}: {named} is the wrong name for the case {name}")
 
 
 # --- A saved input ---------------------------------------------------------------------------
@@ -321,9 +317,7 @@ def save(
     `known` has the content of the folder, because a person can give a file another name.
     """
     key = key_of(case, specification, arguments)
-    if same := known.get(key):
-        if same.expected is None or is_different(same.expected, expected):
-            raise InputError(f"{same.file} has another result for the same input")
+    if same := known.get(key):  # a replay compares its result with the one of the model
         return Path(same.file)
     name = re.sub(r"[^A-Za-z0-9_-]", "_", case)[:40]
     file = folder / f"{name}-{key[:16]}.json"

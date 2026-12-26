@@ -78,7 +78,7 @@ CONTRADICTIONS: list[tuple[str, str, Json]] = [
     ("billing: the run was only about job", "failed", {f"{OPTIONS}.only": "job"}),
     ("billing: it belongs to another project", "failed", {f"{CASE}.project": "x"}),
     (
-        "billing: only a replay has such a result",
+        "billing: a case has only the method prove",
         "failed",
         {f"{CASE}.methods.replay": report_in("replay")["subjects"][0]["methods"]["replay"]},
     ),

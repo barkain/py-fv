@@ -450,6 +450,7 @@ def test_a_saved_file_with_another_name(failed: Path) -> None:
 
 @pytest.mark.parametrize("changes_only_result", [False, True])
 def test_a_saved_file_with_another_input(failed: Path, changes_only_result: bool) -> None:
+    """The run shows another result. A file with another input is not a regression of this one."""
     options = (*BILLING, "--replay", "report.json", "--save", "saved")
     pyfv(failed, *options)
     [file] = (failed.parent / "saved").iterdir()
@@ -461,8 +462,9 @@ def test_a_saved_file_with_another_input(failed: Path, changes_only_result: bool
     text = json.dumps(saved)
     file.write_text(text)
     report = report_of(failed, *options)
-    assert [issue["code"] for issue in report["issues"]] == ["not_saved"]
-    assert report["exit_code"] == 2
+    found = [issue["code"] for issue in report["issues"]], report["exit_code"]
+    assert found == (([], 1) if changes_only_result else (["not_saved"], 2))
+    assert outcomes(report) == ["unstable" if changes_only_result else "different"]
     assert file.read_text() == text
 
 

@@ -48,7 +48,17 @@ from pyfv.outcome import (
     shown,
 )
 from pyfv.proving import Report
-from pyfv.replay import Item, Outcome, Replay, Runs, TrialError, judge, read_answer, replay
+from pyfv.replay import (
+    Item,
+    Outcome,
+    Replay,
+    Runs,
+    TrialError,
+    facts_in,
+    judge,
+    read_answer,
+    replay,
+)
 from pyfv.reports import Proof
 from pyfv.snapshot import Tree, fingerprint
 from pyfv.witness import Argument, Parameter
@@ -250,7 +260,7 @@ def run_code(folder: Path, code: str, model: str = MODEL, *, seconds: int = 20) 
     case = Case("implementation:f", "reference:f")
     functions = {f"{name}:f": (file, "f") for name, (file, _) in files.items()}
     identity = Identity(HASH, None, (X,), files, functions)
-    [item] = replay(tree, case, identity, [given], seconds)
+    [item] = replay(tree, case, identity, [given], seconds=seconds)
     return item
 
 
@@ -593,8 +603,9 @@ ERROR = {"raised": "builtins.KeyError"}
 def test_the_decision_about_one_input(
     model: Json, code: Json, given: Json, expected: str, confirms: bool
 ) -> None:
-    source = replace(Input("file", "f", HASH, HASH, CASE, goal="a goal"), **given)
-    item = judge(source, (), Runs(model, code), Identity(HASH, HASH))
+    source = replace(Input("file", "f", HASH, HASH, CASE, (), goal="a goal"), **given)
+    identity = Identity(HASH, HASH)
+    item = judge(source, (), Runs(model, code), identity, facts_in([source], identity))
     assert (item.outcome, item.confirms_goal) == (expected, confirms)
 
 

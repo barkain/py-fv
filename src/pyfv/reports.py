@@ -94,7 +94,8 @@ def proofs_in(report: dict[str, Any]) -> list[Proof]:
         only = options["only"]
         require(only in (None, name), f"{name}: the run was only about {only}")
         require(subject["project"] == run["project"], f"{name}: it belongs to another project")
-        require("replay" not in subject["methods"], f"{name}: only a replay has such a result")
+        methods = subject["methods"].keys() & {*METHODS.values(), "replay"}
+        require(methods == {METHODS[kind]}, f"{name}: a {kind} has only the method {METHODS[kind]}")
         has_hashes = kind == "case" and not is_old
         require(("fingerprints" in subject) == has_hashes, f"{name}: fingerprints is not correct")
         result = subject["methods"][METHODS[kind]]
@@ -109,9 +110,20 @@ def proofs_in(report: dict[str, Any]) -> list[Proof]:
             proofs.append(proof_in(name, subject, result, is_old=is_old))
         is_skipped = kind == "system" and not options["tla"]  # only a system can be skipped
         require((summaries[-1] == SKIPPED) == is_skipped, f"{name}: the summary is not correct")
+    check_hashes(proofs)
     check_issues(report, names, summaries)
     check_end(report, names, summaries, is_old=is_old)
     return proofs
+
+
+def check_hashes(proofs: Sequence[Proof]) -> None:
+    """In one report, equal functions have equal hashes, and other functions have other hashes."""
+    models = {(p.specification, (p.functions.model, p.functions.rules)) for p in proofs}
+    programs = {(p.program, p.functions) for p in proofs}
+    for pairs in (models, programs):
+        known = [(digest, functions) for digest, functions in pairs if digest is not None]
+        is_correct = all(len({*column}) == len(known) for column in zip(*known, strict=True))
+        require(is_correct, "the fingerprints of two cases do not agree with their functions")
 
 
 def arguments_of(report: dict[str, Any]) -> list[tuple[Argument, ...]]:
@@ -332,42 +344,47 @@ def is_possible(witness: Witness | None, answers: dict[str, Answer], is_inside_l
 
 
 def check_proofs(
-    proofs: dict[str, Proof],
+    proofs: Sequence[tuple[str, Proof]],
     inputs: dict[tuple[Argument, ...], str],
     translation: Translation,
 ) -> None:
     """Compare proofs of the present program with its goals. Raise a FormError for a contradiction.
 
-    `proofs` has the file of each proof. `inputs` has the file of each known input, also from
-    another program or for an older model. The input of a goal must break this goal. No input can
-    break a proved goal. This puts exact values into the goals. So nothing here is a search.
+    `proofs` has the file of each proof, also of another case with the same functions. `inputs` has
+    the file of each known input, also from another program or for an older model. The input of a
+    goal must break this goal. No input can break a proved goal, and no other proof can refute it.
+    This puts exact values into the goals. So nothing here is a search.
     """
     problems, parameters = translation.problems, translation.parameters or ()
     goals = [(p.name, p.is_inside_loop, p.is_result, p.path) for p in problems]
     candidates = list[tuple[str, Question]]()
-    proved = dict[int, str]()
-    for file, proof in proofs.items():
+    proved, refuted = dict[int, str](), dict[int, str]()
+    for file, proof in proofs:
+        place = f"{file}: {proof.name}"
         checks = proof.report.checks
         found = [(c.name, c.is_inside_loop, c.is_result, c.path) for c in checks]
         is_same = found == goals and proof.report.shared == translation.shared
         reason = "its goals are not the goals of this program. Write a new report with this py-fv"
-        require(is_same, f"{file}: {reason}")
+        require(is_same, f"{place}: {reason}")
         for number, check in enumerate(checks):
             if check.witness and check.witness.status is WitnessStatus.CANDIDATE:
                 try:
                     arguments = check_arguments(check.witness.arguments, parameters)
                 except WitnessError as error:
-                    raise FormError(f"{file}: {check.name}: {error}") from error
-                candidates.append((file, (number, arguments)))
-            elif check.status is Status.PROVED:
-                proved.setdefault(number, file)
+                    raise FormError(f"{place}: {check.name}: {error}") from error
+                candidates.append((place, (number, arguments)))
+            if check.status in (Status.PROVED, Status.REFUTED):
+                (proved if check.status is Status.PROVED else refuted).setdefault(number, place)
     others = [(number, arguments) for number in proved for arguments in inputs]
     broken = broken_goals(problems, parameters, [*(q for _, q in candidates), *others])
-    for file, question in candidates:
+    for place, question in candidates:
         name = problems[question[0]].name
-        require(question in broken, f"{file}: {name}: the goal does not fail for its input")
+        require(question in broken, f"{place}: {name}: the goal does not fail for its input")
     for question in others:
         number, arguments = question
         reason = f"it is proved, but it fails for an input in {inputs[arguments]}"
         is_correct = question not in broken
         require(is_correct, f"{proved[number]}: {problems[number].name}: {reason}")
+    for number in proved.keys() & refuted.keys():
+        reason = f"it is proved, but it is refuted in {refuted[number]}"
+        raise FormError(f"{proved[number]}: {problems[number].name}: {reason}")

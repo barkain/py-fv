@@ -139,11 +139,13 @@ def check_replay(
     except (EvaluationError, OSError) as error:
         message = f"Cannot check the inputs of {name}: {error}"
         raise Stop(Issue("tool_error", message, (subject,))) from error
-    items = replay(tree, case, identity, given.inputs)
+    items = replay(tree, case, identity, given.inputs, known.others)
     problem = None
     if folder:
         try:
-            items = save_differences(folder, before.saved, case, identity, items, given.reports)
+            items = save_differences(
+                folder, before.saved, case, identity, items, given.used_reports
+            )
         except (InputError, OSError) as error:
             problem = Issue("not_saved", f"Cannot save an input: {error}", (subject,))
     used = {item.saved_as for item in items}

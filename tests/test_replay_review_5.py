@@ -283,7 +283,7 @@ def test_two_unknown_programs_are_not_the_same() -> None:
     """py-fv cannot read each program completely. Then it does not know the hash."""
     case, other = Case("a:f", "b:f"), Case("c:f", "b:f")
     found = Input("x.json", "f", None, None, other)
-    check_functions("x.json", found, "f", "f", {"f": case}, Identity("0" * 64))
+    check_functions("x.json", found, case, Identity("0" * 64))
 
 
 def with_other_fields(data: Json) -> Iterator[tuple[Place, Json]]:

@@ -117,10 +117,27 @@ class Runs:
     problem: tuple[Outcome, str] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Facts:
+    """What the files say about the present functions, also with another name of the case."""
+
+    results: dict[frozenset[Argument], Input]  # the present model returned a value
+    differences: dict[frozenset[Argument], Input]  # exactly the present program had a difference
+
+
 def replay(
-    tree: Tree, case: Case, identity: Identity, inputs: Sequence[Input], seconds: int = SECONDS
+    tree: Tree,
+    case: Case,
+    identity: Identity,
+    inputs: Sequence[Input],
+    others: Sequence[Input] = (),
+    seconds: int = SECONDS,
 ) -> list[Item]:
-    """Check all inputs first, and then run them. Equal arguments run only one time."""
+    """Check all inputs first, and then run them. Equal arguments run only one time.
+
+    `others` do not run. But no result can contradict one of them.
+    """
+    facts = facts_in((*inputs, *others), identity)
     prepared = [prepare(given, identity) for given in inputs]
     known: dict[tuple[Argument, ...], Runs] = {}
     items = []
@@ -130,8 +147,22 @@ def replay(
             continue
         if ready not in known:
             known[ready] = run_twice(tree, case, identity, ready, seconds)
-        items.append(judge(given, ready, known[ready], identity))
+        items.append(judge(given, ready, known[ready], identity, facts))
     return items
+
+
+def facts_in(inputs: Sequence[Input], identity: Identity) -> Facts:
+    """Find what belongs to the present hashes. Some goals are not about the results."""
+    results, differences = dict[frozenset[Argument], Input](), dict[frozenset[Argument], Input]()
+    for given in inputs:
+        if given.problem is not None or given.arguments is None:
+            continue
+        key = frozenset(given.arguments)
+        if given.expected is not None and given.specification == identity.specification:
+            results[key] = given
+        if given.program is not None and given.program == identity.program:
+            differences[key] = given
+    return Facts(results, differences)
 
 
 def prepare(given: Input, identity: Identity) -> tuple[Argument, ...] | Item:
@@ -185,9 +216,15 @@ def run_twice(
     return Runs(first["the model"], first["the code"], next(iter(problems), None))
 
 
-def judge(given: Input, arguments: tuple[Argument, ...], runs: Runs, identity: Identity) -> Item:
+def judge(
+    given: Input,
+    arguments: tuple[Argument, ...],
+    runs: Runs,
+    identity: Identity,
+    facts: Facts,
+) -> Item:
     """Compare the outcomes of both functions."""
-    model, code = runs.model, runs.code
+    model, code, key = runs.model, runs.code, frozenset(arguments)
     is_same_program = given.program is not None and given.program == identity.program
 
     def item(outcome: Outcome, reason: str | None = None, *, confirms: bool = False) -> Item:
@@ -197,8 +234,9 @@ def judge(given: Input, arguments: tuple[Argument, ...], runs: Runs, identity: I
         return item(*(runs.problem or (Outcome.FAILED, "a function did not run")))
     if not is_comparable(model):
         return item(Outcome.MODEL_ERROR, f"nothing to compare with: the model {shown(model)}")
-    if given.expected is not None and is_different(model, given.expected):
-        reason = f"the model {shown(model)}, but for the saved input it {shown(given.expected)}"
+    saved = facts.results.get(key)
+    if saved and saved.expected is not None and is_different(model, saved.expected):
+        reason = f"the model {shown(model)}, but in {saved.file} it {shown(saved.expected)}"
         return item(Outcome.UNSTABLE, reason)
     try:
         check_classes(model, code)
@@ -208,8 +246,9 @@ def judge(given: Input, arguments: tuple[Argument, ...], runs: Runs, identity: I
     if is_wrong:
         is_goal = given.goal is not None
         return item(Outcome.DIFFERENT, confirms=is_goal and is_same_program)
-    if is_same_program:
-        reason = "this program had a difference here before, and Python does not show it now"
+    if is_same_program or (key in facts.differences and not is_different(model, code)):
+        file = given.file if is_same_program else facts.differences[key].file
+        reason = f"this program had a difference in {file}, and Python does not show it now"
         return item(Outcome.CONTRADICTION, reason)
     if is_different(model, code):
         reason = "the difference is in another part of the result than the failed goal"
