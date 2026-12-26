@@ -6,7 +6,7 @@ A hash says what a file is about, and never the name of the case.
 import copy
 import json
 from collections.abc import Iterator
-from dataclasses import replace
+from contextlib import nullcontext
 from itertools import cycle
 from pathlib import Path
 from typing import Any
@@ -22,10 +22,10 @@ from test_replay_review_5 import CONTRADICTS
 
 from pyfv.config import read_cases
 from pyfv.inputs import Found, Input, InputError, check_reports
-from pyfv.proving import Translation
+from pyfv.proving import Report, Translation
 from pyfv.replay import Runs, facts_in, judge
-from pyfv.reports import arguments_of, proofs_in
-from pyfv.solve import Problem
+from pyfv.reports import Proof, arguments_of, check_proofs, proofs_in
+from pyfv.solve import Check, Problem, Status
 from pyfv.strict_json import FormError
 from pyfv.witness import Argument, Parameter
 from pyfv.worker import Identity
@@ -282,8 +282,8 @@ def test_a_program_without_a_hash(twins: tuple[Path, Json]) -> None:
     """py-fv cannot translate the code. Files without a hash are not about this program."""
     project, _ = twins
     (project / "implementation.py").write_text(MODEL.replace("return x", "print(x)\n    return x"))
-    for name in "fg":
-        saved_for(project, name, ONE, "saved")
+    for name in "fg":  # two versions of the code without a hash can have different results
+        saved_for(project, name, ONE, "saved", program=None, code=returns(ord(name)))
     write(project.parent / "saved", report_of(project, "--only", "g"))
     exit_code, _, found = replay(project, "saved")
     assert (exit_code, outcomes(found)) == (0, ["equal"])
@@ -367,28 +367,54 @@ def test_a_difference_that_the_program_does_not_have(wrong: tuple[Path, str], na
     assert replayed(report_of(project, *KEEP))["confirmation"] == "confirmed"
 
 
-def test_a_program_without_a_goal(tmp_path: Path) -> None:
-    """Without a goal, nothing contradicts a saved difference."""
+GOAL = "(declare-const x Int)\n(declare-const y Int)\n(assert (= x {}))"
+X = Parameter("x", "x", "positional_or_keyword", "int")
+X_IS_1 = (Argument("x", "positional_or_keyword", 1),)
+
+
+def goals(*values: str) -> Translation:
+    """Each goal says that `x` is not this value. So the input x=1 does not decide the value `y`."""
+    problems = tuple(Problem(f"not {value}", "", GOAL.format(value)) for value in values)
+    return Translation(problems, parameters=(X,))
+
+
+@pytest.mark.parametrize(
+    ("values", "is_correct"),
+    [
+        ((), True),
+        ("y", True),
+        ("17", True),
+        ("71", True),
+        ("y7", True),
+        ("7", False),
+        ("78", False),
+    ],
+)
+def test_the_goals_of_a_saved_difference(tmp_path: Path, values: str, is_correct: bool) -> None:
+    """One false goal is enough. Without a goal, or if a goal is not decided, nobody knows it."""
     project = write_case(tmp_path / "project", MODEL, MODEL)
     specification, program = "1" * 64, "2" * 64
-    arguments = (Argument("x", "positional_or_keyword", 1),)
-    saved = Input("a", "f", specification, program, CASE, arguments, expected=ONE)
-    found = Found((), (saved,))
-    parameters = (Parameter("x", "x", "positional_or_keyword", "int"),)
-    identity = Identity(specification, program, parameters)
-    undecided = "(declare-const x Int)\n(declare-const y Int)\n(assert (= x y))"
-    for problems in ((), (Problem("a", "", undecided),)):
-        translation = Translation(problems, parameters=parameters)
-        check_reports(found, "f", read_cases(project), identity, translation)
-    decided = Translation((Problem("a", "", undecided.replace("x y", "x 7")),))
-    with pytest.raises(InputError, match="a: this program has no difference"):
-        check_reports(
-            found, "f", read_cases(project), identity, replace(decided, parameters=parameters)
-        )
+    found = Found((), (Input("a", "f", specification, program, CASE, X_IS_1, expected=ONE),))
+    identity = Identity(specification, program, (X,))
+    expected: Any = nullcontext()
+    if not is_correct:
+        expected = pytest.raises(InputError, match="^a: this program has no difference")
+    with expected:
+        check_reports(found, "f", read_cases(project), identity, goals(*values))
+
+
+@pytest.mark.parametrize(("value", "is_correct"), [("y", True), ("7", True), ("1", False)])
+def test_a_proved_goal_with_an_input_that_does_not_decide_it(value: str, is_correct: bool) -> None:
+    check = Check(f"not {value}", "", Status.PROVED, {}, {})
+    proof = Proof("f", CASE, Report((check,)))
+    expected: Any = nullcontext()
+    if not is_correct:
+        expected = pytest.raises(FormError, match="it is proved, but it fails for an input in b")
+    with expected:
+        check_proofs([("a", proof)], {X_IS_1: "b"}, {}, goals(value))
 
 
 @pytest.mark.parametrize("name", ["f", "g"])
-@pytest.mark.parametrize("is_same_model", [True, False])
 @pytest.mark.parametrize(
     ("change", "message"),
     [
@@ -397,16 +423,15 @@ def test_a_program_without_a_goal(tmp_path: Path) -> None:
     ],
 )
 def test_arguments_that_the_model_cannot_have(
-    wrong: tuple[Path, str], name: str, is_same_model: bool, change: Json, message: str
+    wrong: tuple[Path, str], name: str, change: Json, message: str
 ) -> None:
     project, program = wrong
-    file = saved_for(project, name, ONE, "keep", code=returns(2))
+    file = saved_for(project, name, ONE, "keep", program=program, code=returns(2))
     data = json.loads(file.read_text())
     data["arguments"][0] |= change
     write(project.parent / "keep", data | {"specification": "0" * 64}, file.name)
-    assert report_of(project, *KEEP)["exit_code"] == 1, "another model can have them"
-    if not is_same_model:  # somebody changed only the hash of the specification
-        data["specification"], data["origin"]["program"] = "0" * 64, program
+    assert outcomes(report_of(project, *KEEP)) == ["different"], "another model can have them"
+    data["origin"]["program"] = None
     write(project.parent / "keep", data, file.name)
     assert refused(project, f"keep/{name}.json: {message}")
 
@@ -435,6 +460,77 @@ def test_another_result_of_the_same_program(wrong: tuple[Path, str], name: str) 
     assert refused(project, "have different results for one input")
     saved_for(project, name, ONE, "keep", program="0" * 64, code=returns(99))
     assert outcomes(report_of(project, *KEEP))[0] == "different", "it is another program"
+
+
+@pytest.mark.parametrize("name", ["f", "g"])
+def test_a_saved_difference_with_two_equal_results(wrong: tuple[Path, str], name: str) -> None:
+    """The input x=1 breaks the goal of this program, but no report with this input is here."""
+    project, program = wrong
+    report = without_exact_input(report_of(project, *F))
+    write(project.parent / "all", report)
+    file = saved_for(project, name, ONE, "keep", program=program, code=returns(2))
+    assert outcomes(report_of(project, *KEEP)) == ["no input"]
+    saved_for(project, name, ONE, "keep", program=program, code=ONE)
+    assert refused(project, f"keep/{name}.json: both results are equal")
+    data = json.loads(file.read_text()) | {"specification": "0" * 64}
+    write(project.parent / "keep", data, file.name)
+    reason = "a person renewed the file for another model, and then the old model came back"
+    assert outcomes(report_of(project, *KEEP)) == ["no input"], reason
+
+
+# --- A normal history ----------------------------------------------------------------------------
+
+
+def renew(project: Path, file: Path, case: str, expected: Json, parameter: str = "x") -> None:
+    """Change a saved input for the present model, as the guide says. `origin` stays old."""
+    subject = subject_in(report_of(project, "--only", case), case)
+    data = json.loads(file.read_text())
+    data |= {"specification": subject["fingerprints"]["specification"], "expected": expected}
+    data["arguments"][0]["name"] = parameter
+    data["origin"]["references"] = subject["references"]
+    file.write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize("parameter", ["x", "y"])
+def test_a_model_that_comes_back(tmp_path: Path, parameter: str) -> None:
+    """A person renewed the regression for another model. Then the old model came back."""
+    code = CODE.format("2 if x == 1 else x")
+    project = write_case(tmp_path / "project", code, MODEL)
+    write(tmp_path / "all", report_of(project, *F))
+    [first] = replayed(report_of(project, *KEEP))["inputs"]
+    file = tmp_path / first["saved_as"]
+    new = MODEL.replace("return x", "return x + 6").replace("x", parameter)
+    for module in ("implementation.py", "reference.py"):
+        (project / module).write_text(new)
+    renew(project, file, "f", returns(7), parameter)
+    text = file.read_text()
+    assert outcomes(report_of(project, *F, "--replay", "keep")) == ["equal"]
+    (project / "implementation.py").write_text(code)
+    (project / "reference.py").write_text(MODEL)
+    for ending in ("-2", "-2"):  # the second time, the folder has this input
+        found = report_of(project, *KEEP)
+        [item] = replayed(found)["inputs"]
+        assert (item["outcome"], replayed(found)["confirmation"]) == ("different", "confirmed")
+        assert item["saved_as"] == f"keep/{file.stem}{ending}.json"
+    assert file.read_text() == text
+    assert outcomes(report_of(project, *F, "--replay", "keep")) == ["different", "stale"]
+
+
+def test_a_new_model_for_one_of_two_names(twins: tuple[Path, Json]) -> None:
+    """The renewed file of `f` still has the program of both cases, but it is not about `g`."""
+    project, _ = twins
+    (project / "implementation.py").write_text(CODE.format("2 if x == 1 else x"))
+    program = report_of(project, *F)["subjects"][0]["fingerprints"]["program"]
+    for name in "fg":
+        saved_for(project, name, ONE, "saved", program=program, code=returns(2))
+    (project / "newer.py").write_text(MODEL.replace("return x", "return x + 1"))
+    old = 'f = { code = "implementation:f", model = "reference:f" }'
+    edit(project / "pyproject.toml", old, old.replace("reference", "newer"))
+    renew(project, project.parent / "saved/f.json", "f", returns(2))
+    for name in "fg":
+        report = report_of(project, "--only", name, "--replay", "saved")
+        assert outcomes(report) == ["equal" if name == "f" else "different"]
+        assert [each["case"] for each in replayed(report)["unused_inputs"]] == ["gf"[name == "g"]]
 
 
 def test_a_model_that_raises_an_error_now(tmp_path: Path) -> None:

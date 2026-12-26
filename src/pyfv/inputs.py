@@ -12,6 +12,7 @@ import stat
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from itertools import chain, count
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -268,13 +269,15 @@ def check_reports(
 
 def check_results(inputs: Iterable[Input]) -> None:
     """The same model or program gives one result for one input. Only a saved input has results."""
-    known = dict[tuple[str, frozenset[Argument]], tuple[str, Data]]()
+    known = dict[tuple[str | None, str, frozenset[Argument]], tuple[str, Data]]()
     for given in inputs:
         exact = frozenset(given.arguments or ())
-        for digest, result in ((given.specification, given.expected), (given.program, given.code)):
-            if digest is None or result is None:
+        results = {"model": given.expected} | ({given.program: given.code} if given.program else {})
+        for function, result in results.items():
+            if result is None:
                 continue
-            file, first = known.setdefault((digest, exact), (given.file, result))
+            question = given.specification, function, exact
+            file, first = known.setdefault(question, (given.file, result))
             if first != result:
                 raise InputError(f"{file} and {given.file} have different results for one input")
 
@@ -286,27 +289,30 @@ def differences_in(inputs: Iterable[Input], identity: Identity) -> dict[tuple[Ar
     """
     found = dict[tuple[Argument, ...], str]()
     for given in inputs:
-        is_same_program = identity.is_program(given.program)
-        is_present = is_same_program or given.specification == identity.specification
-        if given.arguments is None or not is_present:
+        if given.arguments is None or given.specification != identity.specification:
             continue
         try:
             check_arguments(given.arguments, identity.parameters or ())
         except WitnessError as error:
             raise InputError(f"{given.file}: {error}") from error
-        if is_same_program and given.expected is not None:
+        if given.expected is not None and identity.is_program(given.program):
+            if given.code == given.expected:
+                raise InputError(f"{given.file}: both results are equal, so there is no difference")
             found[given.arguments] = given.file
     return found
 
 
 def check_functions(file: str, found: Input | Proof, case: Case, identity: Identity) -> None:
-    """Reject the hashes of the present case with other functions. A hash depends on their names."""
+    """Reject the hashes of the present case with other functions. A hash depends on their names.
+
+    A person can renew a saved input for another model. Then it has the functions of this model, and
+    its program is only history. So a file is about the present case only if its model is.
+    """
+    if found.specification != identity.specification:
+        return
     functions = found.functions
-    is_same_model = found.specification == identity.specification
-    is_same_program = identity.is_program(found.program)
-    has_model = (functions.model, functions.rules) == (case.model, case.rules)
-    is_correct = has_model or not is_same_model
-    if not is_correct or (is_same_program and functions != case):
+    is_correct = (functions.model, functions.rules) == (case.model, case.rules)
+    if not is_correct or (identity.is_program(found.program) and functions != case):
         raise InputError(f"{file}: its functions do not belong to its hashes")
 
 
@@ -345,13 +351,16 @@ def save(
 ) -> Path:
     """Write a regression, and return its file. Do not write an input that the folder contains.
 
-    `known` has the content of the folder, because a person can give a file another name.
+    `known` has the content of the folder. A person can give a file another name, or renew it for
+    another model. So the name of a file does not say which input it has.
     """
     key = key_of(case, specification, arguments)
     if same := known.get(key):  # a replay compares its result with the one of the model
         return Path(same.file)
     name = re.sub(r"[^A-Za-z0-9_-]", "_", case)[:40]
-    file = folder / f"{name}-{key[:16]}.json"
+    taken = {Path(given.file) for given in known.values()}
+    ends = chain([""], (f"-{number}" for number in count(2)))
+    file = next(f for end in ends if (f := folder / f"{name}-{key[:16]}{end}.json") not in taken)
     content = {
         "schema_version": VERSION,
         "case": case,
@@ -366,7 +375,7 @@ def save(
         with file.open("x") as new:  # it never replaces a file
             new.write(text)
     except FileExistsError as error:
-        reason = "it has another input, or another process saves inputs now"
+        reason = "it is not a saved input, or another process saves inputs now"
         raise InputError(f"{file} exists: {reason}") from error
     except OSError:
         file.unlink(missing_ok=True)  # nobody must read a part of the file

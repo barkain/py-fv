@@ -154,8 +154,10 @@ def replay(
 def facts_in(inputs: Sequence[Input], identity: Identity) -> Facts:
     facts = Facts({}, {})
     for given in inputs:
+        if given.specification != identity.specification:
+            continue
         key = frozenset(given.arguments or ())
-        if given.expected is not None and given.specification == identity.specification:
+        if given.expected is not None:
             facts.models[key] = given
         if given.code is not None and identity.is_program(given.program):
             facts.codes[key] = given

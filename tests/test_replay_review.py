@@ -450,7 +450,10 @@ def test_a_saved_file_with_another_name(failed: Path) -> None:
 
 @pytest.mark.parametrize("changes_only_result", [False, True])
 def test_a_saved_file_with_another_input(failed: Path, changes_only_result: bool) -> None:
-    """The run shows another result. A file with another input is not a regression of this one."""
+    """The run shows another result. A file with another input is not a regression of this one.
+
+    So py-fv saves this input with another name, and it does not replace the file.
+    """
     options = (*BILLING, "--replay", "report.json", "--save", "saved")
     pyfv(failed, *options)
     [file] = (failed.parent / "saved").iterdir()
@@ -458,14 +461,21 @@ def test_a_saved_file_with_another_input(failed: Path, changes_only_result: bool
     price, paid = (int(argument["value"]) for argument in saved["arguments"])
     if not changes_only_result:
         saved["arguments"][0]["value"] = str(price + 1)
-    saved["expected"] = returns(price + 1 - paid)
+    saved["expected"] = returns(price + 5 - paid)
     text = json.dumps(saved)
     file.write_text(text)
     report = report_of(failed, *options)
     found = [issue["code"] for issue in report["issues"]], report["exit_code"]
-    assert found == (([], 1) if changes_only_result else (["not_saved"], 2))
+    assert found == ([], 1)
     assert outcomes(report) == ["unstable" if changes_only_result else "different"]
     assert file.read_text() == text
+    if not changes_only_result:
+        [item] = replayed(report)["inputs"]
+        assert item["saved_as"] == f"saved/{file.stem}-2.json"
+        file.with_name(f"{file.stem}-3.json").write_bytes(file.read_bytes())
+        file.with_name(f"{file.stem}-2.json").rename(file)
+        [item] = replayed(report_of(failed, *options))["inputs"]
+        assert item["saved_as"] == f"saved/{file.name}", "the content decides, and not the name"
 
 
 # --- 9: the time of the first process ----------------------------------------------------------

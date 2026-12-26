@@ -114,9 +114,9 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 | `tool_error` | TLC cannot run, for example because Java is missing. |
 | `base_unavailable` | The comparison with `--base` is not possible. |
 | `nothing_checked` | No selected case or system was checked. Or the path after `--replay` has no input for the case. |
-| `invalid_input` | A file after `--replay` does not exist or is not valid. Or its functions do not belong to its hashes or to its case. Or a report contradicts the present program: it has other goals, an input does not break its goal, an input breaks a proved goal, or another report refutes it. Or two files contradict each other. Or a file that belongs to the present model has arguments that this model cannot have. |
+| `invalid_input` | A file after `--replay` does not exist or is not valid. Or its functions do not belong to its hashes or to its case. Or a report contradicts the present program: it has other goals, an input does not break its goal, an input breaks a proved goal, or another report refutes it. Or two files contradict each other. Or a saved input for the present model does not run, and this model cannot have its arguments. |
 | `incomplete_replay` | At least one input is `stale` or `failed`. |
-| `not_saved` | The path after `--save` is not a folder, or py-fv cannot read or write it. Or a file there has the name for this input, but another content. |
+| `not_saved` | The path after `--save` is not a folder, or py-fv cannot read or write it. Or a file with the new name exists, but it is not a saved input. |
 | `replay_unavailable` | `--replay` does not work on Windows. |
 
 ## Limits of version 1
