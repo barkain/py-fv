@@ -31,7 +31,7 @@ from test_replay_review_2 import PAIR, RETURNS_PAIR, goals_of, write
 
 from pyfv import checker, evaluation, inputs
 from pyfv.config import Case, read_cases
-from pyfv.evaluation import EvaluationError, broken_goals
+from pyfv.evaluation import EvaluationError, evaluate
 from pyfv.inputs import InputError, check_reports, read_inputs
 from pyfv.proving import NO_GOALS, Translation
 from pyfv.schema import INPUT, REPORT, check_form
@@ -698,8 +698,28 @@ def argument(value: int) -> tuple[Argument, ...]:
 def test_the_goals_that_an_input_breaks() -> None:
     problems = [Problem(f"goal {number}", "", PROBLEM.format(number)) for number in range(3)]
     questions = [(number, argument(value)) for value in range(4) for number in (2, 0)]
-    assert broken_goals(problems, NUMBERS, questions) == {(0, argument(0)), (2, argument(2))}
-    assert broken_goals(problems, NUMBERS, []) == set()
+    answers = evaluate(problems, NUMBERS, questions)
+    assert answers.keys() == {*questions}
+    broken = {question for question, is_true in answers.items() if not is_true}
+    assert broken == {(0, argument(0)), (2, argument(2))}
+    assert evaluate(problems, NUMBERS, []) == {}
+
+
+@pytest.mark.parametrize(
+    ("claims", "expected"),
+    [
+        ("(= x 1)", [True, False]),
+        ("(= x y)", [None, None]),  # the input does not say what `y` is
+        ("(= x 1)) (assert (= x y)", [True, None]),
+        ("(= x y)) (assert (= x 1)", [True, None]),
+        ("(= x y)) (assert (= x x)", [None, None]),
+    ],
+)
+def test_an_input_that_does_not_decide_a_goal(claims: str, expected: list[bool | None]) -> None:
+    text = f"(declare-const x Int)\n(declare-const y Int)\n(assert {claims})"
+    questions = [(0, argument(value)) for value in (0, 1)]
+    answers = evaluate([Problem("a", "", text)], NUMBERS, questions)
+    assert [answers[question] for question in questions] == expected
 
 
 @pytest.mark.parametrize(
@@ -709,6 +729,8 @@ def test_the_goals_that_an_input_breaks() -> None:
         ("raise MemoryError('no memory')", "exit code 1: MemoryError: no memory"),
         ("print([])", "z3 gave no complete answer"),
         ("print([1])", "z3 gave no complete answer"),
+        ("print('[true, true]')", "z3 gave no complete answer"),
+        ("print('{}')", "z3 gave no complete answer"),
         ("print('[true')", "z3 gave no complete answer"),
     ],
 )
@@ -723,7 +745,7 @@ def test_z3_stops(
     project, _ = folder
     with pytest.raises(EvaluationError):
         monkeypatch.setattr(evaluation, "program", lambda _: program)
-        broken_goals([Problem("a", "", PROBLEM)], NUMBERS, [(0, argument(1))])
+        evaluate([Problem("a", "", PROBLEM)], NUMBERS, [(0, argument(1))])
     path = str(project.parent / "report.json")
     options = [str(project), *F, "--replay", path, "--format", "json"]
     assert checker.main(options, sys.path, []) == 2

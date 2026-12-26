@@ -9,7 +9,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,6 +53,7 @@ class Input:
     goal: str | None = None  # None for a saved input
     path: tuple[str, ...] = ()  # the field of the result that the goal compares
     expected: Data | None = None  # what the model did, for a saved input
+    code: Data | None = None  # what the program did, if a saved input says it
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,14 +94,12 @@ class Found:
 
     def __or__(self, other: "Found") -> "Found":
         """Return everything from both places. One place can be a part of the other one."""
-        files = [given.file for given in (*self.inputs, *self.others)]
-        known = {Path(file).resolve() for file in (*files, *(r.file for r in self.reports))}
+        known = {Path(given.file).resolve() for given in (*self.inputs, *self.others)}
         new = [g for g in (*other.inputs, *other.others) if Path(g.file).resolve() not in known]
-        reports = [r for r in other.reports if Path(r.file).resolve() not in known]
         return Found(
             self.inputs,
             (*self.others, *new),
-            (*self.reports, *reports),
+            (*self.reports, *other.reports),
             arguments=self.arguments | other.arguments,
         )
 
@@ -240,25 +239,21 @@ def check_reports(
     input can confirm a goal. A person can still change all parts of a goal together. So a
     confirmation belongs to exactly one file (`Source.digest`).
     """
-    case, program = cases[name], identity.program
-    results = dict[tuple[str | None, frozenset[Argument]], Input]()
-    for given in (*found.inputs, *found.others):
+    case, parameters = cases[name], identity.parameters or ()
+    everything = (*found.inputs, *found.others)
+    for given in everything:
         check_functions(given.file, given, case, identity)
         if given.functions == case and cases[given.case] != case:  # a run would not use this input
             raise InputError(f"{given.file}: {given.case} is the wrong name for the case {name}")
-        if given.expected is not None:
-            question = given.specification, frozenset(given.arguments or ())
-            first = results.setdefault(question, given)
-            if first.expected != given.expected:
-                raise InputError(f"{first.file} and {given.file} expect different results")
     for report in found.reports:  # also a proof without any input
         check_functions(report.file, report.proof, case, identity)
-    proofs = [
-        (report.file, report.proof)
-        for report in found.reports
-        if program is not None and report.proof.program == program
-    ]
-    inputs, parameters = dict[tuple[Argument, ...], str](), identity.parameters or ()
+        is_same_model = report.proof.specification == identity.specification
+        if identity.is_program(report.proof.program) and not is_same_model:
+            raise InputError(f"{report.file}: this program has another specification")
+    check_results(everything)
+    proofs = [(r.file, r.proof) for r in found.reports if identity.is_program(r.proof.program)]
+    differences = differences_in(found.others, identity)
+    inputs = dict[tuple[Argument, ...], str]()
     for arguments, file in found.arguments.items():
         # Only the values are important. Another function can have more parameters or other kinds.
         values = {argument.name: argument.value for argument in arguments}
@@ -266,16 +261,49 @@ def check_reports(
             own = tuple(Argument(p.name, p.kind, values[p.name]) for p in parameters)
             inputs[check_arguments(own, parameters)] = file
     try:
-        check_proofs(proofs, inputs, proof)
+        check_proofs(proofs, inputs, differences, proof)
     except FormError as error:
         raise InputError(str(error)) from error
+
+
+def check_results(inputs: Iterable[Input]) -> None:
+    """The same model or program gives one result for one input. Only a saved input has results."""
+    known = dict[tuple[str, frozenset[Argument]], tuple[str, Data]]()
+    for given in inputs:
+        exact = frozenset(given.arguments or ())
+        for digest, result in ((given.specification, given.expected), (given.program, given.code)):
+            if digest is None or result is None:
+                continue
+            file, first = known.setdefault((digest, exact), (given.file, result))
+            if first != result:
+                raise InputError(f"{file} and {given.file} have different results for one input")
+
+
+def differences_in(inputs: Iterable[Input], identity: Identity) -> dict[tuple[Argument, ...], str]:
+    """Return the file of each saved difference of the present program.
+
+    These inputs do not run. So nobody else notices arguments that the present model cannot have.
+    """
+    found = dict[tuple[Argument, ...], str]()
+    for given in inputs:
+        is_same_program = identity.is_program(given.program)
+        is_present = is_same_program or given.specification == identity.specification
+        if given.arguments is None or not is_present:
+            continue
+        try:
+            check_arguments(given.arguments, identity.parameters or ())
+        except WitnessError as error:
+            raise InputError(f"{given.file}: {error}") from error
+        if is_same_program and given.expected is not None:
+            found[given.arguments] = given.file
+    return found
 
 
 def check_functions(file: str, found: Input | Proof, case: Case, identity: Identity) -> None:
     """Reject the hashes of the present case with other functions. A hash depends on their names."""
     functions = found.functions
     is_same_model = found.specification == identity.specification
-    is_same_program = found.program is not None and found.program == identity.program
+    is_same_program = identity.is_program(found.program)
     has_model = (functions.model, functions.rules) == (case.model, case.rules)
     is_correct = has_model or not is_same_model
     if not is_correct or (is_same_program and functions != case):
@@ -287,14 +315,17 @@ def check_functions(file: str, found: Input | Proof, case: Case, identity: Ident
 
 def from_saved(file: str, data: dict[str, Any]) -> Input:
     check_form(data, INPUT)
-    try:
-        expected = check_outcome(data["expected"])
-    except OutcomeError as error:
-        raise InputError(f"expected: {error}") from error
+    results = {"expected": data["expected"], "origin.code": data["origin"].get("code")}
+    for name, result in results.items():
+        try:
+            results[name] = None if result is None else check_outcome(result)
+        except OutcomeError as error:
+            raise InputError(f"{name}: {error}") from error
+    expected, code = results.values()
     require(is_comparable(expected), "expected: the model must return a value")
     program, functions = data["origin"]["program"], functions_in(data["origin"]["references"])
     origin = file, data["case"], data["specification"], program, functions
-    return Input(*origin, arguments_in(data["arguments"]), expected=expected)
+    return Input(*origin, arguments_in(data["arguments"]), expected=expected, code=code)
 
 
 def key_of(case: str, specification: str, arguments: Any) -> str:

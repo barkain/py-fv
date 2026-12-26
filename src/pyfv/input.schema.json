@@ -34,7 +34,7 @@
       "$ref": "report.schema.json#/$defs/outcome"
     },
     "origin": {
-      "description": "Where the input comes from. py-fv reads `references` and `program`. Another program can add fields, for example a commit.",
+      "description": "Where the input comes from. py-fv reads `references`, `program` and `code`. Another program can add fields, for example a commit.",
       "type": "object",
       "required": [
         "references",

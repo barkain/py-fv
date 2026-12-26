@@ -974,7 +974,7 @@
           ]
         },
         "outcome": {
-          "description": "`equal` and `different` compare the results. `contradiction`: they are equal, although this exact program had a difference before. `unstable`: a function did not do the same two times, or the model did not return the value in a saved input. `model error`: the model gave no value to compare with. `no input`: the goal or the case is not proved, and no comparison of results can confirm this. `stale`: the input belongs to another version of the model. `failed`: a process gave no correct answer.",
+          "description": "`equal` and `different` compare the results. `contradiction`: they are equal, although this exact program had a difference before. `unstable`: a function did not do the same two times, or a saved input says something else about the same model or program. `model error`: the model gave no value to compare with. `no input`: the goal or the case is not proved, and no comparison of results can confirm this. `stale`: the input belongs to another version of the model. `failed`: a process gave no correct answer.",
           "enum": [
             "equal",
             "different",

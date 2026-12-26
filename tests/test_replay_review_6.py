@@ -152,7 +152,7 @@ def test_two_results_for_the_same_input(kept: tuple[Path, Json, Path]) -> None:
     )
     found = report_of(project, *KEEP)
     assert (found["exit_code"], codes(found)) == (2, ["invalid_input"])
-    message = f"saved/{file.name} and keep/{file.name} expect different results"
+    message = f"saved/{file.name} and keep/{file.name} have different results for one input"
     assert found["issues"][0]["message"] == message
 
 

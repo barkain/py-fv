@@ -19,7 +19,7 @@ import z3
 from pyfv.cli import program
 from pyfv.isolation import new_state
 from pyfv.solve import Problem
-from pyfv.witness import Argument, Parameter, breaks
+from pyfv.witness import Argument, Parameter, holds
 
 type Question = tuple[int, tuple[Argument, ...]]  # the number of a goal, and an input
 
@@ -31,13 +31,13 @@ class EvaluationError(RuntimeError):
 # --- The process of the checker --------------------------------------------------------------
 
 
-def broken_goals(
+def evaluate(
     problems: Sequence[Problem], parameters: Sequence[Parameter], questions: Iterable[Question]
-) -> set[Question]:
-    """Return each question for which the goal is false."""
+) -> dict[Question, bool | None]:
+    """Return True if the goal is true for the input. None means that the input is not enough."""
     asked = sorted(dict.fromkeys(questions), key=itemgetter(0))
     if not asked:
-        return set()
+        return {}
     texts = {number: problems[number].text for number, _ in asked}
     request = pickle.dumps((texts, tuple(parameters), asked))
     command = [sys.executable, "-I", "-c", program("evaluation")]
@@ -49,9 +49,10 @@ def broken_goals(
     answers = None
     with suppress(ValueError):
         answers = json.loads(run.stdout)
-    if type(answers) is not list or [type(answer) for answer in answers] != [bool] * len(asked):
+    is_complete = type(answers) is list and len(answers) == len(asked)
+    if not is_complete or not all(type(a) is bool or a is None for a in answers or ()):
         raise EvaluationError("z3 gave no complete answer")
-    return {question for question, is_broken in zip(asked, answers, strict=True) if is_broken}
+    return dict(zip(asked, answers or (), strict=True))
 
 
 # --- The process of z3 -----------------------------------------------------------------------
@@ -59,10 +60,10 @@ def broken_goals(
 
 def main() -> int:
     texts, parameters, asked = pickle.loads(sys.stdin.buffer.read())
-    answers = list[bool]()
+    answers = list[bool | None]()
     for number, questions in groupby(asked, key=itemgetter(0)):
         claims = claims_of(texts[number])
-        answers += [breaks(claims, arguments, parameters) for _, arguments in questions]
+        answers += [holds(claims, arguments, parameters) for _, arguments in questions]
         del claims  # each state needs many megabytes, so never keep two of them
     print(json.dumps(answers), flush=True)
     return 0

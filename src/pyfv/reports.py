@@ -6,13 +6,14 @@ agree with the others any more. A person can change all parts together. `check_p
 only what contradicts the present program.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any
 
 from pyfv.base import Comparison, OldModel, Summary
 from pyfv.config import Case
-from pyfv.evaluation import Question, broken_goals
+from pyfv.evaluation import Question, evaluate
 from pyfv.proving import Report, Translation, name_of_goal
 from pyfv.schema import REPORT, check_form
 from pyfv.solve import Answer, Check, Status, combine
@@ -345,7 +346,8 @@ def is_possible(witness: Witness | None, answers: dict[str, Answer], is_inside_l
 
 def check_proofs(
     proofs: Sequence[tuple[str, Proof]],
-    inputs: dict[tuple[Argument, ...], str],
+    inputs: Mapping[tuple[Argument, ...], str],
+    differences: Mapping[tuple[Argument, ...], str],
     translation: Translation,
 ) -> None:
     """Compare proofs of the present program with its goals. Raise a FormError for a contradiction.
@@ -353,7 +355,10 @@ def check_proofs(
     `proofs` has the file of each proof, also of another case with the same functions. `inputs` has
     the file of each known input, also from another program or for an older model. The input of a
     goal must break this goal. No input can break a proved goal, and no other proof can refute it.
-    This puts exact values into the goals. So nothing here is a search.
+
+    `differences` has the file of each input for which this program had another result than the
+    model. Then at least one goal must be false. This puts exact values into the goals. So nothing
+    here is a search.
     """
     problems, parameters = translation.problems, translation.parameters or ()
     goals = [(p.name, p.is_inside_loop, p.is_result, p.path) for p in problems]
@@ -376,15 +381,23 @@ def check_proofs(
             if check.status in (Status.PROVED, Status.REFUTED):
                 (proved if check.status is Status.PROVED else refuted).setdefault(number, place)
     others = [(number, arguments) for number in proved for arguments in inputs]
-    broken = broken_goals(problems, parameters, [*(q for _, q in candidates), *others])
+    claims = {given: [(n, given) for n in range(len(problems))] for given in differences}
+    asked = [*(question for _, question in candidates), *others, *chain(*claims.values())]
+    answers = evaluate(problems, parameters, asked)
     for place, question in candidates:
         name = problems[question[0]].name
-        require(question in broken, f"{place}: {name}: the goal does not fail for its input")
+        require(
+            answers[question] is False, f"{place}: {name}: the goal does not fail for its input"
+        )
     for question in others:
         number, arguments = question
         reason = f"it is proved, but it fails for an input in {inputs[arguments]}"
-        is_correct = question not in broken
+        is_correct = answers[question] is not False
         require(is_correct, f"{proved[number]}: {problems[number].name}: {reason}")
     for number in proved.keys() & refuted.keys():
         reason = f"it is proved, but it is refuted in {refuted[number]}"
         raise FormError(f"{proved[number]}: {problems[number].name}: {reason}")
+    for given, questions in claims.items():
+        is_correct = not questions or any(answers[question] is not True for question in questions)
+        reason = "this program has no difference for its input, because all goals are true"
+        require(is_correct, f"{differences[given]}: {reason}")

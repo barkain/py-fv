@@ -80,6 +80,10 @@ class Identity:
     functions: Places = field(default_factory=dict)  # the code and the model
     problem: str | None = None  # why there is no hash of the specification
 
+    def is_program(self, digest: str | None) -> bool:
+        """Return True if this is the hash of the present program. No hash is no equal hash."""
+        return digest is not None and digest == self.program
+
 
 @dataclass(frozen=True, slots=True)
 class Answer:

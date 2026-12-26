@@ -120,16 +120,29 @@ def witness_of(
 
 
 def breaks(claims: Any, arguments: Sequence[Argument], parameters: Sequence[Parameter]) -> bool:
-    """Return True if all claims of a problem are true for this input. Then its goal is false.
+    """Return True if the goal of a problem is false for this input."""
+    return holds(claims, arguments, parameters) is False
 
-    This is a calculation and not a search.
+
+def holds(
+    claims: Any, arguments: Sequence[Argument], parameters: Sequence[Parameter]
+) -> bool | None:
+    """Return the answer for one goal, or None if the input does not decide it.
+
+    The goal is false if all claims are true. It is true if one claim is false. For example, the
+    middle of a loop has other values too. This is a calculation and not a search.
     """
     values = [
         (constant(parameter, claims.ctx), literal(argument.value, claims.ctx))
         for parameter, argument in zip(parameters, arguments, strict=True)
     ]
-    # The last claim is the opposite of the goal. If the goal is true, this one is enough.
-    return all(z3.is_true(z3.simplify(z3.substitute(c, *values))) for c in reversed(claims))
+    is_certain = True
+    for claim in reversed(claims):  # the last claim is the opposite of the goal
+        found = z3.simplify(z3.substitute(claim, *values))
+        if z3.is_false(found):
+            return True
+        is_certain = is_certain and z3.is_true(found)
+    return False if is_certain else None
 
 
 def constant(parameter: Parameter, state: Any) -> Any:

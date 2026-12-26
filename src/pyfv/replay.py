@@ -119,10 +119,10 @@ class Runs:
 
 @dataclass(frozen=True, slots=True)
 class Facts:
-    """What the files say about the present functions, also with another name of the case."""
+    """What the saved inputs say about the present hashes, also with another name of the case."""
 
-    results: dict[frozenset[Argument], Input]  # the present model returned a value
-    differences: dict[frozenset[Argument], Input]  # exactly the present program had a difference
+    models: dict[frozenset[Argument], Input]  # the file says what the present model returned
+    codes: dict[frozenset[Argument], Input]  # the file says what the present program did
 
 
 def replay(
@@ -152,17 +152,14 @@ def replay(
 
 
 def facts_in(inputs: Sequence[Input], identity: Identity) -> Facts:
-    """Find what belongs to the present hashes. Some goals are not about the results."""
-    results, differences = dict[frozenset[Argument], Input](), dict[frozenset[Argument], Input]()
+    facts = Facts({}, {})
     for given in inputs:
-        if given.problem is not None or given.arguments is None:
-            continue
-        key = frozenset(given.arguments)
+        key = frozenset(given.arguments or ())
         if given.expected is not None and given.specification == identity.specification:
-            results[key] = given
-        if given.program is not None and given.program == identity.program:
-            differences[key] = given
-    return Facts(results, differences)
+            facts.models[key] = given
+        if given.code is not None and identity.is_program(given.program):
+            facts.codes[key] = given
+    return facts
 
 
 def prepare(given: Input, identity: Identity) -> tuple[Argument, ...] | Item:
@@ -225,31 +222,34 @@ def judge(
 ) -> Item:
     """Compare the outcomes of both functions."""
     model, code, key = runs.model, runs.code, frozenset(arguments)
-    is_same_program = given.program is not None and given.program == identity.program
+    is_same_program = identity.is_program(given.program)
 
     def item(outcome: Outcome, reason: str | None = None, *, confirms: bool = False) -> Item:
         return Item(given, outcome, reason, arguments, model, code, confirms)
 
     if runs.problem or model is None or code is None:
         return item(*(runs.problem or (Outcome.FAILED, "a function did not run")))
-    if not is_comparable(model):
-        return item(Outcome.MODEL_ERROR, f"nothing to compare with: the model {shown(model)}")
-    saved = facts.results.get(key)
+    saved = facts.models.get(key)
     if saved and saved.expected is not None and is_different(model, saved.expected):
         reason = f"the model {shown(model)}, but in {saved.file} it {shown(saved.expected)}"
         return item(Outcome.UNSTABLE, reason)
+    if not is_comparable(model):
+        return item(Outcome.MODEL_ERROR, f"nothing to compare with: the model {shown(model)}")
     try:
         check_classes(model, code)
         is_wrong = is_different(model, code, given.path)
     except OutcomeError as error:
         return item(Outcome.FAILED, f"no comparison is possible: {error}")
+    if is_same_program and not is_wrong:
+        reason = "this program had a difference here before, and Python does not show it now"
+        return item(Outcome.CONTRADICTION, reason)
+    saved = facts.codes.get(key)
+    if saved and saved.code is not None and is_different(code, saved.code):
+        reason = f"the code {shown(code)}, but in {saved.file} it {shown(saved.code)}"
+        return item(Outcome.UNSTABLE, reason)
     if is_wrong:
         is_goal = given.goal is not None
         return item(Outcome.DIFFERENT, confirms=is_goal and is_same_program)
-    if is_same_program or (key in facts.differences and not is_different(model, code)):
-        file = given.file if is_same_program else facts.differences[key].file
-        reason = f"this program had a difference in {file}, and Python does not show it now"
-        return item(Outcome.CONTRADICTION, reason)
     if is_different(model, code):
         reason = "the difference is in another part of the result than the failed goal"
         return item(Outcome.DIFFERENT, reason)

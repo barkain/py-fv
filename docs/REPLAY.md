@@ -69,9 +69,9 @@ pyfv examples --only billing
 | `equal` | The code and the model do the same. | 0 |
 | `different` | They return different values, or the code raises an error. | 1 |
 | `contradiction` | They do the same now. But this exact program had a difference before, in the proof or in an earlier replay. So py-fv, a solver or the environment is wrong. | 1 |
-| `unstable` | A function did not do the same two times. For example, the module of the model changes a value that the code uses. Or the model does not return the value in a saved input, also in one that does not run. | 1 |
+| `unstable` | A function did not do the same two times. For example, the module of the model changes a value that the code uses. Or a saved input says something else about the present model or exactly this program, also one that does not run. | 1 |
 | `model error` | The model raises an error, or its result has a type that py-fv cannot compare. A person must look at the model. | 1 |
-| `no input` | A goal of the report is not proved, but no comparison of results can confirm it. For example, it is about the argument of a helper function or the middle of a loop, or a solver gave no answer. Or the proof failed without any goal. | 1 |
+| `no input` | A goal of the report is not proved, but no comparison of results can confirm it. For example, it is about the argument of a helper function or the middle of a loop, or a solver gave no answer. Or the proof failed without any goal, or it did not run. | 1 |
 | `stale` | The input or the goal belongs to another version of the model. This is more important than `no input`. | 2 |
 | `failed` | A process gave no correct answer. For example, the time was over, the process stopped, or the arguments are not valid. Or the code used the model, or it returned [another class with the same name](#how-it-works). | 2 |
 
@@ -90,7 +90,7 @@ A report about the case gives one result for each goal that is not proved, and a
 - **The correct files.** Each process compares the hashes of its files with the ones that the checker knows. It also compiles the source again, and never uses old bytecode from `__pycache__`.
 - **The correct report.** Each file must be strict JSON in UTF-8, so `NaN` is not permitted. It must have the form of its [schema](../src/pyfv/report.schema.json). Then py-fv calculates each part again that it can calculate. For example, the answers of the solvers give the status of a goal, all goals give the summary, and all summaries give the exit code. The values for a person must also be the exact ones of the input, and the name of a goal must agree with its field. If a part is missing or different, the exit code is 2. So one changed part can never hide a failed goal.
 - **The correct goals.** A report about the present program must contain exactly the goals of this program. Each input must break its own goal. No input can break a proved goal. For this check, py-fv uses each exact input in the files, if its names and values are possible for this function: also a saved input, an input of another case, of an older program or of an older model, and the inputs in the folder of `--save`. py-fv puts the values into the goals for this, so no solver searches. This work has its own process, because z3 can stop it if there is not enough memory. If a report contradicts the program, the exit code is 2. A report about another program confirms nothing.
-- **Hashes, and not names.** Two cases can have the same functions. Then a file about one of them says something about the other one too. So a hash decides what a file is about, and not the name of the case. All proofs with the hash of the present program must agree with it and with each other. Two saved inputs with the same `specification` and the same arguments must have the same `expected`. The run must also agree with each file that contains its arguments. In one report, equal functions must have equal hashes. But only the inputs of the selected case run, and only they can confirm a goal.
+- **Hashes, and not names.** Two cases can have the same functions. Then a file about one of them says something about the other one too. So a hash decides what a file is about, and not the name of the case. All proofs with the hash of the present program must agree with it and with each other. The same model or the same program must have the same result for the same arguments, in all saved inputs and in the run. If a saved input says that the present program had a difference, then at least one goal must be false for its arguments. In one report, equal functions must have equal hashes. If two files do not agree, the exit code is 2. But only the inputs of the selected case run, and only they can confirm a goal.
 - **Two independent functions.** Code that calls its own model always gives the same result. py-fv cannot translate each code, so it also looks at what runs: the model must not start in the process of the code, also not through another name of its file. The opposite is also not permitted. In the first run, this includes the import. In the second run, it starts after the import of all modules, because each module can call its own function there.
 
 These limits apply to each process, also to the one that finds the hashes before the first run:
@@ -111,7 +111,7 @@ A file with a wrong name for its case would lose its inputs, because a run uses 
 - A file contains a case that `pyproject.toml` does not register. For example, somebody changed the name of the case.
 - A file has the functions of the selected case, but the name of another case. This also happens if two cases exchange their functions. Two cases with the same model are permitted.
 - The hashes of a file belong to the selected case, but the functions in this file are different.
-- A report about all cases, or about the selected case, has no result for this case. For example, the run stopped before the proof.
+- A report about all cases, or about the selected case, does not contain this case. For example, py-fv could not read `pyproject.toml`.
 
 Write a new report, or correct the name in the saved input. If a case does not exist any more, delete its files in the same reviewed change.
 
@@ -170,5 +170,6 @@ The job must have a fixed plan: the project, all required cases and systems with
 - **It is not a sandbox.** The limits stop mistakes. They do not stop a program that wants to do damage. For example, a program can leave the group of its process, and continue to run.
 - **A changed report.** A person can change the status of a goal, both answers and the witness together. Often, only a new proof can notice this. So a confirmation belongs only to the file that `reports` names with its hash. See [Use a confirmation in another program](#use-a-confirmation-in-another-program).
 - **The code can use the model in another way.** For example, it can start a new Python process, or call a helper function of the model. py-fv notices only the two functions of the case, in the same process.
+- **An input that does not run.** py-fv cannot know if its result of the model is correct. It only compares the files with each other and with the goals. The output shows how many inputs did not run.
 - **Two equal runs** do not show that a function is always stable.
 - **No rules.** A replay compares only the results. It does not check the rules of the case.
