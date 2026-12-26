@@ -15,6 +15,7 @@ from subprocess import SubprocessError
 
 from pyfv.base import BaseError, compare_with_base, in_repository
 from pyfv.config import Case, ProgramError, System, read_cases, read_systems
+from pyfv.evaluation import EvaluationError
 from pyfv.git import GitError
 from pyfv.inputs import InputError, check_reports, read_inputs
 from pyfv.limits import SECONDS
@@ -96,7 +97,7 @@ def check_replay(
     project = Path(options.project).absolute()
     if os.name != "posix":
         raise Stop(Issue("replay_unavailable", "--replay needs Linux or macOS"))
-    select(found, project)
+    cases = select(found, project)
     found.subjects = [s for s in found.subjects if isinstance(s.registered, Case)]
     if not found.subjects:
         raise Stop(Issue("no_match", f"{options.only} is not a case"))
@@ -104,7 +105,7 @@ def check_replay(
     name, case = subject.name, subject.registered
     assert isinstance(case, Case) and options.replay is not None
     try:
-        given = read_inputs(Path(options.replay), name)
+        given = read_inputs(Path(options.replay), name, cases)
     except (InputError, OSError) as error:
         raise Stop(Issue("invalid_input", str(error))) from error
     folder, saved = Path(options.save) if options.save is not None else None, {}
@@ -112,7 +113,7 @@ def check_replay(
         if folder and os.path.lexists(folder):
             if not folder.is_dir():
                 raise InputError(f"{folder} is not a folder")
-            saved = read_inputs(folder, name).saved
+            saved = read_inputs(folder, name, cases).saved
     except (InputError, OSError) as error:
         raise Stop(Issue("not_saved", f"Cannot save an input: {error}", (subject,))) from error
     if not given.inputs:
@@ -129,9 +130,12 @@ def check_replay(
     if identity.problem:
         raise Stop(Issue("program_error", identity.problem, (subject,)))
     try:
-        check_reports(given, case, identity.program, answer.cases[name])
+        check_reports(given, name, cases, identity, answer.cases[name])
     except InputError as error:
         raise Stop(Issue("invalid_input", str(error), (subject,))) from error
+    except (EvaluationError, OSError) as error:
+        message = f"Cannot check the inputs of {name}: {error}"
+        raise Stop(Issue("tool_error", message, (subject,))) from error
     items = replay(tree, case, identity, given.inputs)
     problem = None
     if folder:
@@ -139,7 +143,7 @@ def check_replay(
             items = save_differences(folder, saved, name, identity, items)
         except (InputError, OSError) as error:
             problem = Issue("not_saved", f"Cannot save an input: {error}", (subject,))
-    subject.result = Replay(tuple(items), given.others, given.used_reports)
+    subject.result = Replay(tuple(items), len(given.others), given.used_reports)
     show(lines_of(subject))
     if problem:
         raise Stop(problem)
@@ -148,8 +152,8 @@ def check_replay(
         raise Stop(Issue("incomplete_replay", message, (subject,)))
 
 
-def select(found: Run, project: Path) -> None:
-    """Add all selected cases and systems to the run, before any check."""
+def select(found: Run, project: Path) -> dict[str, Case]:
+    """Add all selected cases and systems to the run, before any check. Return all cases."""
     options = found.options
     if not project.is_dir():
         raise Stop(Issue("project_not_found", f"{options.project} is not a folder"))
@@ -167,6 +171,7 @@ def select(found: Run, project: Path) -> None:
     is_selected = len(found.subjects) < len(subjects)
     found.is_partial = is_selected or any(subject.is_skipped for subject in subjects)
     found.is_planned = True
+    return cases
 
 
 def check_subjects(found: Run, project: Path, answer: Answer, show: Show) -> None:

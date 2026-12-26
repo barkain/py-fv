@@ -28,7 +28,6 @@ from pyfv.isolation import Untranslatable, one_proof
 from pyfv.limits import limit_resources, run_limited
 from pyfv.proving import Translation, goals_for, parameters_of, translation_of
 from pyfv.snapshot import (
-    File,
     Snapshot,
     Tree,
     enter,
@@ -38,9 +37,8 @@ from pyfv.snapshot import (
     installed_file,
     take,
 )
-from pyfv.solve import Problem
 from pyfv.source import Module, load, package_of
-from pyfv.strict_json import decode, encode
+from pyfv.strict_json import decode, encode, read_as
 from pyfv.tla import Operators, operators_of
 from pyfv.translate import fresh, rules_of
 from pyfv.witness import Parameter
@@ -89,6 +87,13 @@ class Answer:
     identities: dict[str, Identity]
     systems: dict[str, Operators]
     described: Described | str  # a text says why py-fv cannot compare this version
+
+
+@dataclass(frozen=True, slots=True)
+class Failure:
+    """The answer if py-fv cannot import the project."""
+
+    error: str
 
 
 def run(
@@ -140,22 +145,16 @@ def run(
             raise ProgramError(f"the program stops its process with the exit code {status}{reason}")
         try:
             content = decode(answer.read_bytes())
-        except ValueError as error:
+            is_failure = type(content) is dict and content.keys() == {"error"}
+            found: Answer | Failure = read_as(Failure if is_failure else Answer, content)
+        except (ValueError, OSError) as error:
             raise ProgramError(f"the answer of the program is not valid: {error}") from error
-    if "error" in content:
-        raise ProgramError(content["error"])
-    expected = {"cases": {*cases}, "identities": {*cases}, "systems": {*systems}}
-    if any(content[kind].keys() != names for kind, names in expected.items()):
+    if isinstance(found, Failure):
+        raise ProgramError(found.error)
+    is_complete = found.cases.keys() == found.identities.keys() == {*cases}
+    if not is_complete or found.systems.keys() != {*systems}:
         raise ProgramError("the worker did not translate all cases and systems")
-    described = content["described"]
-    if not isinstance(described, str):
-        described = {name: read_specification(item) for name, item in described.items()}
-    return Answer(
-        {name: read_translation(item) for name, item in content["cases"].items()},
-        {name: read_identity(item) for name, item in content["identities"].items()},
-        {name: Operators(**with_problems(item)) for name, item in content["systems"].items()},
-        described,
-    )
+    return found
 
 
 def command_for(tree: Tree, module: str, *arguments: str) -> list[str]:
@@ -165,45 +164,6 @@ def command_for(tree: Tree, module: str, *arguments: str) -> list[str]:
     """
     code = program(module, *arguments, path=sys.path)
     return [sys.executable, *tree.options, "-P", "-B", "-c", code]
-
-
-def read_translation(content: dict[str, Any]) -> Translation:
-    texts = {key: tuple(content[key]) for key in ("texts", "shared")}  # JSON has only lists
-    parameters = read_parameters(content["parameters"])
-    return Translation(**{**with_problems(content), **texts, "parameters": parameters})
-
-
-def read_identity(content: dict[str, Any]) -> Identity:
-    pairs = {
-        key: {name: (first, second) for name, (first, second) in content[key].items()}
-        for key in ("files", "functions")
-    }
-    parameters = read_parameters(content["parameters"])
-    return Identity(**{**content, **pairs, "parameters": parameters})
-
-
-def read_parameters(items: list[dict[str, Any]] | None) -> tuple[Parameter, ...] | None:
-    if items is None:
-        return None
-    return tuple(
-        Parameter(**{**item, "limits": tuple(tuple(limit) for limit in item["limits"])})
-        for item in items
-    )
-
-
-def with_problems(content: dict[str, Any]) -> dict[str, Any]:
-    problems = tuple(Problem(**{**p, "path": tuple(p["path"])}) for p in content["problems"])
-    return {**content, "problems": problems}
-
-
-def read_specification(content: dict[str, Any]) -> Specification:
-    files, of_code = (
-        {name: File(**file) for name, file in content[key].items()}
-        for key in ("files", "files_of_code")
-    )
-    return Specification(
-        files, content["problem"], content["code"], of_code, tuple(content["installed"])
-    )
 
 
 # --- The process of the project --------------------------------------------------------------

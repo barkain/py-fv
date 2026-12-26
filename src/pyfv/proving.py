@@ -51,6 +51,10 @@ class Translation:
     parameters: tuple[Parameter, ...] | None = None  # to give a refuted goal an exact input
 
 
+# For example, both functions return a record without fields.
+NO_GOALS = "the results have no value to compare, so nothing was proved"
+
+
 @dataclass(frozen=True, slots=True)
 class Report:
     checks: tuple[Check, ...]
@@ -93,7 +97,9 @@ class Report:
         """Return the reason why there are no goals."""
         if self.untranslatable:
             return self.untranslatable
-        return f"{self.depends_on_code}, so the proof is trivial" if self.depends_on_code else None
+        if self.depends_on_code:
+            return f"{self.depends_on_code}, so the proof is trivial"
+        return None if self.checks else NO_GOALS
 
     def lines(self, name: str) -> list[str]:
         """Describe the verdict about a case for a person."""

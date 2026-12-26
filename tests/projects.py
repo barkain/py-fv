@@ -8,12 +8,17 @@ from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
 
+from pyfv.config import Case
+from pyfv.inputs import Found, read_inputs
 from pyfv.reports import proofs_in
+from pyfv.schema import INPUT, REPORT, check_form, schema_in
 
 DOCS = Path(__file__).parent.parent / "docs"
-SCHEMA = json.loads((DOCS / "report.schema.json").read_text())
+SCHEMA, SAVED_SCHEMA = schema_in(REPORT), schema_in(INPUT)
 Draft202012Validator.check_schema(SCHEMA)
+Draft202012Validator.check_schema(SAVED_SCHEMA)
 
 type Edit = Callable[[Path], None]
 type Json = dict[str, Any]
@@ -30,6 +35,8 @@ def closed(schema: Any) -> Any:
 
 
 VALIDATOR = Draft202012Validator(closed(SCHEMA))
+NEIGHBOUR: Any = (SCHEMA["$id"], Resource.from_contents(SCHEMA))
+SAVED = Draft202012Validator(SAVED_SCHEMA, registry=Registry().with_resources([NEIGHBOUR]))
 
 
 def git(folder: Path, *arguments: str) -> None:
@@ -77,7 +84,21 @@ def edit(file: Path, old: str, new: str) -> None:
 def validate(report: Json) -> None:
     """Each report has the form of the schema, and py-fv can read it again."""
     VALIDATOR.validate(report)
-    proofs_in(report)
+    check_form(report, REPORT)
+    if report["scope"] != "replay":  # it contains no proof
+        proofs_in(report)
+
+
+VERSIONS = {"python": "3.12.0", "pyfv": None, "z3": None, "cvc5": None, "tlc": "1.7.4"}
+OPTIONS = {"only": None, "tla": False, "base": None, "accept_model_changes": False}
+OPTIONS |= {"replay": None, "save": None}
+RUN = {"versions": VERSIONS, "project": ".", "options": OPTIONS, "head": None, "dirty": None}
+CASE = Case("implementation:f", "reference:f")
+
+
+def read(place: Path, name: str = "f", *others: str) -> Found:
+    """Read the inputs of a project with these cases."""
+    return read_inputs(place, name, dict.fromkeys((name, *others), CASE))
 
 
 def report_of(project: Path, *options: str) -> Json:

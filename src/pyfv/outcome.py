@@ -5,7 +5,7 @@ value has the name of its exact type. `True` and `1` are equal in Python, but no
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 type Data = dict[str, Any]
@@ -24,8 +24,14 @@ class OutcomeError(ValueError):
 # --- In the process of the project -----------------------------------------------------------
 
 
-def returned(value: Any) -> Data:
-    return {RETURNED: value_as_data(value)}
+def returned(value: Any, is_known: Callable[[type], bool]) -> Data:
+    """Describe a returned value.
+
+    `is_known` tells if a class is exactly the one in its source file. Two processes can only
+    compare the names of their classes, and one name can belong to two classes. For example, after
+    `importlib.reload`, two records with equal fields are not equal.
+    """
+    return {RETURNED: value_as_data(value, is_known)}
 
 
 def raised(error: BaseException) -> Data:
@@ -33,7 +39,7 @@ def raised(error: BaseException) -> Data:
     return {RAISED: name_of(type(error))}
 
 
-def value_as_data(value: Any, depth: int = 0) -> Data:
+def value_as_data(value: Any, is_known: Callable[[type], bool], depth: int = 0) -> Data:
     """Describe a value. This does not call a method of the project."""
     kind = type(value)
     if kind is str and not is_text(value):
@@ -43,13 +49,13 @@ def value_as_data(value: Any, depth: int = 0) -> Data:
     if kind is int:
         return {"type": "int", "value": str(value)}
     fields = vars(kind).get("__dataclass_fields__")
-    if type(fields) is not dict or depth == DEEPEST:
+    if type(fields) is not dict or depth == DEEPEST or not is_known(kind):
         return {"type": OTHER, "class": name_of(kind)}
     parts = {name: object.__getattribute__(value, name) for name in fields}
     return {
         "type": "record",
         "class": name_of(kind),
-        "fields": {name: value_as_data(part, depth + 1) for name, part in parts.items()},
+        "fields": {name: value_as_data(part, is_known, depth + 1) for name, part in parts.items()},
     }
 
 
@@ -118,6 +124,22 @@ def is_comparable(outcome: Data) -> bool:
         return value["type"] != OTHER and all(map(is_known, value.get("fields", {}).values()))
 
     return RETURNED in outcome and is_known(outcome[RETURNED])
+
+
+def check_classes(model: Data, code: Data) -> None:
+    """Stop if both results have a class with the same name, but py-fv knows only one of them."""
+
+    def check(expected: Data, found: Data) -> None:
+        name = expected.get("class")
+        if name is None or name != found.get("class"):
+            return
+        if expected["type"] != found["type"]:
+            raise OutcomeError(f"Python uses another {name} than its source file")
+        for field, value in expected.get("fields", {}).items():
+            check(value, found["fields"].get(field, {}))
+
+    if RETURNED in model and RETURNED in code:
+        check(model[RETURNED], code[RETURNED])
 
 
 def is_different(model: Data, code: Data, path: Sequence[str] = ()) -> bool:

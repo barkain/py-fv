@@ -9,25 +9,26 @@ import json
 import os
 import re
 import stat
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
-
-from z3 import Z3Exception
 
 from pyfv.config import Case
 from pyfv.outcome import Data, OutcomeError, check_outcome, is_comparable, is_different
 from pyfv.proving import Translation
 from pyfv.reports import Proof, check_proofs, proofs_in
-from pyfv.solve import Check
-from pyfv.strict_json import FormError, decode, hash_in, part, require
-from pyfv.witness import WitnessStatus, arguments_as_data, arguments_in
+from pyfv.schema import INPUT, check_form
+from pyfv.solve import Check, Status
+from pyfv.strict_json import FormError, decode, require
+from pyfv.witness import Argument, WitnessError, WitnessStatus, arguments_in, check_arguments
+from pyfv.worker import Identity
 
 VERSION = 1
 LARGEST = 100 * 2**20  # bytes of one file
-KEYS = {"schema_version", "case", "specification", "arguments", "expected", "origin"}
-ONLY_SAVED = KEYS - {"schema_version"}  # a report has none of these fields
+# A report has none of these fields. So a file with one of them must be a complete saved input.
+ONLY_SAVED = {"case", "specification", "arguments", "expected", "origin"}
 
 
 class InputError(ValueError):
@@ -36,16 +37,22 @@ class InputError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Input:
-    """One failed goal of a report, or one saved input."""
+    """One failed goal of a report, or one saved input.
+
+    `goal` and `expected` are None for a proof that failed without any goal.
+    """
 
     file: str
+    case: str  # the name in the file
     specification: str | None  # the hash for which the input was found
     program: str | None  # the hash of the program that failed
-    arguments: Any = None  # not checked, because this needs the parameters of the model
-    problem: str | None = None  # why there are no arguments
+    # Not compared with the parameters of the model yet. None if the file has no exact input.
+    arguments: tuple[Argument, ...] | None = None
+    problem: str | None = None  # why no comparison of results is possible
     goal: str | None = None  # None for a saved input
     path: tuple[str, ...] = ()  # the field of the result that the goal compares
     expected: Data | None = None  # what the model did, for a saved input
+    functions: Case | None = None  # the functions in the report
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +67,7 @@ class Source:
 @dataclass(frozen=True, slots=True)
 class Found:
     inputs: tuple[Input, ...]
-    others: int  # inputs of other cases
+    others: tuple[Input, ...]  # of other cases
     reports: tuple[Source, ...] = ()
     saved: dict[str, Input] = field(default_factory=dict)  # key -> a saved input of any case
 
@@ -71,35 +78,36 @@ class Found:
         return tuple(report for report in self.reports if report.file in files)
 
 
-def read_inputs(place: Path, case: str) -> Found:
-    """Return each input of a case, from one file or from all `.json` files of a folder."""
-    inputs, others, reports, known = list[Input](), 0, list[Source](), dict[str, Input]()
+def read_inputs(place: Path, name: str, cases: Mapping[str, Case]) -> Found:
+    """Return each input of a case, from one file or from all `.json` files of a folder.
+
+    `cases` has all registered cases. A file with another name for its case would lose its inputs
+    without a message, so each name must be registered.
+    """
+    inputs, reports, known = list[Input](), list[Source](), dict[str, Input]()
     for file in files_in(place):
         try:
             content = read(file)
             data = parsed(content)
             if ONLY_SAVED.isdisjoint(data):  # then it must be a report
+                proofs = proofs_in(data)
+                check_names(data, name, cases)
                 digest = hashlib.sha256(content).hexdigest()
-                for proof in proofs_in(data):
-                    given = inputs_of(str(file), proof)
-                    if proof.name == case:
-                        reports.append(Source(str(file), digest, proof))
-                        inputs += given
-                    else:
-                        others += len(given)
+                reports += [Source(str(file), digest, p) for p in proofs if p.name == name]
+                inputs += [given for proof in proofs for given in inputs_of(str(file), proof)]
                 continue
             saved = from_saved(str(file), data)
-            key = key_of(data["case"], data["specification"], data["arguments"])
+            require(saved.case in cases, f"the case {saved.case} is not registered")
+            key = key_of(saved.case, data["specification"], data["arguments"])
             if key in known:
                 raise InputError(f"the same input as in {known[key].file}")
         except (ValueError, OSError) as error:
             raise InputError(f"{file}: {error}") from error
         known[key] = saved
-        if data["case"] == case:
-            inputs.append(saved)
-        else:
-            others += 1
-    return Found(tuple(inputs), others, tuple(reports), known)
+        inputs.append(saved)
+    own = tuple(given for given in inputs if given.case == name)
+    others = tuple(given for given in inputs if given.case != name)
+    return Found(own, others, tuple(reports), known)
 
 
 def files_in(place: Path) -> list[Path]:
@@ -145,65 +153,100 @@ def parsed(content: bytes) -> dict[str, Any]:
 # --- A report --------------------------------------------------------------------------------
 
 
-def inputs_of(file: str, proof: Proof) -> list[Input]:
-    """Return one input for each goal that a solver refuted.
+def check_names(report: dict[str, Any], name: str, cases: Mapping[str, Case]) -> None:
+    """Reject a report that perhaps contains the case with another name, or not any more."""
+    found = {subject["name"] for subject in report["subjects"] if subject["kind"] == "case"}
+    for other in sorted(found - cases.keys()):
+        raise InputError(f"the case {other} is not registered")
+    is_about_it = report["run"]["options"]["only"] in (None, name)
+    require(name in found or not is_about_it, f"it has no result for {name}")
 
-    Each goal stays in the list, also without arguments. So a confirmed goal never hides another
-    one that nobody can confirm.
+
+def inputs_of(file: str, proof: Proof) -> list[Input]:
+    """Return one input for each goal that is not proved, also without arguments.
+
+    So a confirmed goal never hides another one that nobody can confirm. A proof that failed without
+    any goal gives one input too. So a file disappears only if it says that the case is proved.
     """
+    origin = file, proof.name, proof.specification, proof.program
+    if proof.problem is not None:
+        return [Input(*origin, None, proof.problem, functions=proof.case)]
     found = []
-    for check in proof.failures:
-        arguments, problem = arguments_of(proof, check)
-        hashes = proof.specification, proof.program
-        found.append(Input(file, *hashes, arguments, problem, check.name, check.path))
+    for check in proof.report.failures:
+        witness, problem = check.witness, problem_with(proof, check)
+        is_exact = witness is not None and witness.status is WitnessStatus.CANDIDATE
+        arguments = witness.arguments if witness and is_exact else None
+        goal = check.name, check.path
+        found.append(Input(*origin, arguments, problem, *goal, functions=proof.case))
     return found
 
 
-def arguments_of(proof: Proof, check: Check) -> tuple[Any, str | None]:
-    """Return the arguments, or the reason why a comparison of results cannot confirm the goal."""
+def problem_with(proof: Proof, check: Check) -> str | None:
+    """Return the reason why a comparison of results cannot confirm the goal."""
     if proof.specification is None:  # also in a report of an older version
-        return None, "the report does not name the model"
+        return "the report does not name the model"
+    if check.status is Status.OPEN:
+        return "the goal is open: no solver refuted it, and at least one gave no answer"
     if not check.is_result:
-        return None, "the goal is not about the results"
-    witness = check.witness
-    if witness is None or witness.status is not WitnessStatus.CANDIDATE:
-        return None, f"the goal has no exact input: {witness and witness.reason}"
-    return arguments_as_data(witness.arguments), None
+        return "the goal is not about the results"
+    reason = check.witness and check.witness.reason
+    return None if reason is None else f"the goal has no exact input: {reason}"
 
 
-def check_reports(found: Found, case: Case, program: str | None, translation: Translation) -> None:
-    """Compare each report about the present program with the goals that this program really has.
+def check_reports(
+    found: Found, name: str, cases: Mapping[str, Case], identity: Identity, proof: Translation
+) -> None:
+    """Compare the files with the present program.
 
-    Only then an input can confirm a goal. A person can still change all parts of a goal together.
-    So a confirmation belongs to exactly one file (`Source.digest`).
+    A report about this program must contain the goals that the program really has. Only then an
+    input can confirm a goal. A person can still change all parts of a goal together. So a
+    confirmation belongs to exactly one file (`Source.digest`).
     """
+    case, program = cases[name], identity.program
+    for given in found.others:
+        if has_wrong_name(given, cases[given.case], case, identity):
+            raise InputError(f"{given.file}: {given.case} is the wrong name for the case {name}")
     proofs = {
         report.file: report.proof
         for report in found.reports
         if program is not None and report.proof.program == program
     }
+    inputs = dict[tuple[Argument, ...], str]()
+    for given in (*found.inputs, *found.others):
+        if given.arguments is not None and given.specification == identity.specification:
+            with suppress(WitnessError):  # `replay` gives the result `failed` for it
+                arguments = check_arguments(given.arguments, identity.parameters or ())
+                inputs.setdefault(arguments, given.file)
     try:
-        check_proofs(proofs, case, translation)
-    except (FormError, Z3Exception) as error:
+        check_proofs(proofs, inputs, case, proof)
+    except FormError as error:
         raise InputError(str(error)) from error
+
+
+def has_wrong_name(given: Input, named: Case, case: Case, identity: Identity) -> bool:
+    """Return True if an input belongs to `case`, and not to the case that its file names.
+
+    Two registered cases can have the same model, or even the same code and model.
+    """
+    is_same_model = given.specification == identity.specification
+    is_same_program = given.program is not None and given.program == identity.program
+    is_same_case = is_same_program or given.functions == case
+    has_other_model = (named.model, named.rules) != (case.model, case.rules)
+    return (is_same_model and has_other_model) or (is_same_case and named != case)
 
 
 # --- A saved input ---------------------------------------------------------------------------
 
 
 def from_saved(file: str, data: dict[str, Any]) -> Input:
-    require(data.keys() == KEYS, f"expected exactly the fields {', '.join(sorted(KEYS))}")
-    part(data, "case", str)
-    specification = hash_in(data, "specification")
-    require(specification is not None, "specification is not a hash")
+    check_form(data, INPUT)
     try:
         expected = check_outcome(data["expected"])
     except OutcomeError as error:
         raise InputError(f"expected: {error}") from error
     require(is_comparable(expected), "expected: the model must return a value")
-    program = hash_in(part(data, "origin", dict), "program")
-    arguments_in(data["arguments"])
-    return Input(file, specification, program, data["arguments"], expected=expected)
+    origin = file, data["case"], data["specification"], data["origin"]["program"]
+    return Input(*origin, arguments_in(data["arguments"]), expected=expected)
 
 
 def key_of(case: str, specification: str, arguments: Any) -> str:

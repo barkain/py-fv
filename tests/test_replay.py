@@ -14,28 +14,28 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from jsonschema import Draft202012Validator
 from projects import (
     BILLING,
     DEFECT,
     DOCS,
-    SCHEMA,
+    RUN,
+    SAVED,
     VALIDATOR,
     Json,
     edit,
     failed_report,
     outcomes,
     pyfv,
+    read,
     replayed,
     report_of,
     write_case,
 )
-from referencing import Registry, Resource
 
 from pyfv import gate, inputs
 from pyfv import replay as module
 from pyfv.config import Case
-from pyfv.inputs import Input, InputError, key_of, read_inputs, save
+from pyfv.inputs import Input, InputError, key_of, save
 from pyfv.outcome import (
     OutcomeError,
     check_outcome,
@@ -49,12 +49,6 @@ from pyfv.replay import Item, Outcome, Replay, Runs, TrialError, judge, read_ans
 from pyfv.snapshot import Tree, fingerprint
 from pyfv.witness import Argument, Parameter
 from pyfv.worker import Identity, run
-
-SAVED_SCHEMA = json.loads((DOCS / "input.schema.json").read_text())
-Draft202012Validator.check_schema(SAVED_SCHEMA)
-NEIGHBOUR: Any = (SCHEMA["$id"], Resource.from_contents(SCHEMA))
-SAVED = Draft202012Validator(SAVED_SCHEMA, registry=Registry().with_resources([NEIGHBOUR]))
-
 
 # --- From a failed proof to a regression -------------------------------------------------------
 
@@ -233,6 +227,7 @@ def test_the_guide(project: Path) -> None:
 MODEL = "def f(x: int) -> int:\n    return x\n"
 CODE = "def f(x: int) -> int:\n    return {}\n"
 NUMBER = {"name": "x", "kind": "positional_or_keyword", "type": "int", "value": "1"}
+X_IS_1 = Argument("x", "positional_or_keyword", 1)
 ONE = {"returned": {"type": "int", "value": "1"}}
 
 
@@ -248,7 +243,7 @@ def run_code(folder: Path, code: str, model: str = MODEL, *, seconds: int = 20) 
         file = project / f"{name}.py"
         files[name] = str(file), fingerprint(file.read_bytes(), is_python=True)
     tree = Tree(project, project, frozenset(), (str(project), *sys.path), project)
-    given = Input("file", HASH, None, [NUMBER], goal="a goal")
+    given = Input("file", "f", HASH, None, (X_IS_1,), goal="a goal")
     case = Case("implementation:f", "reference:f")
     functions = {f"{name}:f": (file, "f") for name, (file, _) in files.items()}
     identity = Identity(HASH, None, (X,), files, functions)
@@ -403,7 +398,7 @@ def test_another_file_than_the_checked_one(tmp_path: Path) -> None:
     case = Case("implementation:f", "reference:f")
     identity = run(tree, {"f": case}, {}, compare=False).identities["f"]
     assert identity.specification
-    given = Input("file", identity.specification, None, [NUMBER])
+    given = Input("file", "f", identity.specification, None, (X_IS_1,))
     write_case(project, CODE.format("x + 1"), MODEL)
     [item] = replay(tree, case, identity, [given])
     assert item.outcome is Outcome.FAILED
@@ -419,7 +414,7 @@ def test_a_helper_that_is_not_the_checked_one(tmp_path: Path) -> None:
     tree = Tree(project, project, frozenset(), (str(project), *sys.path), project)
     case = Case("implementation:f", "reference:f")
     identity = run(tree, {"f": case}, {}, compare=False).identities["f"]
-    given = Input("file", identity.specification, None, [NUMBER])
+    given = Input("file", "f", identity.specification, None, (X_IS_1,))
     assert [item.outcome for item in replay(tree, case, identity, [given])] == ["equal"]
     (project / "helper.py").write_text(helper.replace("return x", "return x + 1"))
     [item] = replay(tree, case, identity, [given])
@@ -437,7 +432,9 @@ def test_an_installed_copy(tmp_path: Path) -> None:
     tree = Tree(project, project, frozenset(), (str(project), str(site), *sys.path), project)
     case = Case("implementation:f", "reference:f")
     identity = run(tree, {"f": case}, {}, compare=False).identities["f"]
-    [item] = replay(tree, case, identity, [Input("f", identity.specification, None, [NUMBER])])
+    [item] = replay(
+        tree, case, identity, [Input("file", "f", identity.specification, None, (X_IS_1,))]
+    )
     assert item.outcome is Outcome.FAILED
     assert "comes from an installed package" in (item.reason or "")
 
@@ -456,7 +453,7 @@ def test_a_process_that_stops_after_its_answer(
     )
     monkeypatch.setenv("PYTHONPATH", str(Path(module.__file__).parents[1]))
     tree = Tree(Path(), Path(), frozenset(), (), Path())
-    given = Input("file", HASH, None, [NUMBER])
+    given = Input("file", "f", HASH, None, (X_IS_1,))
     [item] = replay(tree, Case("a:f", "b:f"), Identity(HASH, None, (X,)), [given])
     assert item.outcome == expected
 
@@ -473,7 +470,7 @@ def test_equal_arguments_run_only_once(tmp_path: Path) -> None:
         for name in ("implementation", "reference")
     }
     tree = Tree(project, project, frozenset(), (str(project), *sys.path), project)
-    given = [Input("file", HASH, HASH, [NUMBER], goal=goal) for goal in ("first", "second")]
+    given = [Input("file", "f", HASH, HASH, (X_IS_1,), goal=goal) for goal in ("first", "second")]
     identity = Identity(HASH, HASH, (X,), files)
     items = replay(tree, Case("implementation:f", "reference:f"), identity, given)
     assert [(item.outcome, item.confirms_goal) for item in items] == [("different", True)] * 2
@@ -579,14 +576,14 @@ ERROR = {"raised": "builtins.KeyError"}
 def test_the_decision_about_one_input(
     model: Json, code: Json, given: Json, expected: str, confirms: bool
 ) -> None:
-    source = replace(Input("file", HASH, HASH, goal="a goal"), **given)
+    source = replace(Input("file", "f", HASH, HASH, goal="a goal"), **given)
     item = judge(source, (), Runs(model, code), Identity(HASH, HASH))
     assert (item.outcome, item.confirms_goal) == (expected, confirms)
 
 
 def items(*found: str) -> tuple[Item, ...]:
     """Make items. `confirmed` is a difference that confirms its goal."""
-    given = Input("file", HASH, HASH, goal="a goal")
+    given = Input("file", "f", HASH, HASH, goal="a goal")
     return tuple(
         Item(given, Outcome.DIFFERENT, confirms_goal=True)
         if name == "confirmed"
@@ -629,7 +626,7 @@ def test_no_inputs_are_not_a_success() -> None:
 
 def test_only_a_new_difference_is_saved(tmp_path: Path) -> None:
     folder, identity = tmp_path / "saved", Identity(HASH, HASH)
-    given = Input("file", HASH, HASH, goal="a goal")
+    given = Input("file", "f", HASH, HASH, goal="a goal")
     argument = Argument("x", "positional_or_keyword", 1)
     without_goal = replace(given, goal=None, expected=ONE)
     for source, outcome in (
@@ -650,7 +647,7 @@ def test_only_a_new_difference_is_saved(tmp_path: Path) -> None:
 
 def test_an_input_without_a_known_model() -> None:
     """Two unknown hashes are not equal hashes."""
-    given = Input("file", None, None, [NUMBER])
+    given = Input("file", "f", None, None, (X_IS_1,))
     item = module.prepare(given, Identity(None, None, (X,)))
     assert isinstance(item, Item)
     assert item.outcome is Outcome.STALE
@@ -687,6 +684,9 @@ def saved_input(**changes: Any) -> Json:
         {"specification": "O" * 64},
         {"arguments": {}},
         {"arguments": [{"name": "x"}]},
+        {"arguments": [{**NUMBER, "value": 1}]},
+        {"arguments": [{**NUMBER, "value": "01"}]},
+        {"arguments": [{**NUMBER, "value": "__import__('os').abort()"}]},
         {"arguments": ...},
         {"expected": ERROR},
         {"expected": NONE},
@@ -702,11 +702,11 @@ def saved_input(**changes: Any) -> Json:
 def test_a_saved_input_that_is_not_valid(tmp_path: Path, changes: Json) -> None:
     file = tmp_path / "a.json"
     file.write_text(json.dumps(saved_input()))
-    assert len(read_inputs(file, "f").inputs) == 1
+    assert len(read(file).inputs) == 1
     SAVED.validate(saved_input())
     file.write_text(json.dumps(saved_input(**changes)))
     with pytest.raises(InputError, match=re.escape(str(file))):
-        read_inputs(file, "f")
+        read(file)
 
 
 @pytest.mark.parametrize(
@@ -718,7 +718,7 @@ def test_a_file_that_is_not_a_json_object(tmp_path: Path, text: str) -> None:
     file = tmp_path / "a.json"
     file.write_text(text, encoding="latin-1")
     with pytest.raises(InputError):
-        read_inputs(file, "f")
+        read(file)
 
 
 def test_a_file_with_two_answers(tmp_path: Path) -> None:
@@ -726,7 +726,7 @@ def test_a_file_with_two_answers(tmp_path: Path) -> None:
     file = tmp_path / "a.json"
     file.write_text(json.dumps(saved_input()).replace('"case"', '"case": "g", "case"'))
     with pytest.raises(InputError, match="a name appears two times"):
-        read_inputs(file, "f")
+        read(file)
 
 
 def test_a_very_large_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -734,7 +734,7 @@ def test_a_very_large_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     file.write_text(json.dumps(saved_input()))
     monkeypatch.setattr(inputs, "LARGEST", file.stat().st_size - 1)
     with pytest.raises(InputError, match="too large"):
-        read_inputs(file, "f")
+        read(file)
 
 
 def test_a_folder(tmp_path: Path) -> None:
@@ -748,34 +748,33 @@ def test_a_folder(tmp_path: Path) -> None:
     for name, content in files.items():
         (tmp_path / f"{name}.json").write_text(json.dumps(content))
     (tmp_path / "README.md").write_text("Reviewed inputs")
-    found = read_inputs(tmp_path, "f")
-    assert ([Path(item.file).stem for item in found.inputs], found.others) == (["a", "c", "b"], 1)
+    found = read(tmp_path, "f", "another")
+    names = [[Path(item.file).stem for item in items] for items in (found.inputs, found.others)]
+    assert names == [["a", "c", "b"], ["d"]]
     (tmp_path / "e.json").write_text(json.dumps(saved_input(expected=TWO)))
     with pytest.raises(InputError, match=r"e\.json: the same input as in .*a\.json"):
-        read_inputs(tmp_path, "f")
+        read(tmp_path, "f", "another")
 
 
 @pytest.mark.parametrize(
     "arguments",
     [
-        [],
-        [NUMBER, NUMBER],
-        [{**NUMBER, "value": 1}],
-        [{**NUMBER, "value": "01"}],
-        [{**NUMBER, "value": "__import__('os').abort()"}],
-        [{**NUMBER, "type": "bool", "value": True}],
-        [{**NUMBER, "name": "y"}],
-        [{**NUMBER, "value": "-1"}],  # outside of the limits
+        (),
+        (X_IS_1, X_IS_1),
+        (replace(X_IS_1, value=True),),
+        (replace(X_IS_1, name="y"),),
+        (replace(X_IS_1, kind="keyword_only"),),
+        (replace(X_IS_1, value=-1),),  # outside of the limits
     ],
     ids=str,
 )
 def test_arguments_that_the_model_does_not_allow(
-    monkeypatch: pytest.MonkeyPatch, arguments: list[Json]
+    monkeypatch: pytest.MonkeyPatch, arguments: tuple[Argument, ...]
 ) -> None:
     monkeypatch.setattr(module, "run_trial", lambda *_, **__: pytest.fail("a function runs"))
     identity = Identity(HASH, HASH, (replace(X, limits=(("ge", 0),)),))
     tree = Tree(Path(), Path(), frozenset(), (), Path())
-    given = Input("file", HASH, HASH, arguments)
+    given = Input("file", "f", HASH, HASH, arguments)
     [item] = replay(tree, Case("a:f", "b:f"), identity, [given])
     assert item.outcome is Outcome.FAILED
     assert "the arguments are not valid" in (item.reason or "")
@@ -786,6 +785,7 @@ def report(goals: list[Json], **subject: Any) -> Json:
     proof = {"summary": "FAILED", "reason": None, "goal_count": len(goals), "goals": goals}
     methods: Json = {"prove": proof | {"not_compared": []}}
     found = {
+        "project": ".",
         "kind": "case",
         "name": "f",
         "references": {"code": "a:f", "model": "b:f", "rules": None},
@@ -797,7 +797,7 @@ def report(goals: list[Json], **subject: Any) -> Json:
         "schema_version": 1,
         "scope": "local",
         "complete": True,
-        "run": {"options": {"accept_model_changes": False, "base": None, "replay": None}},
+        "run": RUN,
         "subjects": [found | subject],
         "comparison": None,
         "issues": [],
@@ -837,15 +837,15 @@ def test_a_failed_goal_without_an_input_stays_in_the_list(
 ) -> None:
     file = tmp_path / "report.json"
     file.write_text(json.dumps(report([GOAL, GOAL | PROVED, GOAL | change, GOAL | CONFLICT])))
-    first, second, third = read_inputs(file, "f").inputs
-    assert (first.arguments, first.problem) == (third.arguments, None) == ([NUMBER], None)
-    assert second.arguments is None
+    first, second, third = read(file).inputs
+    assert (first.arguments, first.problem) == (third.arguments, None) == ((X_IS_1,), None)
+    assert second.arguments == ((X_IS_1,) if reason == "not about the results" else None)
     assert reason in (second.problem or "")
 
 
 def test_an_old_report_has_no_inputs() -> None:
     folder = Path(__file__).parent / "old_reports"
-    found = read_inputs(folder / "failed.json", "billing").inputs
+    found = read(folder / "failed.json", "billing").inputs
     assert [(item.arguments, item.specification) for item in found] == [(None, None)]
     assert "does not name the model" in (found[0].problem or "")
 
@@ -883,7 +883,7 @@ def test_a_report_that_is_not_valid(tmp_path: Path) -> None:
     ):
         file.write_text(json.dumps(content))
         with pytest.raises(InputError):
-            read_inputs(file, "f")
+            read(file)
 
 
 def test_the_name_of_a_saved_file(tmp_path: Path) -> None:
@@ -892,10 +892,10 @@ def test_the_name_of_a_saved_file(tmp_path: Path) -> None:
     file = save(tmp_path / "saved", {}, name, HASH, [NUMBER], ONE, {"program": None})
     assert file.parent == tmp_path / "saved"
     assert re.fullmatch(r"______x_y-[0-9a-f]{16}\.json", file.name)
-    assert read_inputs(tmp_path / "saved", name).inputs[0].expected == ONE
+    assert read(tmp_path / "saved", name).inputs[0].expected == ONE
     reviewed = file.read_text().replace('"program": null', '"program": null, "commit": "1"')
     file.write_text(reviewed)
-    known = read_inputs(tmp_path / "saved", name).saved
+    known = read(tmp_path / "saved", name).saved
     assert save(tmp_path / "saved", known, name, HASH, [NUMBER], ONE, {"program": None}) == file
     assert file.read_text() == reviewed, "a person can add something to the file"
     keys = {key_of(name, HASH, [NUMBER]), key_of("a", HASH, [NUMBER]), key_of(name, HASH, [])}
@@ -962,6 +962,10 @@ def test_an_outcome_that_is_not_valid(data: Any) -> None:
         check_outcome(data)
 
 
+def every(_: type) -> bool:
+    return True
+
+
 def test_values_with_exact_types(make_module: Callable[[str], Any]) -> None:
     found = make_module(
         RECORD
@@ -969,11 +973,12 @@ def test_values_with_exact_types(make_module: Callable[[str], Any]) -> None:
         "\n\nclass Other(Bill): pass\nclass Number(int): pass\n"
         "class Text(str): pass\n"
     )
+
     bill = found.Bill(1, 2)
     values = [1, True, "1", "", None, 1.0, found.Number(1), found.Text("1"), bill]
     values += [found.Other(1, 2)]
     values += [found.Bill(True, 2), found.Bill(None, 2), found.Paid(bill, "x")]
-    outcomes = [check_outcome(json.loads(json.dumps(returned(value)))) for value in values]
+    outcomes = [check_outcome(json.loads(json.dumps(returned(value, every)))) for value in values]
     for i, first in enumerate(outcomes):
         assert [is_different(first, second) for second in outcomes] == [
             i != j for j in range(len(outcomes))
@@ -981,7 +986,7 @@ def test_values_with_exact_types(make_module: Callable[[str], Any]) -> None:
     is_known = [is_comparable(outcome) for outcome in outcomes]
     assert is_known == [True] * 4 + [False] * 4 + [True, False, True, False, True]
     assert shown(outcomes[-1]) == "returns Paid(bill=Bill(price=1, tax=2), by='x')"
-    paid = [returned(found.Paid(each, "x")) for each in (bill, found.Bill(1, 3))]
+    paid = [returned(found.Paid(each, "x"), every) for each in (bill, found.Bill(1, 3))]
     paths: list[tuple[str, ...]] = [(), ("bill",), ("bill", "tax"), ("bill", "price"), ("by",)]
     found_in = [is_different(paid[0], paid[1], path) for path in paths]
     assert found_in == [True, True, True, False, False]
@@ -994,7 +999,7 @@ def test_values_with_exact_types(make_module: Callable[[str], Any]) -> None:
     deep: Any = 1
     for _ in range(50):
         deep = found.Paid(deep, "x")
-    assert not is_comparable(check_outcome(returned(deep)))
+    assert not is_comparable(check_outcome(returned(deep, every)))
 
 
 # --- The hashes ----------------------------------------------------------------------------------

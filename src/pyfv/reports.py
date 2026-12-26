@@ -1,85 +1,54 @@
 """Read a JSON report again, and accept only what py-fv can write.
 
-Nothing in a report is trusted. This builds the objects of a proof again, and calculates each part
-that py-fv calculates too. So one changed part does not agree with the others any more. A person can
-change all parts together. `check_proofs` then finds only what contradicts the present program.
+Nothing in a report is trusted. Each file must have the form of the published schema. Then this
+calculates each part again that py-fv calculates from other parts. So one changed part does not
+agree with the others any more. A person can change all parts together. `check_proofs` then finds
+only what contradicts the present program.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from types import NoneType
 from typing import Any
 
-import z3
-
+from pyfv.base import Comparison, OldModel, Summary
 from pyfv.config import Case
-from pyfv.isolation import new_state
+from pyfv.evaluation import Question, broken_goals
 from pyfv.proving import Report, Translation
-from pyfv.solve import Answer, Check, Problem, Status, combine
-from pyfv.strict_json import FormError, hash_in, part, require, texts_in
+from pyfv.schema import REPORT, check_form
+from pyfv.solve import Answer, Check, Status, combine
+from pyfv.strict_json import FormError, require
 from pyfv.witness import (
     Argument,
     Witness,
     WitnessError,
     WitnessStatus,
     arguments_in,
-    breaks,
     check_arguments,
 )
 
-FAILURES = (Status.REFUTED, Status.CONFLICT)
-WITHOUT_GOALS = ("NOT TRANSLATABLE", "NOT CHECKED")
-NOT_RUN = "NOT RUN"
-SUCCESSES = ("PROVED", "CHECKED", "SAME RESULTS")
+NOT_RUN, SKIPPED, NOT_CHECKED = "NOT RUN", "SKIPPED", "NOT CHECKED"
+WITHOUT_GOALS = ("NOT TRANSLATABLE", NOT_CHECKED)
+SUCCESSES = ("PROVED", "CHECKED")
 METHODS = {"case": "prove", "system": "tlc"}
-ACTIONS = {  # for each exit code
-    0: ("none", "run_full", "review"),
-    1: ("investigate",),
-    2: ("hold",),
-    3: ("review",),
+RESULTS = {  # the fields of a check that ran
+    *("reason", "goal_count", "goals", "not_compared"),
+    *("states", "checks_deadlock", "details", "omitted_details"),
 }
-RESULTS = {"reason", "goal_count", "goals", "not_compared"}
 
 
 @dataclass(frozen=True, slots=True)
 class Proof:
-    """The finished proof of one case."""
+    """What a report says about one case."""
 
     name: str
     case: Case
     report: Report
+    problem: str | None = None  # why there are no goals
     specification: str | None = None  # None also for a report of an older version
     program: str | None = None
 
-    @property
-    def failures(self) -> tuple[Check, ...]:
-        return tuple(check for check in self.report.checks if check.status in FAILURES)
 
-
-def proofs_in(report: dict[str, Any]) -> list[Proof]:
-    """Return each finished proof. Raise a FormError if py-fv never writes such a report."""
-    scope = part(report, "scope", str)
-    require(scope in ("local", "partial", "replay"), "scope is not valid")
-    subjects = part(report, "subjects", list)
-    names = [(part(item, "kind", str), part(item, "name", str)) for item in subjects]
-    require(len({*names}) == len(names), "a case or a system appears two times")
-    found, summaries = list[Proof](), list[str]()
-    for (kind, name), subject in zip(names, subjects, strict=True):
-        require(kind in METHODS, f"{name}: kind is not valid")
-        require(texts_in(subject, "required") == (METHODS[kind],), f"{name}: required is not valid")
-        methods = part(subject, "methods", dict)
-        required = part(methods, METHODS[kind], dict)
-        summary = part(required, "summary", str)
-        require(("replay" in methods) <= (scope == "replay"), f"{name}: scope is not replay")
-        if scope == "replay":  # it never contains a proof
-            require(kind == "case" and summary == NOT_RUN, f"{name}: a replay is not a proof")
-            summary = part(methods["replay"], "summary", str) if "replay" in methods else NOT_RUN
-        elif kind == "case" and summary != NOT_RUN:
-            found.append(proof_in(name, subject, required))
-        if required["summary"] == NOT_RUN:
-            require(RESULTS.isdisjoint(required), f"{name}: it has results, but it did not run")
-        summaries.append(summary)
-    check_end(report, summaries)
-    return found
+# --- What a run gives ------------------------------------------------------------------------
 
 
 def exit_code_of(results: list[bool], *, is_complete: bool, needs_approval: bool) -> int:
@@ -93,93 +62,204 @@ def exit_code_of(results: list[bool], *, is_complete: bool, needs_approval: bool
     return 0 if results else 2
 
 
-def check_end(report: dict[str, Any], summaries: list[str]) -> None:
+def next_action_of(exit_code: int, *, needs_approval: bool, is_partial: bool) -> str:
+    """Suggest a step. This is never a permission to merge.
+
+    `needs_approval` does not depend on an option that accepts the changes.
+    """
+    if exit_code in (1, 2):
+        return "hold" if exit_code == 2 else "investigate"
+    if needs_approval:
+        return "review"
+    return "run_full" if is_partial else "none"
+
+
+# --- A complete report -----------------------------------------------------------------------
+
+
+def proofs_in(report: dict[str, Any]) -> list[Proof]:
+    """Return the proof of each case. Raise a FormError if py-fv never writes such a report."""
+    check_form(report, REPORT)
+    run, scope = report["run"], report["scope"]
+    options = run["options"]
+    is_old = "replay" not in options  # from a version before `--replay`
+    require(is_old == ("save" not in options), "run.options is not complete")
+    is_replay = scope == "replay" or options.get("replay") is not None
+    require(not is_replay, "it is the report of a replay. Use the report of the proof")
+    require(options.get("save") is None, "the option --save needs --replay")
+    names = [(subject["kind"], subject["name"]) for subject in report["subjects"]]
+    require(len({*names}) == len(names), "a case or a system appears two times")
+    proofs, summaries = list[Proof](), list[str]()
+    for (kind, name), subject in zip(names, report["subjects"], strict=True):
+        only = options["only"]
+        require(only in (None, name), f"{name}: the run was only about {only}")
+        require(subject["project"] == run["project"], f"{name}: it belongs to another project")
+        require("replay" not in subject["methods"], f"{name}: only a replay has such a result")
+        has_hashes = kind == "case" and not is_old
+        require(("fingerprints" in subject) == has_hashes, f"{name}: fingerprints is not correct")
+        result = subject["methods"][METHODS[kind]]
+        summaries.append(result["summary"])
+        if result["summary"] in (NOT_RUN, SKIPPED):
+            require(RESULTS.isdisjoint(result), f"{name}: it has results, but it did not run")
+            hashes = subject.get("fingerprints", {})
+            require(not any(hashes.values()), f"{name}: it has hashes, but it did not run")
+        elif kind == "system":
+            check_system(name, result)
+        if kind == "case":
+            proofs.append(proof_in(name, subject, result, is_old=is_old))
+        is_skipped = kind == "system" and not options["tla"]  # only a system can be skipped
+        require((summaries[-1] == SKIPPED) == is_skipped, f"{name}: the summary is not correct")
+    check_issues(report, names, summaries)
+    check_end(report, summaries, is_old=is_old)
+    return proofs
+
+
+def check_system(name: str, result: dict[str, Any]) -> None:
+    is_ok = result["summary"] == "CHECKED"
+    found = {result["states"] is not None, result["checks_deadlock"] is not None}
+    require(found == {is_ok}, f"{name}: only a complete search has states")
+
+
+def check_issues(
+    report: dict[str, Any], names: Sequence[tuple[str, str]], summaries: Sequence[str]
+) -> None:
+    """Compare each reason for the exit code 2 with the results that it names."""
+    found = [
+        (issue["code"], [(item["kind"], item["name"]) for item in issue["subjects"]])
+        for issue in report["issues"]
+    ]
+    for code, items in found:
+        require({*items} <= {*names}, f"the issue {code} names a case or a system without a result")
+    results = zip(names, summaries, strict=True)
+    trivial = [name for name, summary in results if summary == NOT_CHECKED]
+    named = [items for code, items in found if code == "not_independent"]
+    is_correct = named == ([trivial] if trivial else [])
+    require(is_correct, f"the issues do not agree with the summary {NOT_CHECKED}")
+
+
+def check_end(report: dict[str, Any], summaries: Sequence[str], *, is_old: bool) -> None:
     """Compare the end of the report with the results of all cases and systems."""
-    is_complete, issues = part(report, "complete", bool), part(report, "issues", list)
-    options = part(part(report, "run", dict), "options", dict)
-    require(not (is_complete and NOT_RUN in summaries), "complete is not correct")
-    is_replay = options.get("replay") is not None  # an older version does not have this option
-    require(is_replay == (report["scope"] == "replay"), "scope does not belong to the options")
-    comparison = part(report, "comparison", dict, NoneType)
-    has_base = part(options, "base", str, NoneType) is not None
+    options, comparison, issues = report["run"]["options"], report["comparison"], report["issues"]
+    has_base = options["base"] is not None
     require(has_base == (comparison is not None), "the comparison does not belong to the options")
-    needs_approval = has_base and part(comparison, "needs_approval", bool, NoneType) is True
+    if comparison is not None:
+        check_comparison(comparison, is_old=is_old)
+    is_compared = not has_base or comparison["status"] != "unavailable"
+    # Without a subject, only the run itself knows if it read the registration.
+    is_complete = NOT_RUN not in summaries and is_compared and bool(summaries or report["complete"])
+    require(report["complete"] == is_complete, "complete is not correct")
+    is_partial = report["scope"] == "partial"
+    if summaries and (options["only"] is None or SKIPPED in summaries):
+        require(is_partial == (SKIPPED in summaries), "scope is not correct")
+    needs_approval = has_base and comparison["needs_approval"] is True
     expected = exit_code_of(
-        [summary in SUCCESSES for summary in summaries if summary not in (NOT_RUN, "SKIPPED")],
+        [summary in SUCCESSES for summary in summaries if summary not in (NOT_RUN, SKIPPED)],
         is_complete=is_complete and not issues,
-        needs_approval=needs_approval and not part(options, "accept_model_changes", bool),
+        needs_approval=needs_approval and not options["accept_model_changes"],
     )
-    require(part(report, "exit_code", int) == expected, f"exit_code must be {expected}")
-    require(part(report, "next_action", str) in ACTIONS[expected], "next_action is not possible")
+    require(report["exit_code"] == expected, f"exit_code must be {expected}")
+    require((expected == 2) == bool(issues), "the issues do not agree with the exit code")
+    action = next_action_of(
+        expected, needs_approval=needs_approval, is_partial=is_partial or not has_base
+    )
+    require(report["next_action"] == action, f"next_action must be {action}")
+
+
+def check_comparison(comparison: dict[str, Any], *, is_old: bool) -> None:
+    items = [comparison_in(item, is_old=is_old) for item in comparison["items"]]
+    status, needs_approval = comparison["status"], None
+    if status != "unavailable":
+        is_same = all(item.summary.is_unchanged for item in items)
+        require((status == "unchanged") == is_same, "comparison.status is not correct")
+        needs_approval = any(item.needs_approval for item in items)
+    has_result = needs_approval is not None
+    require(has_result or not items, "comparison.items is not correct")
+    require(has_result == (comparison["commit"] is not None), "comparison.commit is not correct")
+    is_correct = comparison["needs_approval"] is needs_approval
+    require(is_correct, "comparison.needs_approval is not correct")
+
+
+def comparison_in(item: dict[str, Any], *, is_old: bool) -> Comparison:
+    name, old, old_model = item["name"], item["old_model"], None
+    if old is not None:
+        proof = old["prove"]
+        report = None if proof is None else report_in(name, proof, is_old=is_old)
+        old_model = OldModel(old["message"], tuple(old["old_files"]), report)
+        # An older report does not say which goals are about the results.
+        require(is_old or old["agrees"] is old_model.agrees, f"{name}: agrees is not correct")
+    summary = Summary(item["summary"])
+    found = Comparison(name, summary, (), item["needs_approval"], old_model)
+    require(item["kind"] == found.kind, f"{name}: kind is not correct")
+    return found
 
 
 # --- One proof -------------------------------------------------------------------------------
 
 
-def proof_in(name: str, subject: dict[str, Any], proof: dict[str, Any]) -> Proof:
-    summary, reason = proof["summary"], part(proof, "reason", str, NoneType)
-    is_old = "fingerprints" not in subject  # from a version before `--replay`
-    checks = tuple(check_in(goal, is_old=is_old) for goal in part(proof, "goals", list))
-    shared = texts_in(proof, "not_compared")
-    is_count = part(proof, "goal_count", int) == len(checks)
-    require(is_count, f"{name}: goal_count is not the number of goals")
-    report = Report(checks, shared=shared)
-    if reason is None:
-        is_correct = bool(checks) and summary == report.verdict
-    else:
-        is_correct = not checks and summary in WITHOUT_GOALS
-    require(is_correct, f"{name}: the goals do not give the summary {summary}")
-    used = part(subject, "references", dict)
-    rules = part(used, "rules", str, NoneType)
-    case = Case(part(used, "code", str), part(used, "model", str), rules)
+def proof_in(name: str, subject: dict[str, Any], result: dict[str, Any], *, is_old: bool) -> Proof:
+    used = subject["references"]
+    case = Case(used["code"], used["model"], used["rules"])
+    if result["summary"] == NOT_RUN:
+        return Proof(name, case, Report(()), "the proof did not run")
+    report = report_in(name, result, is_old=is_old)
+    problem = None if report.checks else f"the proof has no goals: {result['reason']}"
     if is_old:
-        return Proof(name, case, report)
-    hashes = part(subject, "fingerprints", dict)
-    specification, program = hash_in(hashes, "specification"), hash_in(hashes, "program")
-    has_program = specification is not None and summary != "NOT TRANSLATABLE"
+        return Proof(name, case, report, problem)
+    hashes = subject["fingerprints"]
+    specification, program = hashes["specification"], hashes["program"]
+    has_program = specification is not None and result["summary"] != "NOT TRANSLATABLE"
     require((program is not None) == has_program, f"{name}: the fingerprints are not complete")
-    return Proof(name, case, report, specification, program)
+    return Proof(name, case, report, problem, specification, program)
 
 
-def check_in(goal: Any, *, is_old: bool) -> Check:
-    name = part(goal, "name", str)
+def report_in(name: str, proof: dict[str, Any], *, is_old: bool) -> Report:
+    summary, reason = proof["summary"], proof["reason"]
+    checks = tuple(check_in(goal, is_old=is_old) for goal in proof["goals"])
+    is_count = proof["goal_count"] == len(checks)
+    require(is_count, f"{name}: goal_count is not the number of goals")
+    report = Report(checks, shared=tuple(proof["not_compared"]))
+    if summary in WITHOUT_GOALS:
+        is_correct = not checks and reason not in (None, report.reason)
+    else:
+        is_correct = (summary, reason) == (report.verdict, report.reason)
+    require(is_correct, f"{name}: the goals do not give the summary {summary} with this reason")
+    return report
+
+
+def check_in(goal: dict[str, Any], *, is_old: bool) -> Check:
     try:
-        where = part(goal, "where", str, NoneType) or ""
-        is_inside_loop = part(goal, "is_inside_loop", bool)
-        answers = answers_in(part(goal, "answers", dict))
-        status = part(goal, "status", str)
-        combined = combine(answers["z3"], answers["cvc5"])
-        require(status == combined, f"the answers do not give the status {status}")
-        example = part(goal, "display_values", dict)
-        require(all(type(text) is str for text in example.values()), "display_values is not valid")
+        answers = {solver: Answer(text) for solver, text in goal["answers"].items()}
+        require(answers.keys() == {"z3", "cvc5"}, "answers must have exactly z3 and cvc5")
+        status, example = combine(answers["z3"], answers["cvc5"]), goal["display_values"]
+        require(goal["status"] == status, f"the answers do not give the status {goal['status']}")
         has_values = answers["z3"] is Answer.REFUTED
         require(has_values or not example, "only z3 gives values, and it did not refute the goal")
-        known = (name, where, combined, answers, example, is_inside_loop)
+        is_inside_loop = goal["is_inside_loop"]
+        known = (goal["name"], goal["where"] or "", status, answers, example, is_inside_loop)
+        require(is_old == ("result_path" not in goal), "result_path is missing or not correct")
         if is_old:
             return Check(*known)
-        path = None if part(goal, "result_path", list, NoneType) is None else goal["result_path"]
-        is_result = part(goal, "is_result", bool)
+        require({"is_result", "witness"} <= goal.keys(), "is_result or witness is missing")
+        is_result, path = goal["is_result"], goal["result_path"]
         require(is_result == (path is not None), "is_result and result_path do not agree")
-        fields = texts_in(goal, "result_path") if is_result else ()
-        witness = witness_in(part(goal, "witness", dict, NoneType))
+        witness = witness_in(goal["witness"])
         require(is_possible(witness, answers, is_inside_loop), "the witness is not possible")
-        return Check(*known, is_result, witness, fields)
+        for argument in witness.arguments if witness else ():  # z3 can leave out a value
+            text = str(argument.value)
+            is_same = example.get(argument.name, text) == text
+            require(
+                is_same, f"display_values and the witness have different values of {argument.name}"
+            )
+        return Check(*known, is_result, witness, tuple(path or ()))
     except ValueError as error:
-        raise FormError(f"{name}: {error}") from error
-
-
-def answers_in(data: dict[str, Any]) -> dict[str, Answer]:
-    require(data.keys() == {"z3", "cvc5"}, "answers must have exactly z3 and cvc5")
-    return {solver: Answer(text) for solver, text in data.items()}
+        raise FormError(f"{goal['name']}: {error}") from error
 
 
 def witness_in(data: dict[str, Any] | None) -> Witness | None:
     if data is None:
         return None
-    status = WitnessStatus(part(data, "status", str))
-    reason = part(data, "reason", str, NoneType)
-    arguments = arguments_in(part(data, "arguments", list))
-    is_candidate = status is WitnessStatus.CANDIDATE
+    status, reason = WitnessStatus(data["status"]), data["reason"]
+    arguments, is_candidate = arguments_in(data["arguments"]), status is WitnessStatus.CANDIDATE
     require(is_candidate == (reason is None), "the witness and its reason do not agree")
     require(is_candidate or not arguments, "only a candidate has arguments")
     return Witness(status, reason, arguments)
@@ -201,14 +281,22 @@ def is_possible(witness: Witness | None, answers: dict[str, Answer], is_inside_l
 # --- The present program ---------------------------------------------------------------------
 
 
-def check_proofs(proofs: dict[str, Proof], case: Case, translation: Translation) -> None:
+def check_proofs(
+    proofs: dict[str, Proof],
+    inputs: dict[tuple[Argument, ...], str],
+    case: Case,
+    translation: Translation,
+) -> None:
     """Compare proofs of the present program with its goals. Raise a FormError for a contradiction.
 
-    `proofs` has the file of each proof. An input must break its own goal, and it must not break a
-    proved one. This puts exact values into the goals. So it is a calculation, and nothing searches.
+    `proofs` has the file of each proof. `inputs` has each known input for the present model, also
+    from another program, and its file. The input of a goal must break this goal. No input can break
+    a proved goal. This puts exact values into the goals. So it is a calculation, not a search.
     """
     problems, parameters = translation.problems, translation.parameters or ()
     goals = [(p.name, p.is_inside_loop, p.is_result, p.path) for p in problems]
+    candidates = list[tuple[str, Question]]()
+    proved = dict[int, str]()
     for file, proof in proofs.items():
         checks = proof.report.checks
         found = [(c.name, c.is_inside_loop, c.is_result, c.path) for c in checks]
@@ -216,32 +304,22 @@ def check_proofs(proofs: dict[str, Proof], case: Case, translation: Translation)
         reason = "its goals are not the goals of this program. Write a new report with this py-fv"
         require(is_same, f"{file}: {reason}")
         require(proof.case == case, f"{file}: it names other functions for the same program")
-    known = [
-        (number, file, check)
-        for file, proof in proofs.items()
-        for number, check in enumerate(proof.report.checks)
-    ]
-    claims = {number: claims_of(problems[number]) for number, _, _ in known}
-    inputs = dict[tuple[Argument, ...], str]()
-    for number, file, check in known:
-        if check.witness and check.witness.status is WitnessStatus.CANDIDATE:
-            place, arguments = f"{file}: {check.name}", check.witness.arguments
-            try:
-                check_arguments(arguments, parameters)
-            except WitnessError as error:
-                raise FormError(f"{place}: {error}") from error
-            is_correct = breaks(claims[number], arguments, parameters)
-            require(is_correct, f"{place}: the goal does not fail for its input")
-            inputs.setdefault(arguments, file)
-    proved = {number: file for number, file, check in known if check.status is Status.PROVED}
-    for number, file in proved.items():
-        for arguments, other in inputs.items():
-            if breaks(claims[number], arguments, parameters):
-                reason = f"it is proved, but it fails for an input in {other}"
-                raise FormError(f"{file}: {problems[number].name}: {reason}")
-
-
-def claims_of(problem: Problem) -> Any:
-    solver = z3.Solver(ctx=new_state())
-    solver.from_string(problem.text)
-    return solver.assertions()
+        for number, check in enumerate(checks):
+            if check.witness and check.witness.status is WitnessStatus.CANDIDATE:
+                try:
+                    arguments = check_arguments(check.witness.arguments, parameters)
+                except WitnessError as error:
+                    raise FormError(f"{file}: {check.name}: {error}") from error
+                candidates.append((file, (number, arguments)))
+            elif check.status is Status.PROVED:
+                proved.setdefault(number, file)
+    others = [(number, arguments) for number in proved for arguments in inputs]
+    broken = broken_goals(problems, parameters, [*(q for _, q in candidates), *others])
+    for file, question in candidates:
+        name = problems[question[0]].name
+        require(question in broken, f"{file}: {name}: the goal does not fail for its input")
+    for question in others:
+        number, arguments = question
+        reason = f"it is proved, but it fails for an input in {inputs[arguments]}"
+        is_correct = question not in broken
+        require(is_correct, f"{proved[number]}: {problems[number].name}: {reason}")

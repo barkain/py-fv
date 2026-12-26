@@ -10,7 +10,7 @@ The option changes only the standard output. The checks, the exit code and the m
 
 The standard output contains exactly one JSON object. The output of the project goes to the standard error.
 
-[`report.schema.json`](report.schema.json) describes each field. These examples are real output of the [billing example](../examples/README.md):
+[`report.schema.json`](../src/pyfv/report.schema.json) describes each field. These examples are real output of the [billing example](../examples/README.md):
 
 | Example | Situation | Exit code |
 | --- | --- | --- |
@@ -38,7 +38,7 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 | Question | Answer in the report |
 | --- | --- |
 | Is the code proved? | `methods.prove.summary` is `PROVED`. |
-| Which goal failed? | The entries of `methods.prove.goals` with a `status` other than `proved`. The text form shows equal failures only one time, but this list contains all of them. |
+| Which goal failed? | The entries of `methods.prove.goals` with a `status` other than `proved`. The text form shows equal failures only one time, but this list contains all of them. If the list is empty, `reason` says why. |
 | For which input did the goal fail? | `witness` of this goal. See [The witness of a failed goal](#the-witness-of-a-failed-goal). |
 | Did TLC check the system? | `methods.tlc.summary` is `CHECKED`. `SKIPPED` means that `--tla` is missing. |
 | Did a check not run? | The summary is `NOT RUN`. |
@@ -92,11 +92,11 @@ With [`--replay`](REPLAY.md), `methods.replay` contains the result, and `methods
 | Field | Content |
 | --- | --- |
 | `summary` | `SAME RESULTS`, `DIFFERENT RESULTS` or `NO CONCLUSION`. One difference is enough for `DIFFERENT RESULTS`. So look at each input. |
-| `inputs` | One entry for each failed goal of a report, or for each saved input. `outcome` is one of the [results](REPLAY.md#the-result-for-each-input). `model` and `code` contain what the functions did. |
+| `inputs` | One entry for each goal of a report that is not proved, and for each saved input. If the proof failed without any goal, there is one entry without a `goal`. `outcome` is one of the [results](REPLAY.md#the-result-for-each-input). `model` and `code` contain what the functions did. |
 | `inputs[].confirms_goal` | `true` if this input shows the failure of exactly this goal, for exactly the program of the report. |
-| `confirmation` | The fact `replay` for the [strict rules](GATE.md). It is `confirmed` only if `confirms_goal` is `true` for each entry. |
-| `reports` | Each JSON report that gave an input, with its SHA-256 hash. The confirmation is only about these files. A report without a failed goal of the case is not in the list. |
-| `inputs_of_other_cases` | The number of inputs that belong to other cases: saved inputs, and failed goals of a report. |
+| `confirmation` | The fact `replay` for the [strict rules](GATE.md). It is `confirmed` only if `confirms_goal` is `true` for each entry. It says nothing about the end of the run. So also look at `exit_code` and `issues`. |
+| `reports` | Each JSON report that gave an input, with its SHA-256 hash. The confirmation is only about these files. A report that says that the case is proved is not in the list. |
+| `inputs_of_other_cases` | The number of entries that belong to other cases. This run did not use them. |
 
 A confirmation belongs only to the program with the same `fingerprints.program`. After each change of the code, the proof must run again. A confirmation also belongs only to the reports in `reports`. The replay guide lists [what a program must check](REPLAY.md#use-a-confirmation-in-another-program) before it uses a confirmation.
 
@@ -109,12 +109,12 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 | `project_not_found` | The folder of the project does not exist. |
 | `invalid_registration` | `pyproject.toml` contains an error. |
 | `no_match` | No case or system has the name after `--only`, or nothing is registered. |
-| `program_error` | Python cannot import the project, or the project stops its process, also after the answer. With `--replay`, the import can also need too much time. |
+| `program_error` | Python cannot import the project, or the project stops its process, also after the answer. Or the answer is not complete. With `--replay`, the import can also need too much time. |
 | `not_independent` | The code and the model of a case use each other. |
 | `tool_error` | TLC cannot run, for example because Java is missing. |
 | `base_unavailable` | The comparison with `--base` is not possible. |
 | `nothing_checked` | No selected case or system was checked. Or the path after `--replay` has no input for the case. |
-| `invalid_input` | A file after `--replay` does not exist or is not valid. Or a report contradicts the present program: it has other goals, or an input does not break its goal. |
+| `invalid_input` | A file after `--replay` does not exist or is not valid. Or a report contradicts the present program: it has other goals, an input does not break its goal, or an input breaks a proved goal. |
 | `incomplete_replay` | At least one input is `stale` or `failed`. |
 | `not_saved` | The path after `--save` is not a folder, or py-fv cannot read or write it. Or the folder has another result for the same input. |
 | `replay_unavailable` | `--replay` does not work on Windows. |

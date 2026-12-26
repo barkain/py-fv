@@ -16,7 +16,7 @@ from pyfv.config import Case, System
 from pyfv.outcome import shown
 from pyfv.proving import Report
 from pyfv.replay import Outcome, Replay
-from pyfv.reports import exit_code_of
+from pyfv.reports import exit_code_of, next_action_of
 from pyfv.tla import TOOLS_VERSION, Result
 from pyfv.witness import Witness, arguments_as_data, as_data
 from pyfv.worker import Identity
@@ -100,23 +100,22 @@ class Run:
 
     @property
     def exit_code(self) -> int:
-        needs_approval = self.compared is not None and self.compared.needs_approval
         return exit_code_of(
             [subject.result.ok for subject in self.subjects if subject.result],
             is_complete=self.is_complete and not self.issues,
-            needs_approval=needs_approval and not self.options.accepts_changes,
+            needs_approval=self.needs_approval and not self.options.accepts_changes,
         )
 
     @property
+    def needs_approval(self) -> bool:
+        return self.compared is not None and self.compared.needs_approval
+
+    @property
     def next_action(self) -> str:
-        """Suggest a step. This is never a permission to merge."""
-        if self.exit_code == 2:
-            return "hold"
-        if self.exit_code == 1:
-            return "investigate"
-        if self.compared and self.compared.needs_approval:  # also if an option accepts it
-            return "review"
-        return "run_full" if self.is_partial or self.compared is None else "none"
+        is_partial = self.is_partial or self.compared is None
+        return next_action_of(
+            self.exit_code, needs_approval=self.needs_approval, is_partial=is_partial
+        )
 
 
 # --- Text ------------------------------------------------------------------------------------

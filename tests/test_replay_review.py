@@ -19,6 +19,7 @@ from projects import (
     failed_report,
     outcomes,
     pyfv,
+    read,
     replayed,
     report_of,
     write_case,
@@ -26,6 +27,7 @@ from projects import (
 from test_replay import CODE, MODEL, NUMBER, ONE, run_code
 
 from pyfv import checker, inputs
+from pyfv.config import Case
 from pyfv.isolation import Untranslatable
 from pyfv.replay import Replay
 from pyfv.strict_json import decode, encode
@@ -162,7 +164,7 @@ def test_a_field_that_does_not_exist(
     price, tax = report["subjects"][0]["methods"]["prove"]["goals"]
     assert (price["result_path"], tax["result_path"]) == (["bill", "price"], ["bill", "tax"])
     assert price["witness"] != tax["witness"]
-    tax |= {"witness": price["witness"], "result_path": path}
+    tax |= {name: price[name] for name in ("witness", "display_values")} | {"result_path": path}
     if not is_same_program:
         report["subjects"][0]["fingerprints"]["program"] = "f" * 64
     (tmp_path / "report.json").write_text(json.dumps(report))
@@ -374,7 +376,7 @@ def test_a_folder_that_nobody_can_read(tmp_path: Path, monkeypatch: pytest.Monke
 
     monkeypatch.setattr(os, "scandir", without_permission)
     with pytest.raises(inputs.InputError, match=r"part.*Permission denied|Permission denied.*part"):
-        inputs.read_inputs(tmp_path / "saved", "f")
+        read(tmp_path / "saved")
 
 
 @pytest.mark.parametrize(("only", "code"), [("saved", "invalid_input"), ("new", "not_saved")])
@@ -385,10 +387,10 @@ def test_a_path_that_nobody_can_read(
     only: str,
     code: str,
 ) -> None:
-    def read_inputs(place: Path, case: str) -> inputs.Found:
+    def read_inputs(place: Path, name: str, cases: dict[str, Case]) -> inputs.Found:
         if place.name == only:
             raise PermissionError(13, "Permission denied", str(place))
-        return inputs.read_inputs(place, case)
+        return inputs.read_inputs(place, name, cases)
 
     project = write_case(tmp_path / "project", CODE.format("x"), MODEL)
     save(project, 1, ONE)

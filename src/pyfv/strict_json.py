@@ -1,14 +1,15 @@
-"""Read JSON without a loss.
+"""Read JSON without a loss, and make objects from it.
 
 The reader of Python accepts two equal names in one object, and it forgets the first one. It also
 makes one character from two escaped surrogates. So two different texts could become equal.
 """
 
 import json
-import re
-from typing import Any
-
-HASH = re.compile(r"[0-9a-f]{64}")
+from contextlib import suppress
+from dataclasses import is_dataclass
+from functools import cache
+from types import UnionType
+from typing import Any, TypeAliasType, Union, get_args, get_origin, get_type_hints
 
 
 class FormError(ValueError):
@@ -45,20 +46,36 @@ def require(is_correct: bool, reason: str) -> None:
         raise FormError(reason)
 
 
-def part(data: Any, name: str, *kinds: type) -> Any:
-    """Return a field. Its type must be exactly one of `kinds`, because `True` is also an `int`."""
-    is_correct = type(data) is dict and name in data and type(data[name]) in kinds
-    require(is_correct, f"{name} is missing or not valid")
-    return data[name]
+@cache
+def hints_of(kind: Any) -> dict[str, Any]:
+    return get_type_hints(kind)
 
 
-def texts_in(data: Any, name: str) -> tuple[str, ...]:
-    texts = part(data, name, list)
-    require(all(type(text) is str for text in texts), f"{name} must contain texts")
-    return tuple(texts)
+def read_as(kind: Any, data: Any, place: str = "the data") -> Any:
+    """Return an object of exactly this type. This is the opposite of `asdict` and JSON.
 
-
-def hash_in(data: Any, name: str) -> str | None:
-    value: str | None = part(data, name, str, type(None))
-    require(value is None or HASH.fullmatch(value) is not None, f"{name} is not a hash")
-    return value
+    A dataclass needs each of its fields, and no other one. `kind` can also be a tuple, a dictionary
+    with texts as names, a union, `int`, `bool`, `str` and None.
+    """
+    if isinstance(kind, TypeAliasType):
+        return read_as(kind.__value__, data, place)
+    origin, parts = get_origin(kind), get_args(kind)
+    if origin in (Union, UnionType):
+        for part in parts[1:]:
+            with suppress(FormError):
+                return read_as(part, data, place)
+        return read_as(parts[0], data, place)  # the first type is the usual one
+    if type(data) is dict and is_dataclass(kind):
+        make: Any = kind
+        hints = hints_of(make)
+        names = ", ".join(sorted(hints.keys() ^ data.keys(), key=str))
+        require(not names, f"{place} has wrong or missing fields: {names}")
+        return make(**{n: read_as(tp, data[n], f"{place}.{n}") for n, tp in hints.items()})
+    if origin is dict and type(data) is dict:
+        return {name: read_as(parts[1], part, f"{place}.{name}") for name, part in data.items()}
+    if origin is tuple and type(data) is list:
+        items = [parts[0]] * len(data) if parts[-1] is Ellipsis else parts
+        require(len(items) == len(data), f"{place} must have {len(items)} parts")
+        return tuple(read_as(tp, part, place) for tp, part in zip(items, data, strict=True))
+    require(type(data) is kind, f"{place} has a wrong type")
+    return data

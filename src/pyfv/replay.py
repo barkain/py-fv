@@ -24,6 +24,7 @@ from pyfv.limits import SECONDS, run_limited
 from pyfv.outcome import (
     Data,
     OutcomeError,
+    check_classes,
     check_outcome,
     is_comparable,
     is_different,
@@ -32,7 +33,7 @@ from pyfv.outcome import (
 from pyfv.snapshot import Tree
 from pyfv.strict_json import decode
 from pyfv.trial import Trial
-from pyfv.witness import Argument, WitnessError, arguments_as_data, arguments_from
+from pyfv.witness import Argument, WitnessError, arguments_as_data, check_arguments
 from pyfv.worker import Identity, command_for
 
 LONGEST_ANSWER = 1_000_000  # bytes
@@ -135,12 +136,13 @@ def replay(
 
 def prepare(given: Input, identity: Identity) -> tuple[Argument, ...] | Item:
     """Return the exact arguments, or an item with the reason why nothing can run."""
-    if given.problem is not None:
+    is_known = given.specification in (None, identity.specification)  # a report can have no hash
+    if given.problem is not None and is_known:
         return Item(given, Outcome.NO_INPUT, given.problem)
     if given.specification is None or given.specification != identity.specification:
         return Item(given, Outcome.STALE, "the model, a rule or a type changed since then")
     try:
-        return arguments_from(given.arguments, identity.parameters or ())
+        return check_arguments(given.arguments or (), identity.parameters or ())
     except WitnessError as error:
         return Item(given, Outcome.FAILED, f"the arguments are not valid: {error}")
 
@@ -187,9 +189,10 @@ def judge(given: Input, arguments: tuple[Argument, ...], runs: Runs, identity: I
         reason = f"the model {shown(model)}, but for the saved input it {shown(given.expected)}"
         return item(Outcome.UNSTABLE, reason)
     try:
+        check_classes(model, code)
         is_wrong = is_different(model, code, given.path)
     except OutcomeError as error:
-        return item(Outcome.FAILED, f"the input is not valid: {error}")
+        return item(Outcome.FAILED, f"no comparison is possible: {error}")
     if is_wrong:
         is_goal = given.goal is not None
         return item(Outcome.DIFFERENT, confirms=is_goal and is_same_program)

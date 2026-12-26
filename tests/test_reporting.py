@@ -28,6 +28,7 @@ from pyfv.base import Comparison, OldModel, Summary, old_model_of
 from pyfv.config import Case, System
 from pyfv.proving import Report
 from pyfv.reporting import LONGEST, MOST, Compared, Issue, Options, Run, Subject, as_json
+from pyfv.reports import proofs_in
 from pyfv.solve import Answer, Check, Status
 from pyfv.strict_json import FormError
 from pyfv.tla import Result
@@ -462,7 +463,7 @@ def test_a_gap_is_never_a_success() -> None:
     def with_an_issue(found: Run) -> None:
         found.issues.append(Issue("tool_error", "no Java", (found.subjects[1],)))
 
-    assert (run().exit_code, json_of(run())["next_action"]) == (0, "none")
+    assert (run().exit_code, run().next_action) == (0, "none")
     for damage in (
         without_result,
         without_comparison,
@@ -472,14 +473,13 @@ def test_a_gap_is_never_a_success() -> None:
     ):
         found = run()
         damage(found)
-        report = json_of(found)
-        assert report["exit_code"] in (1, 2), damage
-        assert report["next_action"] in ("hold", "investigate"), damage
+        assert found.exit_code in (1, 2), damage
+        assert found.next_action in ("hold", "investigate"), damage
+        with pytest.raises(FormError):  # a real run is never like this
+            proofs_in(json.loads(as_json(found)))
     found = run()
-    found.subjects[0].result = Report(())  # py-fv never makes a proof without a goal
+    found.subjects[0].result = Report(())
     assert found.exit_code == 1
-    with pytest.raises(FormError, match="the goals do not give the summary FAILED"):
-        json_of(found)
 
 
 @pytest.mark.parametrize(

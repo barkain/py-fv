@@ -11,21 +11,27 @@ from typing import Any
 import pytest
 from projects import (
     BILLING,
+    CASE,
     DOCS,
     Json,
     edit,
     failed_report,
     outcomes,
+    read,
     replayed,
     report_of,
+    validate,
     write_case,
 )
 from test_replay import CODE, HASH, MODEL, ONE
 from test_replay_review import HEAD, F, replay, returns, save
 
-from pyfv.inputs import InputError, check_reports, read_inputs
-from pyfv.proving import Translation
+from pyfv.evaluation import EvaluationError
+from pyfv.inputs import InputError, check_reports
+from pyfv.proving import NO_GOALS, Translation
 from pyfv.solve import Problem
+from pyfv.witness import Parameter
+from pyfv.worker import Identity
 
 type Change = Callable[[Json], None]
 
@@ -144,18 +150,49 @@ def several(*changes: Change) -> Change:
     return change
 
 
-def and_another(kind: str, method: str, summary: str) -> Change:
-    found = {
+CASE_G = {"code": "a:g", "model": "b:g", "rules": None}
+SYSTEM_G: Json = {"spec": "a.tla", "operators": {}}
+
+
+def and_another(kind: str, summary: str) -> Change:
+    """Add a case or a system without a result."""
+    is_case = kind == "case"
+    method = "prove" if is_case else "tlc"
+    found: Json = {
+        "project": "project",
         "kind": kind,
         "name": "g",
+        "references": CASE_G if is_case else SYSTEM_G,
         "required": [method],
         "methods": {method: {"summary": summary}},
     }
+    if is_case:
+        found["fingerprints"] = {"specification": None, "program": None}
     return lambda report: report["subjects"].append(found)
+
+
+def without_new_fields(report: Json) -> None:
+    """Make a report as from the version before `--replay`."""
+    del report["subjects"][0]["fingerprints"]
+    for name in ("replay", "save"):
+        del report["run"]["options"][name]
+    for each in goals_of(report):
+        del each["result_path"]
 
 
 def option(**parts: Any) -> Change:
     return lambda report: report["run"]["options"].update(parts)
+
+
+def as_system(summary: str, **result: Any) -> Change:
+    """Put a system in place of the case."""
+
+    def change(report: Json) -> None:
+        and_another("system", summary)(report)
+        report["subjects"] = report["subjects"][1:]
+        report["subjects"][0]["methods"]["tlc"].update(result)
+
+    return change
 
 
 ARGUMENT = {"name": "x", "kind": "positional_or_keyword", "type": "int", "value": "0"}
@@ -165,13 +202,17 @@ PROVED = goal(
 NO_INPUT: Json = {"status": "unavailable", "reason": "x", "arguments": []}
 DONE = top(next_action="run_full")
 ALL_PROVED = several(PROVED, proof(summary="PROVED"), top(exit_code=0), DONE)
-OTHER_CASE = and_another("case", "prove", "NOT RUN")
+OTHER_CASE = and_another("case", "NOT RUN")
+ISSUE: Json = {"code": "program_error", "message": "x", "subjects": []}
+STOPPED = top(complete=False, issues=[ISSUE], exit_code=2, next_action="hold")
 UNKNOWN = {"z3": "no answer", "cvc5": "refuted"}
 NO_VALUES = witness(**NO_INPUT)
-COMPARED = {"needs_approval": True, "items": []}
+ITEM: Json = {"kind": "case", "name": "f", "summary": "MODEL CHANGED", "needs_approval": True}
+ITEM |= {"details": [], "omitted_details": 0, "old_model": None}
+COMPARED: Json = {"status": "changed", "commit": "0" * 40, "needs_approval": True, "items": [ITEM]}
 REPLAY = {"prove": {"summary": "NOT RUN"}, "replay": {"summary": "SAME RESULTS"}}
-SYSTEM = subject(kind="system", required=["tlc"], methods={"tlc": {"summary": "CHECKED"}})
-SKIPPED = subject(kind="system", required=["tlc"], methods={"tlc": {"summary": "SKIPPED"}})
+DETAILS: Json = {"details": [], "omitted_details": 0}
+CHECKED = several(as_system("CHECKED", states=1, checks_deadlock=True, **DETAILS), option(tla=True))
 FINGERPRINTS = {"specification": HASH, "program": None}
 
 INVALID: dict[str, Change] = {
@@ -185,9 +226,7 @@ INVALID: dict[str, Change] = {
     "all goals proved": PROVED,
     "summary NOT TRANSLATABLE": proof(summary="NOT TRANSLATABLE", reason="x"),
     "summary NOT CHECKED": proof(summary="NOT CHECKED", reason="x"),
-    "summary NOT RUN": several(
-        proof(summary="NOT RUN"), top(complete=False, exit_code=2, next_action="hold")
-    ),
+    "summary NOT RUN": several(proof(summary="NOT RUN"), STOPPED),
     "another status": goal(status="proved"),
     "an unknown summary": proof(summary="failed"),
     "an unknown summary with a reason": verdict("failed", "x"),
@@ -231,14 +270,16 @@ INVALID: dict[str, Change] = {
     "exit code 2": top(exit_code=2, next_action="hold"),
     "exit code 3": top(exit_code=3, next_action="review"),
     "a text as exit code": top(exit_code="1"),
-    "exit code 1 with an issue": top(issues=[{}]),
+    "exit code 1 with an issue": top(issues=[ISSUE]),
     "another action": top(next_action="none"),
     "an unknown scope": top(scope="all"),
     "not complete": top(complete=False),
     "complete without a result": several(ALL_PROVED, OTHER_CASE),
-    "only a skipped system": several(SKIPPED, top(exit_code=0, next_action="run_full")),
-    "a failed system": several(SYSTEM, top(exit_code=1)),
-    "a comparison without a base": top(comparison={"needs_approval": False}),
+    "only a skipped system": several(as_system("SKIPPED"), top(scope="partial", exit_code=0), DONE),
+    "a failed system": CHECKED,
+    "a comparison without a base": several(
+        PROVED, proof(summary="PROVED"), top(comparison=COMPARED, exit_code=3, next_action="review")
+    ),
     "a base without a comparison": option(base="main"),
     "an option of a replay": option(replay="x"),
     "a replay without its option": several(
@@ -273,28 +314,18 @@ VALID: dict[str, tuple[int, Change]] = {  # the number of inputs
     ),
     "a loop": (1, several(goal(is_inside_loop=True), NO_VALUES)),
     "not translatable": (
-        0,
+        1,
         several(verdict("NOT TRANSLATABLE", "x"), subject(fingerprints=FINGERPRINTS)),
     ),
     "a conflict": (1, goal(answers={"z3": "refuted", "cvc5": "proved"}, status="conflict")),
-    "an older version": (
-        1,
-        several(
-            lambda report: report["subjects"][0].pop("fingerprints"),
-            without("goal", "result_path"),
-            without("goal", "witness"),
-        ),
-    ),
-    "an issue": (1, top(issues=[{}], exit_code=2, next_action="hold")),
-    "another case without a result": (
-        1,
-        several(
-            top(complete=False, exit_code=2, next_action="hold"),
-            OTHER_CASE,
-        ),
-    ),
+    "an older version": (1, without_new_fields),
+    "an issue": (1, top(issues=[ISSUE], exit_code=2, next_action="hold")),
+    "another case without a result": (1, several(STOPPED, OTHER_CASE)),
     "a proved case": (0, ALL_PROVED),
-    "a skipped system": (0, several(ALL_PROVED, and_another("system", "tlc", "SKIPPED"))),
+    "a skipped system": (
+        0,
+        several(ALL_PROVED, and_another("system", "SKIPPED"), top(scope="partial")),
+    ),
     "a changed model": (
         0,
         several(
@@ -313,13 +344,8 @@ VALID: dict[str, tuple[int, Change]] = {  # the number of inputs
             top(comparison=COMPARED, exit_code=0, next_action="review"),
         ),
     ),
-    "a replay": (
-        0,
-        several(
-            subject(methods=REPLAY), option(replay="x"), top(scope="replay", exit_code=0), DONE
-        ),
-    ),
-    "a system": (0, several(SYSTEM, top(exit_code=0), DONE)),
+    "no goals": (1, verdict("FAILED", NO_GOALS)),
+    "only a system": (0, several(CHECKED, option(only="g"), top(exit_code=0), DONE)),
 }
 
 
@@ -339,7 +365,7 @@ def test_a_report_that_py_fv_never_writes(
     change(report)
     path = write(tmp_path / "folder", report)
     with pytest.raises(InputError, match="report.json"):
-        read_inputs(tmp_path / path, "f")
+        read(tmp_path / path, "f", "g")
 
 
 @pytest.mark.parametrize(("inputs", "change"), VALID.values(), ids=VALID.keys())
@@ -349,7 +375,8 @@ def test_a_report_that_py_fv_can_write(
     report = json.loads(incorrect[1])
     change(report)
     path = write(tmp_path / "folder", report)
-    assert len(read_inputs(tmp_path / path, "f").inputs) == inputs
+    validate(report)
+    assert len(read(tmp_path / path, "f", "g").inputs) == inputs
 
 
 CONTRADICTIONS: dict[str, Change] = {
@@ -386,7 +413,7 @@ def test_an_old_report_for_code_without_a_translation(tmp_path: Path) -> None:
     """Both have no hash of the program. That does not make them equal."""
     project = write_case(tmp_path / "project", CODE.format("x + 1"), MODEL)
     report = failed_report(project)
-    del report["subjects"][0]["fingerprints"]
+    without_new_fields(report)
     code = "def f(x: int) -> int:\n    print(x)\n    return x\n"
     (project / "implementation.py").write_text(code)
     exit_code, _, found = replay(project, write(tmp_path / "old", report))
@@ -395,12 +422,15 @@ def test_an_old_report_for_code_without_a_translation(tmp_path: Path) -> None:
 
 def test_an_error_of_z3_confirms_nothing(incorrect: tuple[Path, str], tmp_path: Path) -> None:
     path = tmp_path / write(tmp_path / "folder", json.loads(incorrect[1]))
-    found = read_inputs(path, "f")
+    found = read(path)
     [report] = found.reports
     [check] = report.proof.report.checks
     problem = Problem(check.name, "", "(wrong", is_result=True)
-    with pytest.raises(InputError, match="s-expression"):
-        check_reports(found, report.proof.case, report.proof.program, Translation((problem,)))
+    parameters = (Parameter("x", "x", "positional_or_keyword", "int"),)
+    translation = Translation((problem,), parameters=parameters)
+    identity = Identity(report.proof.specification, report.proof.program)
+    with pytest.raises(EvaluationError, match="s-expression"):
+        check_reports(found, "f", {"f": CASE}, identity, translation)
 
 
 def test_a_conflict_of_the_solvers(incorrect: tuple[Path, str], tmp_path: Path) -> None:
@@ -460,13 +490,14 @@ def test_each_name_that_ends_with_json(tmp_path: Path, name: str) -> None:
 
 def test_failed_goals_of_another_case(tmp_path: Path) -> None:
     """A run for one case does not use them. But the result must say it."""
-    project = write_case(tmp_path / "project", CODE.format("x + 1"), MODEL)
-    report = failed_report(project)
-    report["subjects"][0]["name"] = "g"
-    write(tmp_path / "saved", report)
-    (project / "implementation.py").write_text(CODE.format("x"))
+    project = write_case(tmp_path / "project", CODE.format("x"), MODEL)
     save(project, 1, ONE)
-    assert replayed(replay(project, "saved")[2])["inputs_of_other_cases"] == 1
+    other = 'g = { code = "other:f", model = "reference:f" }'
+    edit(project / "pyproject.toml", "f = {", f"{other}\nf = {{")
+    (project / "other.py").write_text(CODE.format("x + 1"))
+    write(tmp_path / "saved", failed_report(project))
+    exit_code, _, report = replay(project, "saved")
+    assert (exit_code, replayed(report)["inputs_of_other_cases"]) == (0, 1)
 
 
 # --- The first process stops after its answer --------------------------------------------------

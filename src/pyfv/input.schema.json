@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/barkain/py-fv/blob/main/docs/input.schema.json",
+  "$id": "https://github.com/barkain/py-fv/blob/main/src/pyfv/input.schema.json",
   "title": "A saved input for `pyfv --replay`",
   "description": "Version 1. An input for which the code and the model once gave different results.",
   "type": "object",

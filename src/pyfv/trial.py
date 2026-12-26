@@ -21,7 +21,7 @@ from pyfv.isolation import Untranslatable, one_proof
 from pyfv.limits import limit_resources
 from pyfv.outcome import Data, raised, returned
 from pyfv.snapshot import Tree, enter
-from pyfv.source import function_node, load
+from pyfv.source import Module, class_node, function_node, load
 from pyfv.witness import Argument, as_call
 from pyfv.worker import Digests, digest_of, finish, reject_copies
 
@@ -103,6 +103,7 @@ def is_same_file(first: str, second: str) -> bool:
 
 def outcome_of(trial: Trial) -> Data:
     function = checked_function(trial)
+    before = {name: dict(Module(name).names) for name in trial.files.keys() & sys.modules.keys()}
     positions, names = as_call(trial.arguments)
     try:
         value = function(*positions, **names)
@@ -114,7 +115,24 @@ def outcome_of(trial: Trial) -> Data:
         with suppress(Exception):  # it can call `__str__` of the project
             traceback.print_exception(error)
         return raised(error)
-    return returned(value)
+    return returned(value, lambda cls: is_from_source(cls, trial.files, before))
+
+
+def is_from_source(cls: type, files: Digests, before: dict[str, dict[str, Any]]) -> bool:
+    """Return True if a class is exactly the one in a file that the checker knows.
+
+    The proof uses the same rule for each class of the model. `before` has the names of each module
+    before the call. The function can load a module again, and the rest of the program then still
+    uses the first class.
+    """
+    try:
+        with one_proof() as proof:
+            class_node(cls)
+        module, name = cls.__module__, cls.__name__
+        is_first = module not in before or before[module].get(name) is cls
+        return is_first and all(files.get(m) == digest_of(m) for m in proof.modules)
+    except Exception:  # the function can change everything in this process
+        return False
 
 
 def checked_function(trial: Trial) -> Any:

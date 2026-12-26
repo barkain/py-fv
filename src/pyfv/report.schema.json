@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/barkain/py-fv/blob/main/docs/report.schema.json",
+  "$id": "https://github.com/barkain/py-fv/blob/main/src/pyfv/report.schema.json",
   "title": "The report of `pyfv --format json`",
   "description": "Version 1. A new field can appear without a new version. A reader must reject another version, and a value that is not in an enum.",
   "type": "object",
@@ -395,7 +395,7 @@
           ]
         },
         "reason": {
-          "description": "Why there are no goals, for `NOT TRANSLATABLE` and `NOT CHECKED`.",
+          "description": "Why there are no goals. `NOT TRANSLATABLE` and `NOT CHECKED` always have a reason. `FAILED` has one only without goals, for example if the results are records without fields.",
           "type": [
             "string",
             "null"
@@ -859,6 +859,7 @@
       "required": [
         "summary",
         "confirmation",
+        "reports",
         "inputs",
         "inputs_of_other_cases"
       ],
@@ -872,7 +873,7 @@
           ]
         },
         "confirmation": {
-          "description": "The fact `replay` for the strict rules. It is `confirmed` only if each failed goal of the report has an input that confirms exactly this goal.",
+          "description": "The fact `replay` for the strict rules. It is `confirmed` only if each goal that is not proved has an input that confirms exactly this goal. It says nothing about `exit_code` and `issues`.",
           "enum": [
             "confirmed",
             "unavailable",
@@ -902,7 +903,7 @@
           }
         },
         "inputs": {
-          "description": "One entry for each failed goal of a report, or for each saved input.",
+          "description": "One entry for each goal of a report that is not proved, and for each saved input. A proof that failed without any goal also gives one entry.",
           "type": "array",
           "minItems": 1,
           "items": {
@@ -910,7 +911,7 @@
           }
         },
         "inputs_of_other_cases": {
-          "description": "The number of inputs of other cases: saved inputs, and failed goals of a report. This run did not use them.",
+          "description": "The number of entries that belong to other cases. This run did not use them.",
           "type": "integer",
           "minimum": 0
         }
@@ -935,14 +936,14 @@
           "type": "string"
         },
         "goal": {
-          "description": "The name of the failed goal, or null for a saved input.",
+          "description": "The name of the goal that is not proved. Null for a saved input, and for a proof that failed without any goal.",
           "type": [
             "string",
             "null"
           ]
         },
         "outcome": {
-          "description": "`equal` and `different` compare the results. `contradiction`: they are equal, although this exact program had a difference before. `unstable`: a function did not do the same two times. `model error`: the model gave no value to compare with. `no input`: no comparison of results can confirm this goal. `stale`: the input belongs to another version of the model. `failed`: a process gave no correct answer.",
+          "description": "`equal` and `different` compare the results. `contradiction`: they are equal, although this exact program had a difference before. `unstable`: a function did not do the same two times. `model error`: the model gave no value to compare with. `no input`: the goal or the case is not proved, and no comparison of results can confirm this. `stale`: the input belongs to another version of the model. `failed`: a process gave no correct answer.",
           "enum": [
             "equal",
             "different",

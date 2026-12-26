@@ -231,7 +231,7 @@ pyfv ─▶ checker ─▶ worker: imports the project, translates it ─▶ goa
 - **The command `pyfv`** only starts the checker, in the isolated mode of Python (`python -I`). This mode ignores the current folder and `PYTHONPATH`. So a file of the project with the name of a library, such as `tomllib.py`, cannot take the place of this library. The command itself uses only modules that are a part of the interpreter.
 - **The checker** reads the registration and starts the workers. It runs both solvers and TLC, compares the versions, and prints the results as text or as [JSON](REPORT.md).
 - **A worker** imports one version, translates its cases, and describes the files of the specification. Each worker starts with the same folder, environment and search path, so one version cannot change the other one. It writes its answer to a file as its last step.
-- The checker accepts only a complete answer. It ignores the exit code of the worker. If the project stops the worker, the exit code of `pyfv` is 2.
+- The checker accepts only a complete answer: each field must exist and have the correct type. The worker must also stop with the exit code 0. If the project stops the worker, also after its answer, the exit code of `pyfv` is 2.
 - An error in one case does not change the verdicts of the other cases.
 - The standard output contains only the results of the checker. The output of the project goes to the standard error.
 
@@ -255,8 +255,8 @@ checker ─▶ worker: describes the model ─▶ parameters and hashes
    └─▶ ...                          ┘
 ```
 
-- **The checker** reads the input, compares its hash with the present model, and checks each argument. It accepts only a report that py-fv can write, and calculates its derived parts again. A report about the present program must have exactly the goals of its translation, and each input must break its goal. Only then the checker starts a function.
-- **A trial** is a new process for one call of one function. It compiles the source again, compares the hashes of its files, limits its own resources, calls the function, and writes the outcome as its last step. It gives no outcome if the other function of the case starts too. An outcome is data: the exact type and value, or the class of the error.
+- **The checker** reads the input, compares its hash with the present model, and checks each argument. It accepts only a report that py-fv can write: the file has the form of the published schema, and each derived part is correct. A report about the present program must have exactly the goals of its translation, and each input must break its goal. z3 calculates this in a process of its own, because it can stop its process if the memory is not enough. Only then the checker starts a function.
+- **A trial** is a new process for one call of one function. It compiles the source again, compares the hashes of its files, limits its own resources, calls the function, and writes the outcome as its last step. It gives no outcome if the other function of the case starts too. An outcome is data: the exact type and value, or the class of the error. A dataclass must be exactly the one in its source file, because the checker can only compare its name.
 - **The checker compares** the outcomes of two complete runs. It accepts only a complete answer of the correct trial.
 
 A replay can never improve a verdict. It confirms a failed goal, or shows a contradiction: if the program is the same and Python shows no difference, then py-fv itself, a solver or the environment has an error.
