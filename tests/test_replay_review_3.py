@@ -244,12 +244,13 @@ def test_a_keyword_that_py_fv_does_not_know(monkeypatch: pytest.MonkeyPatch) -> 
     assert not isinstance(error.value, FormError)
 
 
-# A single change of these parts agrees with the rest of the report. None of them hides a goal.
+# A single change of these parts agrees with the rest of the report. None of them hides a goal. This
+# is the complete list for the three reports. The test uses only a sample of all changes.
 RUN = "dirty head options.accept_model_changes options.tla"
 RUN += " versions.cvc5 versions.pyfv versions.python versions.tlc versions.z3"
 PROOF = "not_compared not_compared.* reason"
 GOAL = "answers.cvc5 display_values display_values.* is_inside_loop name result_path where"
-WITNESS = "reason arguments arguments.* arguments.*.kind arguments.*.name arguments.*.value"
+WITNESS = "status reason arguments arguments.* arguments.*.kind arguments.*.name"
 SUBJECT = "references.code references.model references.rules"
 SUBJECT += " fingerprints.program fingerprints.specification"
 FREE = {
@@ -258,6 +259,7 @@ FREE = {
     "subjects.*",  # another case than the selected one
     "subjects.*.name",  # only of a system
     "subjects.*.references.spec",
+    "subjects.*.references.operators",
     "subjects.*.references.operators.F",
     *(f"run.{name}" for name in RUN.split()),
     *(f"subjects.*.{name}" for name in SUBJECT.split()),
