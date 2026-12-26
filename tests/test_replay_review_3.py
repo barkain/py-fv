@@ -1,6 +1,7 @@
 """Each test is a finding of the third review of `--replay`, or another form of the mistake."""
 
 import copy
+import importlib
 import json
 import subprocess
 import sys
@@ -36,8 +37,9 @@ from pyfv.proving import NO_GOALS, Translation
 from pyfv.schema import INPUT, REPORT, check_form
 from pyfv.solve import Problem
 from pyfv.strict_json import FormError
+from pyfv.trial import is_from_source
 from pyfv.witness import Argument, Parameter
-from pyfv.worker import Identity
+from pyfv.worker import Identity, digest_of
 
 type Place = tuple[str | int, ...]
 
@@ -398,6 +400,20 @@ def test_another_name_in_a_saved_input(tmp_path: Path, name: str, message: str) 
     assert rejected(project, message)
 
 
+def test_another_name_with_other_rules(tmp_path: Path) -> None:
+    """Both cases have the same model. The rules are a part of the specification too."""
+    model = f"{MODEL}\n\ndef rules(result: int, x: int) -> bool:\n    return result == x\n"
+    project = write_case(tmp_path / "project", CODE.format("x"), model)
+    edit(project / "pyproject.toml", '"reference:f"', '"reference:f", rules = "reference:rules"')
+    save(project, 1, ONE)
+    save(project, 2, {"returned": {"type": "int", "value": "2"}})
+    with_case(project)
+    assert replay(project, "saved")[0] == 0
+    first, _ = sorted((tmp_path / "saved").iterdir())
+    edit(first, '"case": "f"', '"case": "g"')
+    assert rejected(project, "g is the wrong name for the case f")
+
+
 @pytest.mark.parametrize("is_same", [True, False])
 def test_two_cases_with_the_same_model(folder: tuple[Path, Json], is_same: bool) -> None:
     """This is normal. A run for one case does not use the inputs of the other one."""
@@ -632,6 +648,18 @@ def test_a_function_that_changes_the_file_of_a_class(tmp_path: Path) -> None:
     exit_code, _, report = replay(project, "saved")
     assert exit_code == 2
     assert outcomes(report) == ["failed"]
+
+
+def test_a_class_needs_the_file_that_the_checker_knows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "pairs_of_a_test.py").write_text(PAIR)
+    monkeypatch.syspath_prepend(tmp_path)
+    module = importlib.import_module("pairs_of_a_test")
+    files = {module.__name__: digest_of(module.__name__)}
+    assert is_from_source(module.Pair, files, {})
+    assert not is_from_source(module.Pair, {}, {})
+    assert not is_from_source(module.Pair, {module.__name__: (str(tmp_path), "0" * 64)}, {})
 
 
 # --- The memory of z3 --------------------------------------------------------------------------

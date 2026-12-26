@@ -71,9 +71,10 @@ def test_an_input_that_does_not_break_its_goal(pair: tuple[Path, Json], tmp_path
     assert first["witness"]["arguments"][0]["value"] == "0"
     assert second["witness"]["arguments"][0]["value"] != "0"
     second["witness"]["arguments"][0]["value"] = "0"
+    second["display_values"] = {"x": "0"}
     exit_code, message, found = replay(project, write(tmp_path / "changed", report))
     assert (exit_code, found["issues"][0]["code"]) == (2, "invalid_input")
-    assert "result.b" in message
+    assert "result.b equals the model: the goal does not fail for its input" in message
 
 
 def test_a_proved_goal_that_an_input_breaks(tmp_path: Path) -> None:
@@ -379,25 +380,28 @@ def test_a_report_that_py_fv_can_write(
     assert len(read(tmp_path / path, "f", "g").inputs) == inputs
 
 
-CONTRADICTIONS: dict[str, Change] = {
-    "another not_compared": proof(not_compared=["reference.core"]),
-    "another code": subject(references={"code": "a:f", "model": "reference:f", "rules": None}),
-    "a rule": subject(
-        references={"code": "implementation:f", "model": "reference:f", "rules": "a:f"}
+GOALS, FUNCTIONS = "its goals are not the goals of this program", "it names other functions"
+NAMES = {"code": "implementation:f", "model": "reference:f", "rules": None}
+CONTRADICTIONS: dict[str, tuple[str, Change]] = {
+    "another not_compared": (GOALS, proof(not_compared=["reference.core"])),
+    "another code": (FUNCTIONS, subject(references=NAMES | {"code": "a:f"})),
+    "a rule": (FUNCTIONS, subject(references=NAMES | {"rules": "a:f"})),
+    "another goal": (GOALS, goal(name="result")),
+    "another field": (GOALS, goal(result_path=["a"])),
+    "a goal inside a loop": (GOALS, several(goal(is_inside_loop=True), NO_VALUES)),
+    "a candidate without arguments": ("expected 1 arguments", witness(arguments=[])),
+    "another name": ("x: another name", witness(arguments=[ARGUMENT | {"name": "y"}])),
+    "another kind": ("x: another kind", witness(arguments=[ARGUMENT | {"kind": "keyword_only"}])),
+    "another type": (
+        "x has another type than int",
+        witness(arguments=[ARGUMENT | {"type": "bool", "value": True}]),
     ),
-    "another goal": goal(name="result"),
-    "another field": goal(result_path=["a"]),
-    "a goal inside a loop": several(goal(is_inside_loop=True), NO_VALUES),
-    "a candidate without arguments": witness(arguments=[]),
-    "another name": witness(arguments=[ARGUMENT | {"name": "y"}]),
-    "another kind": witness(arguments=[ARGUMENT | {"kind": "keyword_only"}]),
-    "another type": witness(arguments=[ARGUMENT | {"type": "bool", "value": True}]),
 }
 
 
-@pytest.mark.parametrize("change", CONTRADICTIONS.values(), ids=CONTRADICTIONS.keys())
+@pytest.mark.parametrize(("reason", "change"), CONTRADICTIONS.values(), ids=CONTRADICTIONS.keys())
 def test_a_report_that_contradicts_the_program(
-    incorrect: tuple[Path, str], tmp_path: Path, change: Change
+    incorrect: tuple[Path, str], tmp_path: Path, reason: str, change: Change
 ) -> None:
     project, text = incorrect
     report = json.loads(text)
@@ -406,7 +410,8 @@ def test_a_report_that_contradicts_the_program(
     path.write_text(json.dumps(report))
     exit_code, message, found = replay(project, str(path))
     assert (exit_code, [issue["code"] for issue in found["issues"]]) == (2, ["invalid_input"])
-    assert "changed.json" in message
+    assert "changed.json: " in message
+    assert reason in message
 
 
 def test_an_old_report_for_code_without_a_translation(tmp_path: Path) -> None:

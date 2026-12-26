@@ -289,9 +289,9 @@ def check_proofs(
 ) -> None:
     """Compare proofs of the present program with its goals. Raise a FormError for a contradiction.
 
-    `proofs` has the file of each proof. `inputs` has each known input for the present model, also
-    from another program, and its file. The input of a goal must break this goal. No input can break
-    a proved goal. This puts exact values into the goals. So it is a calculation, not a search.
+    `proofs` has the file of each proof. `inputs` has the file of each known input, also from
+    another program or for an older model. The input of a goal must break this goal. No input can
+    break a proved goal. This puts exact values into the goals. So nothing here is a search.
     """
     problems, parameters = translation.problems, translation.parameters or ()
     goals = [(p.name, p.is_inside_loop, p.is_result, p.path) for p in problems]

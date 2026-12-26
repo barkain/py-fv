@@ -12,18 +12,20 @@ from typing import Any, Literal
 
 import pytest
 from projects import Json, edit, failed_report, outcomes, pyfv, replayed, report_of, write_case
-from test_replay import CODE, MODEL, ONE
+from test_replay import CODE, MODEL, ONE, X_IS_1
 from test_replay_review import F, replay, save
 from test_replay_review_2 import PAIR, RETURNS_PAIR, Change, goals_of, verdict, write
 from test_replay_review_3 import changes_of, project_with_all_verdicts
 
 from pyfv import checker, worker
 from pyfv.config import System, read_cases
-from pyfv.inputs import InputError, read_inputs
+from pyfv.inputs import Input, InputError, read_inputs
 from pyfv.proving import NO_GOALS
+from pyfv.replay import Item, Outcome, prepare
 from pyfv.snapshot import Tree
 from pyfv.strict_json import FormError, decode, encode, read_as
-from pyfv.worker import Answer
+from pyfv.witness import Parameter
+from pyfv.worker import Answer, Identity
 
 OPEN: Json = {"status": "open", "answers": {"z3": "no answer", "cvc5": "no answer"}}
 OPEN |= {"witness": None, "display_values": {}}
@@ -219,7 +221,9 @@ def as_proved(report: Json) -> Json:
     return found | {"exit_code": 0, "next_action": "run_full"}
 
 
-@pytest.mark.parametrize("source", ["saved input", "another program", "another case"])
+@pytest.mark.parametrize(
+    "source", ["saved input", "another program", "another case", "an older model"]
+)
 def test_each_known_input_must_agree_with_a_proof(tmp_path: Path, source: str) -> None:
     project = write_case(tmp_path / "project", CODE.format(WRONG), MODEL)
     folder = tmp_path / "saved"
@@ -231,6 +235,10 @@ def test_each_known_input_must_agree_with_a_proof(tmp_path: Path, source: str) -
         (project / "implementation.py").write_text(CODE.format("5 if x == 0 else x"))
         write(folder, report_of(project, *F), "a.json")
         (project / "implementation.py").write_text(CODE.format(WRONG))
+    if source == "an older model":
+        (project / "reference.py").write_text(CODE.format("x + 0"))
+        write(folder, report_of(project, *F), "a.json")
+        (project / "reference.py").write_text(MODEL)
     if source == "another case":
         save(project, 0, {"returned": {"type": "int", "value": "0"}})
         [file] = [file for file in folder.iterdir() if '"value": "0"' in file.read_text()]
@@ -241,11 +249,9 @@ def test_each_known_input_must_agree_with_a_proof(tmp_path: Path, source: str) -
     before = replay(project, "saved")
     write(folder, false_proof, "proof.json")
     exit_code, text, report = replay(project, "saved")
-    assert (before[0], exit_code, codes(report)) == (
-        0 if source == "another case" else 1,
-        2,
-        ["invalid_input"],
-    )
+    expected = {"another case": 0, "an older model": 2}
+    assert before[0] == expected.get(source, 1)
+    assert (exit_code, codes(report)) == (2, ["invalid_input"])
     assert "it is proved, but it fails for an input in" in text
 
 
@@ -276,7 +282,7 @@ def test_an_input_of_a_goal_that_is_not_about_the_results(helper: tuple[Path, Js
     assert "it is proved, but it fails for an input in saved/a.json" in text
 
 
-def test_an_input_of_an_older_model_says_nothing_about_a_proof(project: Path) -> None:
+def test_an_input_for_an_older_model_next_to_a_genuine_proof(project: Path) -> None:
     (project / "reference.py").write_text(CODE.format("x + 1 - 1"))
     write(project.parent / "saved", report_of(project, *F))
     exit_code, _, report = replay(project, "saved")
@@ -403,6 +409,18 @@ def test_an_answer_that_is_not_complete(
     assert codes(report) == ["program_error"]
 
 
+def test_an_answer_with_another_system(
+    answer: tuple[Path, Json],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The run was only about `f`, so nobody asked for the system."""
+    project, content = answer
+    monkeypatch.setattr(worker, "decode", lambda _: content)
+    assert checker.main([str(project), *F, "--format", "json"], sys.path, []) == 2
+    assert codes(json.loads(capsys.readouterr().out)) == ["program_error"]
+
+
 def test_the_types_that_a_reader_knows() -> None:
     read = partial(read_as, tuple[tuple[str, int], ...] | None)
     assert read([["a", 1]]) == (("a", 1),)
@@ -429,3 +447,13 @@ def test_another_model_is_more_important_than_a_missing_input(helper: tuple[Path
     write(project.parent, report)
     exit_code, _, found = replay(project, "report.json")
     assert (exit_code, outcomes(found)) == (2, ["stale"])
+
+
+def test_no_hash_is_not_a_known_hash() -> None:
+    """A report of an older version has no hash, and an unreadable model has none too."""
+    given = Input("report.json", "f", None, None, (X_IS_1,))
+    ready = prepare(
+        given, Identity(parameters=(Parameter("x", "x", "positional_or_keyword", "int"),))
+    )
+    assert isinstance(ready, Item)
+    assert ready.outcome is Outcome.STALE

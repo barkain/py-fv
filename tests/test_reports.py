@@ -1,0 +1,195 @@
+"""One report for each rule of `reports.py`, in the form of the schema. It breaks only this rule.
+
+Without the exact reason, a test can pass although its rule does not exist: another rule or the
+schema then rejects the report.
+"""
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+from projects import DOCS, Json
+
+from pyfv.inputs import InputError, read_inputs
+from pyfv.proving import NO_GOALS
+from pyfv.reports import proofs_in
+from pyfv.schema import INPUT, REPORT, check, check_form
+from pyfv.strict_json import FormError
+
+MISSING = object()
+CASE, PROOF = "subjects.0", "subjects.0.methods.prove"
+OPTIONS, OLD_MODEL = "run.options", "comparison.items.1.old_model"
+NOT_RUN: Json = {"summary": "NOT RUN"}
+SKIPPED: Json = {"summary": "SKIPPED"}
+NO_HASHES: Json = {"specification": None, "program": None}
+ISSUE: Json = {"code": "program_error", "message": "x", "subjects": []}
+STOPPED: Json = {"complete": False, "issues": [ISSUE], "exit_code": 2, "next_action": "hold"}
+CHECKED: Json = {
+    "summary": "CHECKED",
+    "states": 1,
+    "checks_deadlock": True,
+    "details": [],
+    "omitted_details": 0,
+}
+SYSTEM: Json = {
+    "project": "examples",
+    "kind": "system",
+    "name": "queue",
+    "references": {"spec": "a.tla", "operators": {}},
+    "required": ["tlc"],
+    "methods": {"tlc": CHECKED},
+}
+ONLY_SYSTEM: Json = {"subjects": [SYSTEM], f"{OPTIONS}.only": "queue"}
+
+
+def report_in(name: str) -> Any:
+    return json.loads((DOCS / f"reports/{name}.json").read_text())
+
+
+def changed(name: str, changes: Json) -> Json:
+    """Return a published report with other values at some places. `a.0.b` is a place."""
+    report = report_in(name)
+    for place, value in changes.items():
+        *path, last = place.split(".")
+        part = report
+        for step in path:
+            part = part[int(step) if step.isdigit() else step]
+        if value is MISSING:
+            del part[last]
+        else:
+            part[last] = json.loads(json.dumps(value))
+    result: Json = report
+    return result
+
+
+CONTRADICTIONS: list[tuple[str, str, Json]] = [
+    ("run.options is not complete", "failed", {f"{OPTIONS}.save": MISSING}),
+    ("the option --save needs --replay", "failed", {f"{OPTIONS}.save": "x"}),
+    ("billing: the run was only about job", "failed", {f"{OPTIONS}.only": "job"}),
+    ("billing: it belongs to another project", "failed", {f"{CASE}.project": "x"}),
+    (
+        "billing: only a replay has such a result",
+        "failed",
+        {f"{CASE}.methods.replay": report_in("replay")["subjects"][0]["methods"]["replay"]},
+    ),
+    ("billing: fingerprints is not correct", "failed", {f"{CASE}.fingerprints": MISSING}),
+    (
+        "billing: it has results, but it did not run",
+        "failed",
+        {PROOF: NOT_RUN | {"reason": "x"}, f"{CASE}.fingerprints": NO_HASHES} | STOPPED,
+    ),
+    ("billing: it has hashes, but it did not run", "failed", {PROOF: NOT_RUN} | STOPPED),
+    ("queue: the summary is not correct", "proved", ONLY_SYSTEM),
+    (
+        "queue: the summary is not correct",
+        "proved",
+        ONLY_SYSTEM | {f"{CASE}.methods.tlc": SKIPPED, f"{OPTIONS}.tla": True},
+    ),
+    (
+        "queue: only a complete search has states",
+        "proved",
+        ONLY_SYSTEM | {f"{CASE}.methods.tlc.states": None, f"{OPTIONS}.tla": True},
+    ),
+    (
+        "the issue program_error names a case or a system without a result",
+        "proved",
+        STOPPED
+        | {"complete": True}
+        | {"issues": [ISSUE | {"subjects": [{"kind": "case", "name": "x"}]}]},
+    ),
+    (
+        "the issues do not agree with the summary NOT CHECKED",
+        "proved",
+        STOPPED
+        | {f"{PROOF}.summary": "NOT CHECKED", f"{PROOF}.reason": "x"}
+        | {f"{PROOF}.goals": [], f"{PROOF}.goal_count": 0, "complete": True},
+    ),
+    ("scope is not correct", "proved", {f"{OPTIONS}.only": None}),
+    (
+        "scope is not correct",
+        "proved",
+        ONLY_SYSTEM | {f"{CASE}.methods.tlc": SKIPPED, "scope": "local"},
+    ),
+    ("exit_code must be 2", "proved", ONLY_SYSTEM | {f"{CASE}.methods.tlc": SKIPPED}),
+    (
+        "billing: the goals do not give the summary NOT TRANSLATABLE with this reason",
+        "proved",
+        {f"{PROOF}.summary": "NOT TRANSLATABLE", f"{PROOF}.reason": NO_GOALS}
+        | {f"{PROOF}.goals": [], f"{PROOF}.goal_count": 0},
+    ),
+    (
+        "the issues do not agree with the exit code",
+        "proved",
+        {PROOF: NOT_RUN, f"{CASE}.fingerprints": NO_HASHES} | STOPPED | {"issues": []},
+    ),
+    ("comparison.status is not correct", "review", {"comparison.status": "unchanged"}),
+    (
+        "comparison.items is not correct",
+        "review",
+        {"comparison.status": "unavailable", "comparison.commit": None},
+    ),
+    ("comparison.commit is not correct", "review", {"comparison.commit": None}),
+    ("comparison.needs_approval is not correct", "review", {"comparison.needs_approval": False}),
+    ("billing: agrees is not correct", "review", {f"{OLD_MODEL}.agrees": False}),
+    ("billing: kind is not correct", "review", {"comparison.items.1.kind": "system"}),
+]
+
+
+@pytest.mark.parametrize("name", ["failed", "proved", "review"])
+def test_a_published_report(name: str) -> None:
+    assert [proof.name for proof in proofs_in(report_in(name))] == ["billing"]
+
+
+def test_a_field_that_the_schema_does_not_have() -> None:
+    saved = report_in("input")
+    check_form(saved, INPUT)
+    with pytest.raises(FormError, match="^note is not a known field$"):
+        check_form(saved | {"note": "x"}, INPUT)
+
+
+@pytest.mark.parametrize("version", [0, 2, "1", None])
+def test_a_file_of_another_version(tmp_path: Path, version: Any) -> None:
+    """Only the version is important then, and not the first field that this py-fv misses."""
+    (tmp_path / "x.json").write_text(json.dumps({"schema_version": version}))
+    with pytest.raises(InputError, match="x.json: schema_version must be 1$"):
+        read_inputs(tmp_path, "f", {})
+
+
+def test_data_with_two_forms() -> None:
+    """`oneOf` accepts exactly one form, and `anyOf` accepts more."""
+    forms = [{"type": "integer"}, {"enum": [1, 2]}]
+    check(3, {"oneOf": forms}, REPORT, ())
+    check(1, {"anyOf": forms}, REPORT, ())
+    with pytest.raises(FormError, match="has more than one form"):
+        check(1, {"oneOf": forms}, REPORT, ())
+
+
+def test_the_reason_belongs_to_the_nearest_form() -> None:
+    """A proof has two forms. This one has goals, so only the summary is wrong."""
+    report = changed("failed", {f"{PROOF}.summary": "GOOD"})
+    with pytest.raises(FormError) as error:
+        check_form(report, REPORT)
+    names = '"PROVED" or "FAILED" or "NOT TRANSLATABLE" or "NOT CHECKED"'
+    assert str(error.value) == f"subjects[0].methods.prove.summary must be {names}"
+
+
+def test_a_report_of_a_project_without_cases() -> None:
+    """The comparison is the only result, for example after a person removed each case."""
+    item = report_in("review")["comparison"]["items"][1]
+    item |= {"summary": "CASE REMOVED", "details": [], "old_model": None}
+    changes = {"subjects": [], "comparison.items": [item], f"{OPTIONS}.only": None}
+    assert proofs_in(changed("review", changes | {"scope": "local"})) == []
+
+
+@pytest.mark.parametrize(
+    ("reason", "name", "changes"),
+    CONTRADICTIONS,
+    ids=[f"{number} {reason}" for number, (reason, _, _) in enumerate(CONTRADICTIONS)],
+)
+def test_a_report_that_contradicts_itself(reason: str, name: str, changes: Json) -> None:
+    report = changed(name, changes)
+    check_form(report, REPORT)
+    with pytest.raises(FormError, match=f"^{re.escape(reason)}$"):
+        proofs_in(report)

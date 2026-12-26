@@ -213,7 +213,7 @@ def check_reports(
     }
     inputs = dict[tuple[Argument, ...], str]()
     for given in (*found.inputs, *found.others):
-        if given.arguments is not None and given.specification == identity.specification:
+        if given.arguments is not None:  # also an input for an older model
             with suppress(WitnessError):  # `replay` gives the result `failed` for it
                 arguments = check_arguments(given.arguments, identity.parameters or ())
                 inputs.setdefault(arguments, given.file)
