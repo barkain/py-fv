@@ -131,7 +131,7 @@ Put the files into your repository, and let a person review them. Protect the fo
 
 **When the model changes**, its saved inputs become `stale`, and the exit code is 2. This also happens if only another function in the same file changes. Review each input, and decide:
 
-- The input is still useful: change `specification` to the new hash, and `expected` to the new correct result. The new hash is in the JSON report of a normal check, in `fingerprints.specification`. If the model has another name now, also correct `origin.references`. The other parts of `origin` stay, because they say what happened before. If the folder already has this input for the new model, delete one of the two files.
+- The input is still useful: change `specification` to the new hash, and `expected` to the new correct result. The new hash is in the JSON report of a normal check, in `fingerprints.specification`. If the model has another name now, also correct `origin.references`. If a parameter has another name now, also correct `arguments`. The other parts of `origin` stay, because they say what happened before. If the folder already has this input for the new model, delete one of the two files.
 - The input is not valid any more: delete the file in the same reviewed change.
 
 ## Use a confirmation in another program
