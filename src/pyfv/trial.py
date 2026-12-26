@@ -36,6 +36,9 @@ class Trial:
     arguments: tuple[Argument, ...]
     files: Digests  # the files that the checker knows
     seconds: int
+    # All modules of the case, in the order of the proof. If it is empty, this process imports only
+    # the module of the function.
+    first: tuple[str, ...] = ()
     # The file and the name of the other function. It is None if py-fv cannot find this function.
     # Then its own trial has no outcome.
     other: tuple[str, str] | None = None
@@ -52,7 +55,11 @@ def main(request: str, answer: str) -> None:
     process = os.getpid()
     content: dict[str, Any]
     try:
+        if trial.first:
+            import_modules(trial.tree.project, [*trial.first])
         with watch(trial.other) as started:
+            if not trial.first:  # this import must not use the other function
+                import_modules(trial.tree.project, [trial.function.partition(":")[0]])
             outcome = outcome_of(trial)
         if started:
             raise Untranslatable("it uses the other function of the case, so this shows nothing")
@@ -135,8 +142,7 @@ def is_from_source(cls: type, files: Digests, before: dict[str, dict[str, Any]])
 
 
 def checked_function(trial: Trial) -> Any:
-    """Import the function. It must come from the files that the checker knows."""
-    import_modules(trial.tree.project, [trial.function.partition(":")[0]])
+    """Return the function. It must come from the files that the checker knows."""
     with one_proof() as proof:
         function = load(trial.function)
         function_node(function)  # Python must use the same function as the text

@@ -356,7 +356,12 @@ def compare(
         raise Untranslatable(f"{name}: the code and the model have different types")
     else:
         claim = code == model
-        t.require(f"{name} equals the model", "", claim, is_result=is_result, path=path)
+        t.require(name_of_goal(name), "", claim, is_result=is_result, path=path)
+
+
+def name_of_goal(value: str) -> str:
+    """Name the goal that compares one value. The complete result has the name `result`."""
+    return f"{value} equals the model"
 
 
 find_generated()

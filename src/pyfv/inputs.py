@@ -66,7 +66,7 @@ class Source:
 
 @dataclass(frozen=True, slots=True)
 class Unused:
-    """An input of another case."""
+    """An input that did not run. It is about another case, or it is in the folder of `--save`."""
 
     file: str
     case: str
@@ -79,7 +79,7 @@ class Unused:
 @dataclass(frozen=True, slots=True)
 class Found:
     inputs: tuple[Input, ...]
-    others: tuple[Input, ...]  # of other cases
+    others: tuple[Input, ...]  # they do not run: of other cases, or in the folder of `--save`
     reports: tuple[Source, ...] = ()
     saved: dict[str, Input] = field(default_factory=dict)  # key -> a saved input of any case
     # Each exact input that this run read -> its file, also for another case or an older model.
@@ -90,6 +90,17 @@ class Found:
         """Return each report that gives an input."""
         files = {given.file for given in self.inputs}
         return tuple(report for report in self.reports if report.file in files)
+
+    def __or__(self, other: "Found") -> "Found":
+        """Return everything from both places. One place can be a part of the other one."""
+        known = {Path(given.file).resolve() for given in (*self.inputs, *self.others)}
+        new = [g for g in (*other.inputs, *other.others) if Path(g.file).resolve() not in known]
+        return Found(
+            self.inputs,
+            (*self.others, *new),
+            (*self.reports, *other.reports),
+            arguments=self.arguments | other.arguments,
+        )
 
     def unused(self, cases: Mapping[str, Case]) -> tuple[Unused, ...]:
         return tuple(
@@ -234,10 +245,13 @@ def check_reports(
         for report in found.reports
         if program is not None and report.proof.program == program
     }
-    inputs = dict[tuple[Argument, ...], str]()
+    inputs, parameters = dict[tuple[Argument, ...], str](), identity.parameters or ()
     for arguments, file in found.arguments.items():
-        with suppress(WitnessError):  # this function cannot have such arguments
-            inputs[check_arguments(arguments, identity.parameters or ())] = file
+        # Only the values are important. Another function can have more parameters or other kinds.
+        values = {argument.name: argument.value for argument in arguments}
+        with suppress(WitnessError, KeyError):  # this function cannot have such arguments
+            own = tuple(Argument(p.name, p.kind, values[p.name]) for p in parameters)
+            inputs[check_arguments(own, parameters)] = file
     try:
         check_proofs(proofs, inputs, proof)
     except FormError as error:
@@ -252,7 +266,7 @@ def check_functions(
     cases: Mapping[str, Case],
     identity: Identity,
 ) -> None:
-    """Reject an input of the case `name` that has the name of another case, `named`.
+    """Reject an input of the case `name` if its file has the name of another case, `named`.
 
     A run would not use this input. Each file has the functions for which the input was found, and
     a hash depends on their names. Two cases can have the same model, or even the same functions.

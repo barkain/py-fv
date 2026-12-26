@@ -143,13 +143,16 @@ def lines_of_replay(name: str, result: Replay) -> list[str]:
             lines.append(f"  the model {shown(item.model)}, and the code {shown(item.code)}")
         lines += [f"  {item.reason}"] if item.reason else []
         lines += [f"  saved in {item.saved_as}"] if item.saved_as else []
-    if result.others:
-        lines.append(f"Not used: {len(result.others)} inputs of other cases")
-        unclear = {(given.file, given.case) for given in result.others if not given.is_current}
-        lines += [
-            f"  {file}: check the name {case}, because this case has other functions now"
-            for file, case in sorted(unclear)
-        ]
+    own = sum(given.case == name for given in result.unused)
+    if own:
+        lines.append(f"Not used: {own} inputs of {name} in the folder of --save")
+    if others := len(result.unused) - own:
+        lines.append(f"Not used: {others} inputs of other cases")
+    unclear = {(given.file, given.case) for given in result.unused if not given.is_current}
+    lines += [
+        f"  {file}: check the name {case}, because this case has other functions now"
+        for file, case in sorted(unclear)
+    ]
     lines.append("This is not a proof. Run the check again without --replay.")
     head = f"{name}: {result.summary} ({equal}/{len(result.items)} inputs are equal)"
     return [head, *indented(short(line) for line in lines)]
@@ -299,7 +302,7 @@ def replay_as_json(result: Replay) -> dict[str, Any]:
             }
             for item in result.items
         ],
-        "inputs_of_other_cases": [asdict(given) for given in result.others],
+        "unused_inputs": [asdict(given) for given in result.unused],
     }
 
 

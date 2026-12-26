@@ -71,7 +71,7 @@ class Item:
 @dataclass(frozen=True, slots=True)
 class Replay:
     items: tuple[Item, ...]
-    others: tuple[Unused, ...] = ()
+    unused: tuple[Unused, ...] = ()
     reports: tuple[Source, ...] = ()
 
     @property
@@ -150,21 +150,33 @@ def prepare(given: Input, identity: Identity) -> tuple[Argument, ...] | Item:
 def run_twice(
     tree: Tree, case: Case, identity: Identity, arguments: tuple[Argument, ...], seconds: int
 ) -> Runs:
-    """Run the model and the code in new processes, two times each."""
+    """Run the model and the code in new processes, two times each.
+
+    Only the second process of each function also imports the other functions, in the order of the
+    proof. So the first one shows what the function does alone. The second one shows if another
+    module changes a value, or if it loads a class again.
+    """
     functions = {"the model": (case.model, case.code), "the code": (case.code, case.model)}
+    modules = tuple(reference.partition(":")[0] for reference in case.references)
     rounds = []
     for number in range(2):
         found = {}
         for name, (function, other) in functions.items():
             place = identity.functions.get(other)
             identifier = uuid.uuid4().hex
-            trial = Trial(identifier, tree, function, arguments, identity.files, seconds, place)
+            request = (identifier, tree, function, arguments, identity.files, seconds)
+            trial = Trial(*request, first=modules if number else (), other=place)
             try:
                 found[name] = run_trial(trial, show=number == 0)
             except TrialError as error:
                 return Runs(problem=(Outcome.FAILED, f"{name}: {error}"))
         rounds.append(found)
     first, second = rounds
+    try:
+        for name in functions:
+            check_classes(first[name], second[name])
+    except OutcomeError as error:
+        return Runs(problem=(Outcome.FAILED, f"no comparison is possible: {error}"))
     problems = [
         (Outcome.UNSTABLE, f"{name} {shown(first[name])}, and then it {shown(second[name])}")
         for name in functions

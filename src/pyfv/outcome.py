@@ -51,7 +51,10 @@ def value_as_data(value: Any, is_known: Callable[[type], bool], depth: int = 0) 
     fields = vars(kind).get("__dataclass_fields__")
     if type(fields) is not dict or depth == DEEPEST or not is_known(kind):
         return {"type": OTHER, "class": name_of(kind)}
-    parts = {name: object.__getattribute__(value, name) for name in fields}
+    try:
+        parts = {name: object.__getattribute__(value, name) for name in fields}
+    except AttributeError as error:  # for example, from `object.__new__`
+        raise OutcomeError(f"a field of {name_of(kind)} has no value") from error
     return {
         "type": "record",
         "class": name_of(kind),

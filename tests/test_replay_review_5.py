@@ -241,7 +241,7 @@ def test_a_genuine_report_after_a_change_of_the_registration(shared: Path, tmp_p
     save(shared, 1, ONE)
     write(tmp_path / "saved", report_of(shared))
     found = replayed(replay(shared, "saved")[2])
-    [unused] = found["inputs_of_other_cases"]
+    [unused] = found["unused_inputs"]
     expected = {"file": "saved/report.json", "case": "g", "goal": "result equals the model"}
     assert unused == expected | {"is_current": True}
     assert "check the name" not in pyfv(shared, *F, "--replay", "saved").stdout
@@ -250,7 +250,7 @@ def test_a_genuine_report_after_a_change_of_the_registration(shared: Path, tmp_p
     edit(shared / "pyproject.toml", old + '"reference:f"', old + '"second:f"')
     exit_code, _, report = replay(shared, "saved")
     assert (exit_code, outcomes(report)) == (0, ["equal"])
-    assert replayed(report)["inputs_of_other_cases"] == [expected | {"is_current": False}]
+    assert replayed(report)["unused_inputs"] == [expected | {"is_current": False}]
     lines = pyfv(shared, *F, "--replay", "saved").stdout.splitlines()
     message = "saved/report.json: check the name g, because this case has other functions now"
     assert lines[-3:-1] == ["  Not used: 1 inputs of other cases", f"    {message}"]

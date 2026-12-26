@@ -502,7 +502,7 @@ def test_failed_goals_of_another_case(tmp_path: Path) -> None:
     (project / "other.py").write_text(CODE.format("x + 1"))
     write(tmp_path / "saved", failed_report(project))
     exit_code, _, report = replay(project, "saved")
-    assert (exit_code, len(replayed(report)["inputs_of_other_cases"])) == (0, 1)
+    assert (exit_code, len(replayed(report)["unused_inputs"])) == (0, 1)
 
 
 # --- The first process stops after its answer --------------------------------------------------

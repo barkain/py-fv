@@ -434,7 +434,7 @@ def test_two_cases_with_the_same_model(folder: tuple[Path, Json], is_same: bool)
     exit_code, _, report = replay(project, "saved")
     found = replayed(report)
     assert (exit_code, sorted(outcomes(report))) == (1, ["different", "equal"])
-    assert (found["confirmation"], len(found["inputs_of_other_cases"])) == ("unavailable", 1)
+    assert (found["confirmation"], len(found["unused_inputs"])) == ("unavailable", 1)
 
 
 @pytest.mark.parametrize(
@@ -473,7 +473,7 @@ def test_a_genuine_report_with_a_case_without_goals(
     assert empty["methods"]["prove"] == proof | {"not_compared": []}
     file = tmp_path / write(tmp_path / "folder", report)
     found = replayed(replay(project, str(file))[2])
-    assert (found["confirmation"], len(found["inputs_of_other_cases"])) == (
+    assert (found["confirmation"], len(found["unused_inputs"])) == (
         "confirmed",
         4,
     )  # g, empty, unknown and loop

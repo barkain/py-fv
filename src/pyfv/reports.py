@@ -13,7 +13,7 @@ from typing import Any
 from pyfv.base import Comparison, OldModel, Summary
 from pyfv.config import Case
 from pyfv.evaluation import Question, broken_goals
-from pyfv.proving import Report, Translation
+from pyfv.proving import Report, Translation, name_of_goal
 from pyfv.schema import REPORT, check_form
 from pyfv.solve import Answer, Check, Status, combine
 from pyfv.strict_json import FormError, require
@@ -255,6 +255,13 @@ def report_in(name: str, proof: dict[str, Any], *, is_old: bool) -> Report:
     checks = tuple(check_in(goal, is_old=is_old) for goal in proof["goals"])
     is_count = proof["goal_count"] == len(checks)
     require(is_count, f"{name}: goal_count is not the number of goals")
+    witnesses = [check.witness for check in checks if check.witness]
+    parameters = {
+        tuple((given.name, given.kind, type(given.value)) for given in witness.arguments)
+        for witness in witnesses
+        if witness.status is WitnessStatus.CANDIDATE
+    }
+    require(len(parameters) < 2, f"{name}: the goals have different parameters")
     report = Report(checks, shared=tuple(proof["not_compared"]))
     if summary in WITHOUT_GOALS:
         is_correct = not checks and reason not in (None, report.reason)
@@ -284,14 +291,15 @@ def check_in(goal: dict[str, Any], *, is_old: bool) -> Check:
         is_result, path = goal["is_result"], goal.get("result_path")
         is_correct = is_old or is_result == (path is not None)
         require(is_correct, "is_result and result_path do not agree")
+        is_correct = path is None or goal["name"] == name_of_goal(".".join(["result", *path]))
+        require(is_correct, "the name of the goal and result_path do not agree")
         witness = witness_in(goal["witness"])
         require(is_possible(witness, answers, is_inside_loop), "the witness is not possible")
-        for argument in witness.arguments if witness else ():  # z3 can leave out a value
-            text = str(argument.value)
-            is_same = example.get(argument.name, text) == text
-            require(
-                is_same, f"display_values and the witness have different values of {argument.name}"
-            )
+        if witness and witness.status is WitnessStatus.CANDIDATE:
+            exact = {argument.name: str(argument.value) for argument in witness.arguments}
+            for name, text in example.items():  # z3 can leave out a value
+                reason = f"display_values and the witness have different values of {name}"
+                require(exact.get(name) == text, reason)
         return Check(*known, is_result, witness, tuple(path or ()))
     except ValueError as error:
         raise FormError(f"{goal['name']}: {error}") from error

@@ -49,9 +49,21 @@ class Parameter:
 
 @dataclass(frozen=True, slots=True)
 class Argument:
+    """An exact value for a parameter. `True == 1` in Python, but here the type counts too."""
+
     name: str
     kind: str
     value: Exact
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Argument) and self.exact == other.exact
+
+    def __hash__(self) -> int:
+        return hash(self.exact)
+
+    @property
+    def exact(self) -> tuple[object, ...]:
+        return self.name, self.kind, type(self.value), self.value
 
 
 class WitnessStatus(StrEnum):

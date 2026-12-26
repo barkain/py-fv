@@ -4,6 +4,7 @@ Without the exact reason, a test can pass although its rule does not exist: anot
 schema then rejects the report.
 """
 
+import copy
 import json
 import re
 from pathlib import Path
@@ -20,6 +21,7 @@ from pyfv.strict_json import FormError
 
 MISSING = object()
 CASE, PROOF = "subjects.0", "subjects.0.methods.prove"
+FAILED = f"{PROOF}.goals.2"  # in `failed.json`
 OPTIONS, UNCHANGED, ITEM = "run.options", "comparison.items.0", "comparison.items.1"
 OLD_MODEL = f"{ITEM}.old_model"
 NOT_RUN: Json = {"summary": "NOT RUN"}
@@ -111,6 +113,11 @@ CONTRADICTIONS: list[tuple[str, str, Json]] = [
         STOPPED
         | {f"{PROOF}.summary": "NOT CHECKED", f"{PROOF}.reason": "x"}
         | {f"{PROOF}.goals": [], f"{PROOF}.goal_count": 0, "complete": True},
+    ),
+    (
+        "result equals the model: the name of the goal and result_path do not agree",
+        "failed",
+        {f"{FAILED}.result_path": ["price"]},
     ),
     ("scope is not correct", "proved", {f"{OPTIONS}.only": None}),
     (
@@ -254,6 +261,32 @@ def test_only_a_candidate_is_an_exact_input() -> None:
     [goal] = [each for each in goals_in(report) if each["witness"]]
     goal["witness"] = {"status": "unavailable", "reason": "no values", "arguments": []}
     assert arguments_of(report) == []
+
+
+def test_the_arguments_of_a_changed_witness() -> None:
+    """The other parts of the report show the names, and the arguments of the other goals."""
+    report = report_in("failed")
+    goal = goals_in(report)[-1]
+    price, paid = goal["witness"]["arguments"]
+    for arguments in ([], [price], [price, paid | {"name": "x"}]):
+        goal["witness"]["arguments"] = arguments
+        with pytest.raises(FormError, match="display_values and the witness have different values"):
+            proofs_in(report)
+    goal["witness"]["arguments"], goal["display_values"] = [price, paid], {}
+    assert proofs_in(report), "z3 can leave out a value"
+    other = copy.deepcopy(goal)
+    goals_in(report).append(other)
+    report["subjects"][0]["methods"]["prove"]["goal_count"] += 1
+    is_true = {"type": "bool", "value": True}
+    changes = [paid | {"kind": "keyword_only"}, paid | is_true, paid | {"name": "x"}]
+    for arguments in ([], *([price, change] for change in changes)):
+        other["witness"]["arguments"] = arguments
+        with pytest.raises(FormError, match="^billing: the goals have different parameters$"):
+            proofs_in(report)
+    reason = "paid has no exact value"
+    other["witness"] = {"status": "incomplete", "reason": reason, "arguments": []}
+    other["display_values"] = {"price": "2"}
+    assert proofs_in(report), "only a candidate has all values"
 
 
 def test_the_field_of_the_result_and_the_version() -> None:

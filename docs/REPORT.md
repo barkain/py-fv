@@ -96,7 +96,7 @@ With [`--replay`](REPLAY.md), `methods.replay` contains the result, and `methods
 | `inputs[].confirms_goal` | `true` if this input shows the failure of exactly this goal, for exactly the program of the report. |
 | `confirmation` | The fact `replay` for the [strict rules](GATE.md). It is `confirmed` only if `confirms_goal` is `true` for each entry. It says nothing about the end of the run. So also look at `exit_code` and `issues`. |
 | `reports` | Each JSON report that gave an input, with its SHA-256 hash. The confirmation is only about these files. A report that says that the case is proved is not in the list. |
-| `inputs_of_other_cases` | One entry for each input that belongs to another case, with its `file`, `case` and `goal`. This run did not use them. If `is_current` is `false`, the file has other functions than the ones that are registered for its case now. Then a person must check [the name of the case](REPLAY.md#the-name-of-a-case). |
+| `unused_inputs` | One entry for each input that did not run, with its `file`, `case` and `goal`. It belongs to another case, or it is in the folder of `--save`. If `is_current` is `false`, the file has other functions than the ones that are registered for its case now. Then a person must check [the name of the case](REPLAY.md#the-name-of-a-case). |
 
 A confirmation belongs only to the program with the same `fingerprints.program`. After each change of the code, the proof must run again. A confirmation also belongs only to the reports in `reports`. The replay guide lists [what a program must check](REPLAY.md#use-a-confirmation-in-another-program) before it uses a confirmation.
 

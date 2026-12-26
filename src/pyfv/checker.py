@@ -10,7 +10,6 @@ import os
 import signal
 import sys
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 from subprocess import SubprocessError
 
@@ -110,13 +109,14 @@ def check_replay(
     except (InputError, OSError) as error:
         raise Stop(Issue("invalid_input", str(error))) from error
     folder, saved = Path(options.save) if options.save is not None else None, {}
+    known = given
     try:
         if folder and os.path.lexists(folder):
             if not folder.is_dir():
                 raise InputError(f"{folder} is not a folder")
             before = read_inputs(folder, name, cases)
-            saved = before.saved
-            given = replace(given, arguments=before.arguments | given.arguments)
+            # Its inputs do not run, but its files must not contradict the other ones.
+            known, saved = given | before, before.saved
     except (InputError, OSError) as error:
         raise Stop(Issue("not_saved", f"Cannot save an input: {error}", (subject,))) from error
     if not given.inputs:
@@ -133,7 +133,7 @@ def check_replay(
     if identity.problem:
         raise Stop(Issue("program_error", identity.problem, (subject,)))
     try:
-        check_reports(given, name, cases, identity, answer.cases[name])
+        check_reports(known, name, cases, identity, answer.cases[name])
     except InputError as error:
         raise Stop(Issue("invalid_input", str(error), (subject,))) from error
     except (EvaluationError, OSError) as error:
@@ -146,7 +146,9 @@ def check_replay(
             items = save_differences(folder, saved, case, identity, items, given.reports)
         except (InputError, OSError) as error:
             problem = Issue("not_saved", f"Cannot save an input: {error}", (subject,))
-    subject.result = Replay(tuple(items), given.unused(cases), given.used_reports)
+    used = {item.saved_as for item in items}
+    unused = tuple(each for each in known.unused(cases) if each.file not in used)
+    subject.result = Replay(tuple(items), unused, given.used_reports)
     show(lines_of(subject))
     if problem:
         raise Stop(problem)

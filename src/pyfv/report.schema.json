@@ -864,7 +864,7 @@
         "confirmation",
         "reports",
         "inputs",
-        "inputs_of_other_cases"
+        "unused_inputs"
       ],
       "properties": {
         "summary": {
@@ -913,8 +913,8 @@
             "$ref": "#/$defs/replayed_input"
           }
         },
-        "inputs_of_other_cases": {
-          "description": "One entry for each input that belongs to another case. This run did not use them.",
+        "unused_inputs": {
+          "description": "One entry for each input that did not run. It belongs to another case, or it is in the folder of `--save`.",
           "type": "array",
           "items": {
             "type": "object",
