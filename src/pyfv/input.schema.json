@@ -34,12 +34,17 @@
       "$ref": "report.schema.json#/$defs/outcome"
     },
     "origin": {
-      "description": "Where the input comes from. py-fv reads only `program`. Another program can add fields, for example a commit.",
+      "description": "Where the input comes from. py-fv reads `references` and `program`. Another program can add fields, for example a commit.",
       "type": "object",
       "required": [
+        "references",
         "program"
       ],
       "properties": {
+        "references": {
+          "description": "The registered functions of the program that failed. They show to which case the file belongs.",
+          "$ref": "report.schema.json#/$defs/references"
+        },
         "program": {
           "description": "`fingerprints.program` of the program that failed.",
           "type": [
@@ -48,19 +53,45 @@
           ],
           "pattern": "^[0-9a-f]{64}$"
         },
-        "goals": {
-          "description": "The failed goals.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
         "code": {
-          "description": "What the code did.",
+          "description": "What the code of this program did.",
           "$ref": "report.schema.json#/$defs/outcome"
         },
         "python": {
           "type": "string"
+        },
+        "reports": {
+          "description": "The reports with this input. Each one has its own goals. If its `program` is another hash, then its goals say nothing about the program above.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "sha256",
+              "program",
+              "goals"
+            ],
+            "properties": {
+              "sha256": {
+                "description": "The hash of the file.",
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "program": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "goals": {
+                "description": "The goals of this report that are not proved.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
         }
       }
     }

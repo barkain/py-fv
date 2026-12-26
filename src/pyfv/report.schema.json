@@ -217,27 +217,7 @@
           "type": "string"
         },
         "references": {
-          "description": "The registration.",
-          "type": "object",
-          "required": [
-            "code",
-            "model",
-            "rules"
-          ],
-          "properties": {
-            "code": {
-              "type": "string"
-            },
-            "model": {
-              "type": "string"
-            },
-            "rules": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
+          "$ref": "#/$defs/references"
         },
         "required": {
           "const": [
@@ -357,6 +337,29 @@
               ]
             }
           }
+        }
+      }
+    },
+    "references": {
+      "description": "The registered functions of a case.",
+      "type": "object",
+      "required": [
+        "code",
+        "model",
+        "rules"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "rules": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -911,9 +914,37 @@
           }
         },
         "inputs_of_other_cases": {
-          "description": "The number of entries that belong to other cases. This run did not use them.",
-          "type": "integer",
-          "minimum": 0
+          "description": "One entry for each input that belongs to another case. This run did not use them.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "file",
+              "case",
+              "goal",
+              "is_current"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "case": {
+                "type": "string"
+              },
+              "goal": {
+                "description": "The failed goal of a report. It is null for a saved input, and for a proof without goals.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "is_current": {
+                "description": "True if the file has the functions that are registered for this case now. If it is false, a person must check the name of the case.",
+                "type": "boolean"
+              }
+            }
+          }
         }
       }
     },

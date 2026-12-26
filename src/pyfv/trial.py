@@ -122,15 +122,14 @@ def is_from_source(cls: type, files: Digests, before: dict[str, dict[str, Any]])
     """Return True if a class is exactly the one in a file that the checker knows.
 
     The proof uses the same rule for each class of the model. `before` has the names of each module
-    before the call. The function can load a module again, and the rest of the program then still
-    uses the first class.
+    before the call. The function can load a module again, also one that it loaded itself. So only a
+    class from before the call is certain.
     """
     try:
         with one_proof() as proof:
             class_node(cls)
-        module, name = cls.__module__, cls.__name__
-        is_first = module not in before or before[module].get(name) is cls
-        return is_first and all(files.get(m) == digest_of(m) for m in proof.modules)
+        is_certain = before[cls.__module__].get(cls.__name__) is cls
+        return is_certain and all(files.get(m) == digest_of(m) for m in proof.modules)
     except Exception:  # the function can change everything in this process
         return False
 

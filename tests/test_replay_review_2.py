@@ -209,7 +209,7 @@ STOPPED = top(complete=False, issues=[ISSUE], exit_code=2, next_action="hold")
 UNKNOWN = {"z3": "no answer", "cvc5": "refuted"}
 NO_VALUES = witness(**NO_INPUT)
 ITEM: Json = {"kind": "case", "name": "f", "summary": "MODEL CHANGED", "needs_approval": True}
-ITEM |= {"details": [], "omitted_details": 0, "old_model": None}
+ITEM |= {"details": ["reference.py"], "omitted_details": 0, "old_model": None}
 COMPARED: Json = {"status": "changed", "commit": "0" * 40, "needs_approval": True, "items": [ITEM]}
 REPLAY = {"prove": {"summary": "NOT RUN"}, "replay": {"summary": "SAME RESULTS"}}
 DETAILS: Json = {"details": [], "omitted_details": 0}
@@ -380,7 +380,7 @@ def test_a_report_that_py_fv_can_write(
     assert len(read(tmp_path / path, "f", "g").inputs) == inputs
 
 
-GOALS, FUNCTIONS = "its goals are not the goals of this program", "it names other functions"
+GOALS, FUNCTIONS = "its goals are not the goals of this program", "its functions do not belong"
 NAMES = {"code": "implementation:f", "model": "reference:f", "rules": None}
 CONTRADICTIONS: dict[str, tuple[str, Change]] = {
     "another not_compared": (GOALS, proof(not_compared=["reference.core"])),
@@ -502,7 +502,7 @@ def test_failed_goals_of_another_case(tmp_path: Path) -> None:
     (project / "other.py").write_text(CODE.format("x + 1"))
     write(tmp_path / "saved", failed_report(project))
     exit_code, _, report = replay(project, "saved")
-    assert (exit_code, replayed(report)["inputs_of_other_cases"]) == (0, 1)
+    assert (exit_code, len(replayed(report)["inputs_of_other_cases"])) == (0, 1)
 
 
 # --- The first process stops after its answer --------------------------------------------------

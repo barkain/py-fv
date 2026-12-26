@@ -45,10 +45,11 @@ def replay(project: Path, source: str) -> tuple[int, str, Json]:
 
 def save(project: Path, value: int, expected: Json, name: str = "saved") -> None:
     """Save an input for the present model."""
-    hashes = report_of(project)["subjects"][0]["fingerprints"]
-    argument = {**NUMBER, "value": str(value)}
-    folder = project.parent / name
-    inputs.save(folder, {}, "f", hashes["specification"], [argument], expected, {"program": None})
+    [subject] = report_of(project, *F)["subjects"]
+    specification = subject["fingerprints"]["specification"]
+    arguments = [{**NUMBER, "value": str(value)}]
+    origin = {"references": subject["references"], "program": None}
+    inputs.save(project.parent / name, {}, "f", specification, arguments, expected, origin)
 
 
 def returns(value: int) -> Json:
@@ -411,7 +412,7 @@ def test_a_full_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(Path, "open", lambda file, mode: Full(io.FileIO(file, mode)))
     with pytest.raises(OSError, match="No space"):
-        inputs.save(tmp_path / "saved", {}, "f", "0" * 64, [NUMBER], ONE, {"program": None})
+        inputs.save(tmp_path / "saved", {}, "f", "0" * 64, [NUMBER], ONE, {})
     assert [*(tmp_path / "saved").iterdir()] == []
 
 

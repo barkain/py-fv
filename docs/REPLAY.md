@@ -84,12 +84,12 @@ A report about the case gives one result for each goal that is not proved, and a
 - **One process for each run.** The model and the code never share a process. py-fv runs both two times, so one input needs four new processes. Both functions must do the same in both runs.
 - **The checker decides.** The processes with your functions only send back what happened, as data with exact types. The process that compares never imports the project.
 - **Exact types.** `True` and `1` are different results. For an error, only its class counts, and not its text.
-- **Exact classes.** Two processes can only compare the name of a class. So py-fv compares each dataclass in a result with its source file, with the same check as in the proof. For example, `importlib.reload` makes a second class with the same name. Two records of these classes are never equal in Python, also with equal fields. The result is then `failed`.
+- **Exact classes.** Two processes can only compare the name of a class. So py-fv compares each dataclass in a result with its source file, with the same check as in the proof. For example, `importlib.reload` makes a second class with the same name. Two records of these classes are never equal in Python, also with equal fields. The result is then `failed`. It is also `failed` if the function itself imports the module of the class, because py-fv cannot know if this is the first import.
 - **Each goal alone.** Two goals can fail for different fields of a result. An input confirms a goal only if exactly the field of this goal is different.
 - **Checked before a run.** The arguments must agree with the names, types and limits of the present model. A text from a file never becomes Python code.
 - **The correct files.** Each process compares the hashes of its files with the ones that the checker knows. It also compiles the source again, and never uses old bytecode from `__pycache__`.
-- **The correct report.** Each file must have the form of its [schema](../src/pyfv/report.schema.json). Then py-fv calculates each part again that it can calculate. For example, the answers of the solvers give the status of a goal, all goals give the summary, and all summaries give the exit code. The values for a person must also be the exact ones of the input. If a part is missing or different, the exit code is 2. So one changed part can never hide a failed goal.
-- **The correct goals.** A report about the present program must contain exactly the goals of this program. Each input must break its own goal. No input can break a proved goal, also not a saved one, or one for an older program or an older model. py-fv puts the values into the goals for this, so no solver searches. This work has its own process, because z3 can stop it if there is not enough memory. If a report contradicts the program, the exit code is 2. A report about another program confirms nothing.
+- **The correct report.** Each file must be strict JSON in UTF-8, so `NaN` is not permitted. It must have the form of its [schema](../src/pyfv/report.schema.json). Then py-fv calculates each part again that it can calculate. For example, the answers of the solvers give the status of a goal, all goals give the summary, and all summaries give the exit code. The values for a person must also be the exact ones of the input. If a part is missing or different, the exit code is 2. So one changed part can never hide a failed goal.
+- **The correct goals.** A report about the present program must contain exactly the goals of this program. Each input must break its own goal. No input can break a proved goal. For this check, py-fv uses each exact input in the files, if the function can have these arguments: also a saved input, an input of another case, of an older program or of an older model, and the inputs in the folder of `--save`. py-fv puts the values into the goals for this, so no solver searches. This work has its own process, because z3 can stop it if there is not enough memory. If a report contradicts the program, the exit code is 2. A report about another program confirms nothing.
 - **Two independent functions.** Code that calls its own model always gives the same result. py-fv cannot translate each code, so it also looks at what runs: the model must not start in the process of the code, also not through another name of its file. The opposite is also not permitted.
 
 These limits apply to each process, also to the one that finds the hashes before the first run:
@@ -108,10 +108,13 @@ After each run, py-fv also stops the programs that the function started.
 A file with a wrong name for its case would lose its inputs, because a run uses only the inputs of one case. So the exit code is 2 in these situations:
 
 - A file contains a case that `pyproject.toml` does not register. For example, somebody changed the name of the case.
-- A file has the functions or the hashes of the selected case, but the name of another case. Two cases with the same model are permitted.
+- A file has the functions of the selected case, but the name of another case. Two cases with the same model are permitted.
+- The hashes of a file belong to the selected case, but the functions in this file are different.
 - A report about all cases, or about the selected case, has no result for this case. For example, the run stopped before the proof.
 
 Write a new report, or correct the name in the saved input. If a case does not exist any more, delete its files in the same reviewed change.
+
+A run shows the number of inputs of other cases. Sometimes a file has other functions than the ones that are registered for its case now. For example, a function moved to another module. Then py-fv cannot know if the name is correct. So it shows the file and the name, and a person must check them.
 
 py-fv also rejects the report of a replay. Its inputs come from another file, so use that one.
 
@@ -121,13 +124,13 @@ A saved input is a small JSON file. [`input.schema.json`](../src/pyfv/input.sche
 
 - **`specification`** is a hash of the model, its rules, and all their types and helpers. Comments, formatting, the folder and the version of Python do not change it.
 - **`expected`** is what the model returned. The model must return it again.
-- **`origin`** says where the input comes from: the goals, the result of the code, and a hash of the program that failed. Another program can add more fields here, for example the commit.
+- **`origin`** says where the input comes from. `references` contains the registered functions, `program` is the hash of the program that failed, and `code` is what this program did. Each entry of `reports` has the hash of a report and its goals. The report can be about another program. Then its goals say nothing about the program that failed here, so each entry also has the hash of its own program. Another program can add more fields to `origin`, for example the commit.
 
 Put the files into your repository, and let a person review them. Protect the folder: if somebody deletes a file, py-fv cannot know this. A coding agent must not have write access to it.
 
 **When the model changes**, its saved inputs become `stale`, and the exit code is 2. This also happens if only another function in the same file changes. Review each input, and decide:
 
-- The input is still useful: change `specification` to the new hash, and `expected` to the new correct result. The new hash is in the JSON report of a normal check, in `fingerprints.specification`.
+- The input is still useful: change `specification` to the new hash, and `expected` to the new correct result. The new hash is in the JSON report of a normal check, in `fingerprints.specification`. If the model has another name now, also correct `origin.references`.
 - The input is not valid any more: delete the file in the same reviewed change.
 
 ## Use a confirmation in another program
@@ -145,12 +148,17 @@ For example, a CI job can start a coding agent for a failure that is real. The v
 7. **A saved regression.** Each entry has a file in `saved_as`. This file has the same arguments and the same `specification`.
 8. **The strict rules.** Their action is `repair`. For example, an open goal gives `investigate`. See [GATE.md](GATE.md).
 
+The job must have a fixed plan: the project, all required cases and systems with their registered functions, the approved commit, and the files that a repair can change. Nobody who writes the repair can change this plan.
+
 **After the repair**, it must check:
 
-1. **The same specification.** `fingerprints.specification` is still the approved hash. An agent can also change the model until it agrees with the wrong code. The proof then passes, and only this check, `--base` and the `stale` regressions show the change.
-2. **The regressions.** No saved file is missing or changed, and their replay stops with the exit code 0.
-3. **The complete proof.** A normal run without `--only` and without `--replay` stops with the exit code 0. A regression is only one input.
-4. **Independent helpers.** `not_compared` in the report of the proof is empty, or a person approved it. A function in `not_compared` is a helper of both sides. If the code calls a helper of the model for the complete calculation, each comparison gives equal results.
+1. **Only permitted files.** The repair changes only the files in the plan. `pyproject.toml`, the models, the rules, their types and the saved inputs are never in this list. A change of the registration needs the review of a person who did not write the repair.
+2. **One version.** The replay, the proof and the later merge are about exactly the same commit. `fingerprints.program` of the case is equal in the new reports of the replay and the proof.
+3. **The same functions.** `references` in both new reports are exactly the functions in the plan. A regression works for each function that is registered for the case. So somebody can register a correct copy, and all other checks pass. But the program still uses the wrong function.
+4. **The same specification.** `fingerprints.specification` is still the approved hash. An agent can also change the model until it agrees with the wrong code. The proof then passes, and only this check, `--base` and the `stale` regressions show the change.
+5. **The regressions.** No saved file is missing or changed, and their replay stops with the exit code 0.
+6. **The complete proof.** A normal run with `--base` and the approved commit stops with the exit code 0, and `subjects` contains everything in the plan. This run does not use `--only`, `--replay` or `--accept-model-changes`. It uses `--tla` if the plan contains a system. A regression is only one input. The option `--base` gives the exit code 3 if the registration of a case changed, or if a case is missing.
+7. **Independent helpers.** `not_compared` in the report of the proof is empty, or a person approved it. A function in `not_compared` is a helper of both sides. If the code calls a helper of the model for the complete calculation, each comparison gives equal results.
 
 ## Limits
 

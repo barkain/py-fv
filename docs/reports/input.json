@@ -23,16 +23,27 @@
     }
   },
   "origin": {
-    "goals": [
-      "result equals the model"
-    ],
+    "references": {
+      "code": "shop.billing:additional_charge",
+      "model": "models.billing:additional_charge",
+      "rules": null
+    },
+    "program": "5ada69d817edcb02dd6d33e747401dda0340f40ee7746ef154e6c596c17bf0d9",
     "code": {
       "returned": {
         "type": "int",
         "value": "2"
       }
     },
-    "program": "5ada69d817edcb02dd6d33e747401dda0340f40ee7746ef154e6c596c17bf0d9",
-    "python": "3.13.18"
+    "python": "3.13.18",
+    "reports": [
+      {
+        "sha256": "ed2ee048e7c1901ccd01579706ea5e3b323de32dc822af37672796ab7305eec8",
+        "program": "5ada69d817edcb02dd6d33e747401dda0340f40ee7746ef154e6c596c17bf0d9",
+        "goals": [
+          "result equals the model"
+        ]
+      }
+    ]
   }
 }

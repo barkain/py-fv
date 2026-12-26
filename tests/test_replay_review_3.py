@@ -360,8 +360,14 @@ def test_another_name_in_a_report_about_all_cases(folder: tuple[Path, Json], nam
     )
 
 
-@pytest.mark.parametrize("part", ["functions", "program"])
-def test_each_sign_of_a_wrong_name(folder: tuple[Path, Json], part: str) -> None:
+@pytest.mark.parametrize(
+    ("part", "message"),
+    [
+        ("functions", "g is the wrong name for the case f"),
+        ("program", "its functions do not belong to its hashes"),
+    ],
+)
+def test_each_sign_of_a_wrong_name(folder: tuple[Path, Json], part: str, message: str) -> None:
     """After a repair, only the functions are the same. The person can also change them."""
     project, report = folder
     edit(
@@ -375,7 +381,7 @@ def test_each_sign_of_a_wrong_name(folder: tuple[Path, Json], part: str) -> None
     else:
         report["subjects"][0]["references"]["code"] = "other:f"
     write(project.parent / "saved", report)
-    assert rejected(project, "g is the wrong name for the case f")
+    assert rejected(project, message)
 
 
 def test_a_complete_report_without_the_case(folder: tuple[Path, Json]) -> None:
@@ -428,7 +434,7 @@ def test_two_cases_with_the_same_model(folder: tuple[Path, Json], is_same: bool)
     exit_code, _, report = replay(project, "saved")
     found = replayed(report)
     assert (exit_code, sorted(outcomes(report))) == (1, ["different", "equal"])
-    assert (found["confirmation"], found["inputs_of_other_cases"]) == ("unavailable", 1)
+    assert (found["confirmation"], len(found["inputs_of_other_cases"])) == ("unavailable", 1)
 
 
 @pytest.mark.parametrize(
@@ -467,7 +473,7 @@ def test_a_genuine_report_with_a_case_without_goals(
     assert empty["methods"]["prove"] == proof | {"not_compared": []}
     file = tmp_path / write(tmp_path / "folder", report)
     found = replayed(replay(project, str(file))[2])
-    assert (found["confirmation"], found["inputs_of_other_cases"]) == (
+    assert (found["confirmation"], len(found["inputs_of_other_cases"])) == (
         "confirmed",
         4,
     )  # g, empty, unknown and loop
@@ -581,7 +587,7 @@ from pairs import Pair
 def f(x: int) -> Outer:
     return Outer(x, Pair(x, x))
 """
-SAME_NAME = "Python uses another pairs.Pair than its source file"
+SAME_NAME = "it is not certain that both functions use the same pairs.Pair"
 
 
 def with_pairs(folder: Path, model: str = RETURNS_PAIR.format("x", "x")) -> Path:
@@ -594,10 +600,28 @@ def with_pairs(folder: Path, model: str = RETURNS_PAIR.format("x", "x")) -> Path
     return project
 
 
+FIRST_AND_AGAIN = """import importlib
+
+
+def f(x: int) -> "Pair":
+    import pairs
+    return importlib.reload(pairs).Pair(x, x)
+"""
+FIRST_AND_REPLACED = """import dataclasses
+
+
+def f(x: int) -> "Pair":
+    import pairs
+    first = pairs.Pair
+    pairs.Pair = type("Pair", (), {"__annotations__": {"a": int, "b": int}, "__module__": "pairs"})
+    dataclasses.dataclass(frozen=True)(pairs.Pair)
+    return pairs.Pair(x, x)
+"""
 CLASSES = [RELOADED, PATCHED, REPLACED, LATER, DURING, AGAIN, INSIDE]
+CLASSES += [FIRST, FIRST_AND_AGAIN, FIRST_AND_REPLACED]
 
 
-@pytest.mark.parametrize("code", CLASSES, ids=range(7))
+@pytest.mark.parametrize("code", CLASSES, ids=range(10))
 def test_two_classes_with_the_same_name(tmp_path: Path, code: str) -> None:
     """The fields are equal, but the values are not equal in Python."""
     project = with_pairs(tmp_path, *([OUTER_MODEL] if code is INSIDE else []))
@@ -626,17 +650,10 @@ def test_a_class_that_the_proof_does_not_know(tmp_path: Path) -> None:
     assert replayed(report)["inputs"][0]["code"] == {"returned": returned}
 
 
-@pytest.mark.parametrize(
-    "code",
-    [
-        "import pairs, importlib\nimportlib.reload(pairs)\n" + RETURNS_PAIR.format("x", "x"),
-        FIRST,
-    ],
-    ids=["a reload during the import", "an import during the call"],
-)
-def test_the_same_class(tmp_path: Path, code: str) -> None:
-    """The rest of the program uses this class too."""
+def test_the_same_class(tmp_path: Path) -> None:
+    """The module loads the class again before the call. The proof uses this class too."""
     project = with_pairs(tmp_path)
+    code = "import pairs, importlib\nimportlib.reload(pairs)\n" + RETURNS_PAIR.format("x", "x")
     (project / "implementation.py").write_text(code)
     exit_code, _, report = replay(project, "saved")
     assert (exit_code, outcomes(report)) == (0, ["equal"])
@@ -659,9 +676,12 @@ def test_a_class_needs_the_file_that_the_checker_knows(
     monkeypatch.syspath_prepend(tmp_path)
     module = importlib.import_module("pairs_of_a_test")
     files = {module.__name__: digest_of(module.__name__)}
-    assert is_from_source(module.Pair, files, {})
-    assert not is_from_source(module.Pair, {}, {})
-    assert not is_from_source(module.Pair, {module.__name__: (str(tmp_path), "0" * 64)}, {})
+    before = {module.__name__: {"Pair": module.Pair}}
+    assert is_from_source(module.Pair, files, before)
+    assert not is_from_source(module.Pair, files, {})
+    assert not is_from_source(module.Pair, files, {module.__name__: {}})
+    assert not is_from_source(module.Pair, {}, before)
+    assert not is_from_source(module.Pair, {module.__name__: (str(tmp_path), "0" * 64)}, before)
 
 
 # --- The memory of z3 --------------------------------------------------------------------------

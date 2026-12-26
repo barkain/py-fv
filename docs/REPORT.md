@@ -96,7 +96,7 @@ With [`--replay`](REPLAY.md), `methods.replay` contains the result, and `methods
 | `inputs[].confirms_goal` | `true` if this input shows the failure of exactly this goal, for exactly the program of the report. |
 | `confirmation` | The fact `replay` for the [strict rules](GATE.md). It is `confirmed` only if `confirms_goal` is `true` for each entry. It says nothing about the end of the run. So also look at `exit_code` and `issues`. |
 | `reports` | Each JSON report that gave an input, with its SHA-256 hash. The confirmation is only about these files. A report that says that the case is proved is not in the list. |
-| `inputs_of_other_cases` | The number of entries that belong to other cases. This run did not use them. |
+| `inputs_of_other_cases` | One entry for each input that belongs to another case, with its `file`, `case` and `goal`. This run did not use them. If `is_current` is `false`, the file has other functions than the ones that are registered for its case now. Then a person must check [the name of the case](REPLAY.md#the-name-of-a-case). |
 
 A confirmation belongs only to the program with the same `fingerprints.program`. After each change of the code, the proof must run again. A confirmation also belongs only to the reports in `reports`. The replay guide lists [what a program must check](REPLAY.md#use-a-confirmation-in-another-program) before it uses a confirmation.
 
@@ -114,7 +114,7 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 | `tool_error` | TLC cannot run, for example because Java is missing. |
 | `base_unavailable` | The comparison with `--base` is not possible. |
 | `nothing_checked` | No selected case or system was checked. Or the path after `--replay` has no input for the case. |
-| `invalid_input` | A file after `--replay` does not exist or is not valid. Or a report contradicts the present program: it has other goals, an input does not break its goal, or an input breaks a proved goal. |
+| `invalid_input` | A file after `--replay` does not exist or is not valid. Or its functions do not belong to its hashes or to its case. Or a report contradicts the present program: it has other goals, an input does not break its goal, or an input breaks a proved goal. |
 | `incomplete_replay` | At least one input is `stale` or `failed`. |
 | `not_saved` | The path after `--save` is not a folder, or py-fv cannot read or write it. Or the folder has another result for the same input. |
 | `replay_unavailable` | `--replay` does not work on Windows. |

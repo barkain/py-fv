@@ -1,7 +1,8 @@
 """Read JSON without a loss, and make objects from it.
 
-The reader of Python accepts two equal names in one object, and it forgets the first one. It also
-makes one character from two escaped surrogates. So two different texts could become equal.
+The reader of Python accepts two equal names in one object, and it forgets the first one. It accepts
+`NaN`, which is not JSON. It also makes one character from two escaped surrogates. So two different
+texts could become equal.
 """
 
 import json
@@ -9,7 +10,7 @@ from contextlib import suppress
 from dataclasses import is_dataclass
 from functools import cache
 from types import UnionType
-from typing import Any, TypeAliasType, Union, get_args, get_origin, get_type_hints
+from typing import Any, NoReturn, TypeAliasType, Union, get_args, get_origin, get_type_hints
 
 
 class FormError(ValueError):
@@ -22,13 +23,20 @@ def encode(content: Any) -> bytes:
 
 
 def decode(data: bytes) -> Any:
-    """Read the data of `encode`, or a JSON file. Raise a ValueError if it is not valid."""
+    """Read the data of `encode`. Raise a ValueError if it is not valid."""
+    return parse(data.decode("utf-8", "surrogatepass"))
+
+
+def parse(text: str) -> Any:
+    """Read one JSON text. Raise a ValueError if it is not valid."""
     try:
-        return json.loads(
-            data.decode("utf-8", "surrogatepass"), object_pairs_hook=without_duplicates
-        )
+        return json.loads(text, object_pairs_hook=without_duplicates, parse_constant=no_constant)
     except RecursionError as error:
         raise ValueError("it has too many levels") from error
+
+
+def no_constant(name: str) -> NoReturn:
+    raise ValueError(f"{name} is not a value of JSON")
 
 
 def without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

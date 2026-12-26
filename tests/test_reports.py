@@ -20,7 +20,8 @@ from pyfv.strict_json import FormError
 
 MISSING = object()
 CASE, PROOF = "subjects.0", "subjects.0.methods.prove"
-OPTIONS, OLD_MODEL = "run.options", "comparison.items.1.old_model"
+OPTIONS, UNCHANGED, ITEM = "run.options", "comparison.items.0", "comparison.items.1"
+OLD_MODEL = f"{ITEM}.old_model"
 NOT_RUN: Json = {"summary": "NOT RUN"}
 SKIPPED: Json = {"summary": "SKIPPED"}
 NO_HASHES: Json = {"specification": None, "program": None}
@@ -48,14 +49,19 @@ def report_in(name: str) -> Any:
     return json.loads((DOCS / f"reports/{name}.json").read_text())
 
 
+def compared(name: str, summary: str, *, needs_approval: bool = True, **parts: Any) -> Json:
+    item = {"kind": "case", "name": name, "summary": summary, "needs_approval": needs_approval}
+    return item | {"details": [], "omitted_details": 0, "old_model": None} | parts
+
+
 def changed(name: str, changes: Json) -> Json:
     """Return a published report with other values at some places. `a.0.b` is a place."""
     report = report_in(name)
     for place, value in changes.items():
-        *path, last = place.split(".")
+        *path, last = [int(step) if step.isdigit() else step for step in place.split(".")]
         part = report
         for step in path:
-            part = part[int(step) if step.isdigit() else step]
+            part = part[step]
         if value is MISSING:
             del part[last]
         else:
@@ -133,7 +139,30 @@ CONTRADICTIONS: list[tuple[str, str, Json]] = [
     ("comparison.commit is not correct", "review", {"comparison.commit": None}),
     ("comparison.needs_approval is not correct", "review", {"comparison.needs_approval": False}),
     ("billing: agrees is not correct", "review", {f"{OLD_MODEL}.agrees": False}),
-    ("billing: kind is not correct", "review", {"comparison.items.1.kind": "system"}),
+    ("billing: kind is not correct", "review", {f"{ITEM}.kind": "system"}),
+    ("billing: needs_approval is not correct", "review", {f"{ITEM}.needs_approval": False}),
+    (
+        "billing: only a changed model has an old model",
+        "review",
+        {f"{ITEM}.summary": "CASE REMOVED", f"{ITEM}.details": []},
+    ),
+    ("billing: details is not correct", "review", {f"{ITEM}.details": []}),
+    ("checkout: details is not correct", "review", {f"{UNCHANGED}.details": ["x"]}),
+    (
+        "comparison.items has a case or a system two times",
+        "review",
+        {UNCHANGED: compared("billing", "NEW CASE", needs_approval=False, details=["x"])},
+    ),
+    (
+        "comparison.items does not agree with the subjects",
+        "review",
+        {ITEM: compared("billing", "CASE REMOVED")},
+    ),
+    (
+        "comparison.items does not agree with the subjects",
+        "review",
+        {f"{OPTIONS}.only": None, "scope": "local"},
+    ),
 ]
 
 

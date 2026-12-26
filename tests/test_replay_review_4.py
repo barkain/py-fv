@@ -11,7 +11,17 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
-from projects import Json, edit, failed_report, outcomes, pyfv, replayed, report_of, write_case
+from projects import (
+    CASE,
+    Json,
+    edit,
+    failed_report,
+    outcomes,
+    pyfv,
+    replayed,
+    report_of,
+    write_case,
+)
 from test_replay import CODE, MODEL, ONE, X_IS_1
 from test_replay_review import F, replay, save
 from test_replay_review_2 import PAIR, RETURNS_PAIR, Change, goals_of, verdict, write
@@ -243,6 +253,7 @@ def test_each_known_input_must_agree_with_a_proof(tmp_path: Path, source: str) -
         save(project, 0, {"returned": {"type": "int", "value": "0"}})
         [file] = [file for file in folder.iterdir() if '"value": "0"' in file.read_text()]
         edit(file, '"case": "f"', '"case": "g"')
+        edit(file, '"implementation:f"', '"other:f"')
         text = 'g = { code = "other:f", model = "reference:f" }\nf = {'
         edit(project / "pyproject.toml", "f = {", text)
         (project / "other.py").write_text(MODEL)
@@ -451,7 +462,7 @@ def test_another_model_is_more_important_than_a_missing_input(helper: tuple[Path
 
 def test_no_hash_is_not_a_known_hash() -> None:
     """A report of an older version has no hash, and an unreadable model has none too."""
-    given = Input("report.json", "f", None, None, (X_IS_1,))
+    given = Input("report.json", "f", None, None, CASE, (X_IS_1,))
     ready = prepare(
         given, Identity(parameters=(Parameter("x", "x", "positional_or_keyword", "int"),))
     )

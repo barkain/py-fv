@@ -18,10 +18,10 @@ from typing import Any, NoReturn
 from pyfv.config import Case
 from pyfv.outcome import Data, OutcomeError, check_outcome, is_comparable, is_different
 from pyfv.proving import Translation
-from pyfv.reports import Proof, check_proofs, proofs_in
+from pyfv.reports import Proof, arguments_of, check_proofs, proofs_in
 from pyfv.schema import INPUT, check_form
 from pyfv.solve import Check, Status
-from pyfv.strict_json import FormError, decode, require
+from pyfv.strict_json import FormError, parse, require
 from pyfv.witness import Argument, WitnessError, WitnessStatus, arguments_in, check_arguments
 from pyfv.worker import Identity
 
@@ -46,13 +46,13 @@ class Input:
     case: str  # the name in the file
     specification: str | None  # the hash for which the input was found
     program: str | None  # the hash of the program that failed
+    functions: Case  # the functions for which the input was found
     # Not compared with the parameters of the model yet. None if the file has no exact input.
     arguments: tuple[Argument, ...] | None = None
     problem: str | None = None  # why no comparison of results is possible
     goal: str | None = None  # None for a saved input
     path: tuple[str, ...] = ()  # the field of the result that the goal compares
     expected: Data | None = None  # what the model did, for a saved input
-    functions: Case | None = None  # the functions in the report
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,17 +65,37 @@ class Source:
 
 
 @dataclass(frozen=True, slots=True)
+class Unused:
+    """An input of another case."""
+
+    file: str
+    case: str
+    goal: str | None
+    # The file has the functions that are registered for this case now. If not, nobody can know if
+    # the name of the case is still the original one.
+    is_current: bool
+
+
+@dataclass(frozen=True, slots=True)
 class Found:
     inputs: tuple[Input, ...]
     others: tuple[Input, ...]  # of other cases
     reports: tuple[Source, ...] = ()
     saved: dict[str, Input] = field(default_factory=dict)  # key -> a saved input of any case
+    # Each exact input that this run read -> its file, also for another case or an older model.
+    arguments: dict[tuple[Argument, ...], str] = field(default_factory=dict)
 
     @property
     def used_reports(self) -> tuple[Source, ...]:
         """Return each report that gives an input."""
         files = {given.file for given in self.inputs}
         return tuple(report for report in self.reports if report.file in files)
+
+    def unused(self, cases: Mapping[str, Case]) -> tuple[Unused, ...]:
+        return tuple(
+            Unused(given.file, given.case, given.goal, given.functions == cases[given.case])
+            for given in self.others
+        )
 
 
 def read_inputs(place: Path, name: str, cases: Mapping[str, Case]) -> Found:
@@ -85,6 +105,7 @@ def read_inputs(place: Path, name: str, cases: Mapping[str, Case]) -> Found:
     without a message, so each name must be registered.
     """
     inputs, reports, known = list[Input](), list[Source](), dict[str, Input]()
+    exact = dict[tuple[Argument, ...], str]()
     for file in files_in(place):
         try:
             content = read(file)
@@ -95,6 +116,7 @@ def read_inputs(place: Path, name: str, cases: Mapping[str, Case]) -> Found:
                 digest = hashlib.sha256(content).hexdigest()
                 reports += [Source(str(file), digest, p) for p in proofs if p.name == name]
                 inputs += [given for proof in proofs for given in inputs_of(str(file), proof)]
+                exact |= dict.fromkeys(arguments_of(data), str(file))
                 continue
             saved = from_saved(str(file), data)
             require(saved.case in cases, f"the case {saved.case} is not registered")
@@ -105,9 +127,10 @@ def read_inputs(place: Path, name: str, cases: Mapping[str, Case]) -> Found:
             raise InputError(f"{file}: {error}") from error
         known[key] = saved
         inputs.append(saved)
+        exact[saved.arguments or ()] = str(file)
     own = tuple(given for given in inputs if given.case == name)
     others = tuple(given for given in inputs if given.case != name)
-    return Found(own, others, tuple(reports), known)
+    return Found(own, others, tuple(reports), known, exact)
 
 
 def files_in(place: Path) -> list[Path]:
@@ -140,7 +163,7 @@ def read(file: Path) -> bytes:
 
 def parsed(content: bytes) -> dict[str, Any]:
     try:
-        data = decode(content)
+        data = parse(content.decode())
     except ValueError as error:
         raise InputError(f"not a correct JSON file: {error}") from error
     require(type(data) is dict, "expected a JSON object")
@@ -168,16 +191,15 @@ def inputs_of(file: str, proof: Proof) -> list[Input]:
     So a confirmed goal never hides another one that nobody can confirm. A proof that failed without
     any goal gives one input too. So a file disappears only if it says that the case is proved.
     """
-    origin = file, proof.name, proof.specification, proof.program
+    origin = file, proof.name, proof.specification, proof.program, proof.functions
     if proof.problem is not None:
-        return [Input(*origin, None, proof.problem, functions=proof.case)]
+        return [Input(*origin, problem=proof.problem)]
     found = []
     for check in proof.report.failures:
         witness, problem = check.witness, problem_with(proof, check)
         is_exact = witness is not None and witness.status is WitnessStatus.CANDIDATE
         arguments = witness.arguments if witness and is_exact else None
-        goal = check.name, check.path
-        found.append(Input(*origin, arguments, problem, *goal, functions=proof.case))
+        found.append(Input(*origin, arguments, problem, check.name, check.path))
     return found
 
 
@@ -202,37 +224,48 @@ def check_reports(
     input can confirm a goal. A person can still change all parts of a goal together. So a
     confirmation belongs to exactly one file (`Source.digest`).
     """
-    case, program = cases[name], identity.program
-    for given in found.others:
-        if has_wrong_name(given, cases[given.case], case, identity):
-            raise InputError(f"{given.file}: {given.case} is the wrong name for the case {name}")
+    program = identity.program
+    for given in (*found.inputs, *found.others):
+        check_functions(given.file, given, given.case, name, cases, identity)
+    for report in found.reports:  # also a report without any input
+        check_functions(report.file, report.proof, name, name, cases, identity)
     proofs = {
         report.file: report.proof
         for report in found.reports
         if program is not None and report.proof.program == program
     }
     inputs = dict[tuple[Argument, ...], str]()
-    for given in (*found.inputs, *found.others):
-        if given.arguments is not None:  # also an input for an older model
-            with suppress(WitnessError):  # `replay` gives the result `failed` for it
-                arguments = check_arguments(given.arguments, identity.parameters or ())
-                inputs.setdefault(arguments, given.file)
+    for arguments, file in found.arguments.items():
+        with suppress(WitnessError):  # this function cannot have such arguments
+            inputs[check_arguments(arguments, identity.parameters or ())] = file
     try:
-        check_proofs(proofs, inputs, case, proof)
+        check_proofs(proofs, inputs, proof)
     except FormError as error:
         raise InputError(str(error)) from error
 
 
-def has_wrong_name(given: Input, named: Case, case: Case, identity: Identity) -> bool:
-    """Return True if an input belongs to `case`, and not to the case that its file names.
+def check_functions(
+    file: str,
+    found: Input | Proof,
+    named: str,
+    name: str,
+    cases: Mapping[str, Case],
+    identity: Identity,
+) -> None:
+    """Reject an input of the case `name` that has the name of another case, `named`.
 
-    Two registered cases can have the same model, or even the same code and model.
+    A run would not use this input. Each file has the functions for which the input was found, and
+    a hash depends on their names. Two cases can have the same model, or even the same functions.
     """
-    is_same_model = given.specification == identity.specification
-    is_same_program = given.program is not None and given.program == identity.program
-    is_same_case = is_same_program or given.functions == case
-    has_other_model = (named.model, named.rules) != (case.model, case.rules)
-    return (is_same_model and has_other_model) or (is_same_case and named != case)
+    functions, case = found.functions, cases[name]
+    is_same_model = found.specification == identity.specification
+    is_same_program = found.program is not None and found.program == identity.program
+    has_model = (functions.model, functions.rules) == (case.model, case.rules)
+    is_correct = has_model or not is_same_model
+    if not is_correct or (is_same_program and functions != case):
+        raise InputError(f"{file}: its functions do not belong to its hashes")
+    if functions == case and cases[named] != case:
+        raise InputError(f"{file}: {named} is the wrong name for the case {name}")
 
 
 # --- A saved input ---------------------------------------------------------------------------
@@ -245,7 +278,8 @@ def from_saved(file: str, data: dict[str, Any]) -> Input:
     except OutcomeError as error:
         raise InputError(f"expected: {error}") from error
     require(is_comparable(expected), "expected: the model must return a value")
-    origin = file, data["case"], data["specification"], data["origin"]["program"]
+    program, functions = data["origin"]["program"], Case(**data["origin"]["references"])
+    origin = file, data["case"], data["specification"], program, functions
     return Input(*origin, arguments_in(data["arguments"]), expected=expected)
 
 

@@ -134,7 +134,7 @@ def check_classes(model: Data, code: Data) -> None:
         if name is None or name != found.get("class"):
             return
         if expected["type"] != found["type"]:
-            raise OutcomeError(f"Python uses another {name} than its source file")
+            raise OutcomeError(f"it is not certain that both functions use the same {name}")
         for field, value in expected.get("fields", {}).items():
             check(value, found["fields"].get(field, {}))
 

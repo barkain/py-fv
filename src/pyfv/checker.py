@@ -10,6 +10,7 @@ import os
 import signal
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from subprocess import SubprocessError
 
@@ -113,7 +114,9 @@ def check_replay(
         if folder and os.path.lexists(folder):
             if not folder.is_dir():
                 raise InputError(f"{folder} is not a folder")
-            saved = read_inputs(folder, name, cases).saved
+            before = read_inputs(folder, name, cases)
+            saved = before.saved
+            given = replace(given, arguments=before.arguments | given.arguments)
     except (InputError, OSError) as error:
         raise Stop(Issue("not_saved", f"Cannot save an input: {error}", (subject,))) from error
     if not given.inputs:
@@ -140,10 +143,10 @@ def check_replay(
     problem = None
     if folder:
         try:
-            items = save_differences(folder, saved, name, identity, items)
+            items = save_differences(folder, saved, case, identity, items, given.reports)
         except (InputError, OSError) as error:
             problem = Issue("not_saved", f"Cannot save an input: {error}", (subject,))
-    subject.result = Replay(tuple(items), len(given.others), given.used_reports)
+    subject.result = Replay(tuple(items), given.unused(cases), given.used_reports)
     show(lines_of(subject))
     if problem:
         raise Stop(problem)

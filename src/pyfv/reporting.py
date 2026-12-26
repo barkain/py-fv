@@ -73,7 +73,7 @@ class Compared:
 
     @property
     def needs_approval(self) -> bool:
-        return any(item.needs_approval for item in self.items)
+        return any(item.summary.needs_approval for item in self.items)
 
 
 @dataclass(slots=True)
@@ -144,7 +144,12 @@ def lines_of_replay(name: str, result: Replay) -> list[str]:
         lines += [f"  {item.reason}"] if item.reason else []
         lines += [f"  saved in {item.saved_as}"] if item.saved_as else []
     if result.others:
-        lines.append(f"Not used: {result.others} inputs of other cases")
+        lines.append(f"Not used: {len(result.others)} inputs of other cases")
+        unclear = {(given.file, given.case) for given in result.others if not given.is_current}
+        lines += [
+            f"  {file}: check the name {case}, because this case has other functions now"
+            for file, case in sorted(unclear)
+        ]
     lines.append("This is not a proof. Run the check again without --replay.")
     head = f"{name}: {result.summary} ({equal}/{len(result.items)} inputs are equal)"
     return [head, *indented(short(line) for line in lines)]
@@ -294,7 +299,7 @@ def replay_as_json(result: Replay) -> dict[str, Any]:
             }
             for item in result.items
         ],
-        "inputs_of_other_cases": result.others,
+        "inputs_of_other_cases": [asdict(given) for given in result.others],
     }
 
 
@@ -319,10 +324,10 @@ def comparison_as_json(run: Run) -> dict[str, Any] | None:
         "needs_approval": run.compared.needs_approval,
         "items": [
             {
-                "kind": item.kind,
+                "kind": item.summary.kind,
                 "name": item.name,
                 "summary": item.summary,
-                "needs_approval": item.needs_approval,
+                "needs_approval": item.summary.needs_approval,
                 **texts(item.details),
                 "old_model": item.old_model and old_model_as_json(item.old_model),
             }

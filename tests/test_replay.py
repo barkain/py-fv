@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import reduce
 from pathlib import Path
 from typing import Any
@@ -16,8 +16,10 @@ from typing import Any
 import pytest
 from projects import (
     BILLING,
+    CASE,
     DEFECT,
     DOCS,
+    ORIGIN,
     RUN,
     SAVED,
     VALIDATOR,
@@ -35,7 +37,7 @@ from projects import (
 from pyfv import gate, inputs
 from pyfv import replay as module
 from pyfv.config import Case
-from pyfv.inputs import Input, InputError, key_of, save
+from pyfv.inputs import Input, InputError, Source, key_of, save
 from pyfv.outcome import (
     OutcomeError,
     check_outcome,
@@ -45,7 +47,9 @@ from pyfv.outcome import (
     returned,
     shown,
 )
+from pyfv.proving import Report
 from pyfv.replay import Item, Outcome, Replay, Runs, TrialError, judge, read_answer, replay
+from pyfv.reports import Proof
 from pyfv.snapshot import Tree, fingerprint
 from pyfv.witness import Argument, Parameter
 from pyfv.worker import Identity, run
@@ -70,7 +74,8 @@ def test_the_billing_defect(failed: Path) -> None:
     SAVED.validate(saved)
     assert item["saved_as"] == f"saved/{file.name}"
     assert saved["specification"] == report["subjects"][0]["fingerprints"]["specification"]
-    assert saved["origin"]["goals"] == ["result equals the model"]
+    [origin] = saved["origin"]["reports"]
+    assert origin["goals"] == ["result equals the model"]
     again = report_of(failed, *BILLING, "--replay", "saved", "--save", "saved")
     assert outcomes(again) == ["different"]
     assert replayed(again)["confirmation"] == "unavailable", "this names no goal of a report"
@@ -106,8 +111,7 @@ def test_a_name_that_imitates_a_result(tmp_path: Path) -> None:
     code = f"def f(x: int) -> int:\n    raise type('{name}', (Exception,), {{}})\n"
     project = write_case(tmp_path / "project", code, MODEL)
     specification = report_of(project)["subjects"][0]["fingerprints"]["specification"]
-    source = {"program": None}
-    save(tmp_path / "saved", {}, "f", specification, [NUMBER], ONE, source)
+    save(tmp_path / "saved", {}, "f", specification, [NUMBER], ONE, ORIGIN)
     text = pyfv(project, "--only", "f", "--replay", "saved").stdout
     lines = text.splitlines()
     assert lines[0] == "f: DIFFERENT RESULTS (0/1 inputs are equal)"
@@ -148,7 +152,7 @@ def test_a_check_runs_no_function(tmp_path: Path) -> None:
         assert pyfv(project, *options).returncode == 1
     assert not (tmp_path / "it_ran").exists()
     hashes = report_of(project)["subjects"][0]["fingerprints"]
-    save(tmp_path / "saved", {}, "f", hashes["specification"], [NUMBER], ONE, {"program": None})
+    save(tmp_path / "saved", {}, "f", hashes["specification"], [NUMBER], ONE, ORIGIN)
     assert outcomes(report_of(project, "--only", "f", "--replay", "saved")) == ["different"]
     assert (tmp_path / "it_ran").exists()
 
@@ -190,8 +194,7 @@ def test_a_problem_is_an_issue(failed: Path, options: list[str], code: str) -> N
 def test_a_model_that_uses_the_code(project: Path) -> None:
     edit(project / "pyproject.toml", '"models.billing:', '"shop.again:')
     (project / "shop/again.py").write_text("from shop.billing import additional_charge\n")
-    source = {"program": None}
-    save(project.parent / "saved", {}, "billing", "0" * 64, [], ONE, source)
+    save(project.parent / "saved", {}, "billing", "0" * 64, [], ONE, ORIGIN)
     report = report_of(project, *BILLING, "--replay", "saved")
     assert [issue["code"] for issue in report["issues"]] == ["not_independent"]
 
@@ -243,7 +246,7 @@ def run_code(folder: Path, code: str, model: str = MODEL, *, seconds: int = 20) 
         file = project / f"{name}.py"
         files[name] = str(file), fingerprint(file.read_bytes(), is_python=True)
     tree = Tree(project, project, frozenset(), (str(project), *sys.path), project)
-    given = Input("file", "f", HASH, None, (X_IS_1,), goal="a goal")
+    given = Input("file", "f", HASH, None, CASE, (X_IS_1,), goal="a goal")
     case = Case("implementation:f", "reference:f")
     functions = {f"{name}:f": (file, "f") for name, (file, _) in files.items()}
     identity = Identity(HASH, None, (X,), files, functions)
@@ -346,7 +349,7 @@ def test_a_stopped_checker_stops_the_function(tmp_path: Path) -> None:
     code = "def f(x: int) -> int:\n    while True: open('alive', 'a').write('x')\n"
     project = write_case(tmp_path / "project", code, MODEL)
     hashes = report_of(project)["subjects"][0]["fingerprints"]
-    save(tmp_path / "saved", {}, "f", hashes["specification"], [NUMBER], ONE, {"program": None})
+    save(tmp_path / "saved", {}, "f", hashes["specification"], [NUMBER], ONE, ORIGIN)
     command = [sys.executable, "-m", "pyfv.cli", "project", "--only", "f", "--replay", "saved"]
     checker = subprocess.Popen(command, cwd=tmp_path, stderr=subprocess.DEVNULL)
     file = tmp_path / "alive"
@@ -376,7 +379,7 @@ def test_code_that_py_fv_cannot_translate(tmp_path: Path) -> None:
     before = report_of(project)["subjects"][0]
     assert before["methods"]["prove"]["summary"] == "NOT TRANSLATABLE"
     specification = before["fingerprints"]["specification"]
-    save(tmp_path / "saved", {}, "f", specification, [NUMBER], ONE, {"program": None})
+    save(tmp_path / "saved", {}, "f", specification, [NUMBER], ONE, ORIGIN)
     assert outcomes(report_of(project, "--only", "f", "--replay", "saved")) == ["equal"]
 
 
@@ -398,7 +401,7 @@ def test_another_file_than_the_checked_one(tmp_path: Path) -> None:
     case = Case("implementation:f", "reference:f")
     identity = run(tree, {"f": case}, {}, compare=False).identities["f"]
     assert identity.specification
-    given = Input("file", "f", identity.specification, None, (X_IS_1,))
+    given = Input("file", "f", identity.specification, None, CASE, (X_IS_1,))
     write_case(project, CODE.format("x + 1"), MODEL)
     [item] = replay(tree, case, identity, [given])
     assert item.outcome is Outcome.FAILED
@@ -414,7 +417,7 @@ def test_a_helper_that_is_not_the_checked_one(tmp_path: Path) -> None:
     tree = Tree(project, project, frozenset(), (str(project), *sys.path), project)
     case = Case("implementation:f", "reference:f")
     identity = run(tree, {"f": case}, {}, compare=False).identities["f"]
-    given = Input("file", "f", identity.specification, None, (X_IS_1,))
+    given = Input("file", "f", identity.specification, None, CASE, (X_IS_1,))
     assert [item.outcome for item in replay(tree, case, identity, [given])] == ["equal"]
     (project / "helper.py").write_text(helper.replace("return x", "return x + 1"))
     [item] = replay(tree, case, identity, [given])
@@ -433,7 +436,7 @@ def test_an_installed_copy(tmp_path: Path) -> None:
     case = Case("implementation:f", "reference:f")
     identity = run(tree, {"f": case}, {}, compare=False).identities["f"]
     [item] = replay(
-        tree, case, identity, [Input("file", "f", identity.specification, None, (X_IS_1,))]
+        tree, case, identity, [Input("file", "f", identity.specification, None, CASE, (X_IS_1,))]
     )
     assert item.outcome is Outcome.FAILED
     assert "comes from an installed package" in (item.reason or "")
@@ -453,7 +456,7 @@ def test_a_process_that_stops_after_its_answer(
     )
     monkeypatch.setenv("PYTHONPATH", str(Path(module.__file__).parents[1]))
     tree = Tree(Path(), Path(), frozenset(), (), Path())
-    given = Input("file", "f", HASH, None, (X_IS_1,))
+    given = Input("file", "f", HASH, None, CASE, (X_IS_1,))
     [item] = replay(tree, Case("a:f", "b:f"), Identity(HASH, None, (X,)), [given])
     assert item.outcome == expected
 
@@ -470,15 +473,20 @@ def test_equal_arguments_run_only_once(tmp_path: Path) -> None:
         for name in ("implementation", "reference")
     }
     tree = Tree(project, project, frozenset(), (str(project), *sys.path), project)
-    given = [Input("file", "f", HASH, HASH, (X_IS_1,), goal=goal) for goal in ("first", "second")]
+    given = [
+        Input("file", "f", HASH, HASH, CASE, (X_IS_1,), goal=goal) for goal in ("first", "second")
+    ]
     identity = Identity(HASH, HASH, (X,), files)
     items = replay(tree, Case("implementation:f", "reference:f"), identity, given)
     assert [(item.outcome, item.confirms_goal) for item in items] == [("different", True)] * 2
     assert (project / "runs").read_text() == "xx", "the code runs two times"
-    items = module.save_differences(tmp_path / "saved", {}, "f", identity, items)
+    sources = [source("file", OLD), source("another file", OLD)]
+    items = module.save_differences(tmp_path / "saved", {}, CASE, identity, items, sources)
     [file] = (tmp_path / "saved").iterdir()
     assert [item.saved_as for item in items] == [str(file)] * 2
-    assert json.loads(file.read_text())["origin"]["goals"] == ["first", "second"]
+    origin = json.loads(file.read_text())["origin"]
+    assert origin["reports"] == [{"sha256": HASH, "program": OLD, "goals": ["first", "second"]}]
+    assert origin["program"] == HASH
 
 
 # --- Each goal alone ---------------------------------------------------------------------------
@@ -576,14 +584,14 @@ ERROR = {"raised": "builtins.KeyError"}
 def test_the_decision_about_one_input(
     model: Json, code: Json, given: Json, expected: str, confirms: bool
 ) -> None:
-    source = replace(Input("file", "f", HASH, HASH, goal="a goal"), **given)
+    source = replace(Input("file", "f", HASH, HASH, CASE, goal="a goal"), **given)
     item = judge(source, (), Runs(model, code), Identity(HASH, HASH))
     assert (item.outcome, item.confirms_goal) == (expected, confirms)
 
 
 def items(*found: str) -> tuple[Item, ...]:
     """Make items. `confirmed` is a difference that confirms its goal."""
-    given = Input("file", "f", HASH, HASH, goal="a goal")
+    given = Input("file", "f", HASH, HASH, CASE, goal="a goal")
     return tuple(
         Item(given, Outcome.DIFFERENT, confirms_goal=True)
         if name == "confirmed"
@@ -624,30 +632,39 @@ def test_no_inputs_are_not_a_success() -> None:
     assert not Replay(()).ok
 
 
+OLD = "1" * 64  # the hash of another program
+
+
+def source(file: str, program: str) -> Source:
+    return Source(file, HASH, Proof("f", CASE, Report(()), program=program))
+
+
 def test_only_a_new_difference_is_saved(tmp_path: Path) -> None:
     folder, identity = tmp_path / "saved", Identity(HASH, HASH)
-    given = Input("file", "f", HASH, HASH, goal="a goal")
+    sources = [source("file", OLD)]
+    given = Input("file", "f", HASH, HASH, CASE, goal="a goal")
     argument = Argument("x", "positional_or_keyword", 1)
     without_goal = replace(given, goal=None, expected=ONE)
-    for source, outcome in (
+    for origin, outcome in (
         (without_goal, Outcome.DIFFERENT),
         *((given, outcome) for outcome in Outcome if outcome is not Outcome.DIFFERENT),
     ):
-        item = Item(source, outcome, None, (argument,), ONE, TWO)
-        assert module.save_differences(folder, {}, "f", identity, [item]) == [item]
+        item = Item(origin, outcome, None, (argument,), ONE, TWO)
+        assert module.save_differences(folder, {}, CASE, identity, [item], sources) == [item]
     assert not folder.exists()
     # Another goal has the same arguments, but this input does not show its failure.
     different = Item(given, Outcome.DIFFERENT, None, (argument,), ONE, TWO)
     other = replace(different, input=replace(given, goal="other"), outcome=Outcome.CONTRADICTION)
-    first, second = module.save_differences(folder, {}, "f", identity, [different, other])
+    first, second = module.save_differences(folder, {}, CASE, identity, [different, other], sources)
     assert first.saved_as is not None
     assert second.saved_as is None
-    assert json.loads(Path(first.saved_as).read_text())["origin"]["goals"] == ["a goal"]
+    saved = json.loads(Path(first.saved_as).read_text())["origin"]
+    assert saved["reports"] == [{"sha256": HASH, "program": OLD, "goals": ["a goal"]}]
 
 
 def test_an_input_without_a_known_model() -> None:
     """Two unknown hashes are not equal hashes."""
-    given = Input("file", "f", None, None, (X_IS_1,))
+    given = Input("file", "f", None, None, CASE, (X_IS_1,))
     item = module.prepare(given, Identity(None, None, (X,)))
     assert isinstance(item, Item)
     assert item.outcome is Outcome.STALE
@@ -657,7 +674,8 @@ def test_an_input_without_a_known_model() -> None:
 
 
 def saved_input(**changes: Any) -> Json:
-    origin = {"program": HASH, "commit": "another program can add this"}
+    origin = {"references": asdict(CASE), "program": HASH}
+    origin |= {"commit": "another program can add this"}
     content = {
         "schema_version": 1,
         "case": "f",
@@ -693,7 +711,10 @@ def saved_input(**changes: Any) -> Json:
         {"expected": {"returned": {"type": "int", "value": 1}}},
         {"expected": ONE | ERROR},
         {"origin": {}},
-        {"origin": {"program": 1}},
+        {"origin": {"program": HASH}},
+        {"origin": {"references": asdict(CASE)}},
+        {"origin": {"references": {"code": "a:f"}, "program": HASH}},
+        {"origin": {"references": asdict(CASE), "program": 1}},
         {"result": "equal"},
         {"subjects": []},
     ],
@@ -774,7 +795,7 @@ def test_arguments_that_the_model_does_not_allow(
     monkeypatch.setattr(module, "run_trial", lambda *_, **__: pytest.fail("a function runs"))
     identity = Identity(HASH, HASH, (replace(X, limits=(("ge", 0),)),))
     tree = Tree(Path(), Path(), frozenset(), (), Path())
-    given = Input("file", "f", HASH, HASH, arguments)
+    given = Input("file", "f", HASH, HASH, CASE, arguments)
     [item] = replay(tree, Case("a:f", "b:f"), identity, [given])
     assert item.outcome is Outcome.FAILED
     assert "the arguments are not valid" in (item.reason or "")
@@ -889,14 +910,14 @@ def test_a_report_that_is_not_valid(tmp_path: Path) -> None:
 def test_the_name_of_a_saved_file(tmp_path: Path) -> None:
     """A project can use any text as a name, also a path."""
     name = "../../x y"
-    file = save(tmp_path / "saved", {}, name, HASH, [NUMBER], ONE, {"program": None})
+    file = save(tmp_path / "saved", {}, name, HASH, [NUMBER], ONE, ORIGIN)
     assert file.parent == tmp_path / "saved"
     assert re.fullmatch(r"______x_y-[0-9a-f]{16}\.json", file.name)
     assert read(tmp_path / "saved", name).inputs[0].expected == ONE
     reviewed = file.read_text().replace('"program": null', '"program": null, "commit": "1"')
     file.write_text(reviewed)
     known = read(tmp_path / "saved", name).saved
-    assert save(tmp_path / "saved", known, name, HASH, [NUMBER], ONE, {"program": None}) == file
+    assert save(tmp_path / "saved", known, name, HASH, [NUMBER], ONE, ORIGIN) == file
     assert file.read_text() == reviewed, "a person can add something to the file"
     keys = {key_of(name, HASH, [NUMBER]), key_of("a", HASH, [NUMBER]), key_of(name, HASH, [])}
     assert len(keys | {key_of(name, "1" * 64, [NUMBER])}) == 4
@@ -1067,7 +1088,7 @@ def test_a_model_that_py_fv_cannot_read(tmp_path: Path) -> None:
     assert report_of(project)["subjects"][0]["fingerprints"] == dict.fromkeys(
         ("specification", "program")
     )
-    save(tmp_path / "saved", {}, "f", HASH, [NUMBER], ONE, {"program": None})
+    save(tmp_path / "saved", {}, "f", HASH, [NUMBER], ONE, ORIGIN)
     report = report_of(project, "--only", "f", "--replay", "saved")
     [issue] = report["issues"]
     assert (issue["code"], report["exit_code"]) == ("program_error", 2)

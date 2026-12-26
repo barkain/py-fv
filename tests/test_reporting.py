@@ -531,7 +531,7 @@ def test_the_schema_names_each_summary() -> None:
     assert answers["z3"]["enum"] == answers["cvc5"]["enum"] == [*Answer]
     source = (Path(__file__).parent.parent / "src/pyfv/checker.py").read_text()
     assert set(re.findall(r'Issue\("(\w+)"', source)) <= set(enum("issue", "code"))
-    kinds = {item: Comparison("a", item).kind for item in Summary}
+    kinds = {item: item.kind for item in Summary}
     assert {k for k, kind in kinds.items() if kind == "project"} == {
         Summary.PROJECT_REMOVED,
         Summary.PROJECT_NOT_COMPARED,
@@ -620,7 +620,7 @@ def test_only_a_certain_answer_is_true_or_false(report: Report, agrees: bool | N
 
 def test_an_old_model_that_does_not_run() -> None:
     old = OldModel("The new code does not run with the old specification: no module")
-    item = Comparison("a", Summary.MODEL_CHANGED, ("b.py",), True, old)
+    item = Comparison("a", Summary.MODEL_CHANGED, ("b.py",), old)
     proved = Report((goal(Status.PROVED, Answer.PROVED, Answer.PROVED),))
     options, compared = Options(".", base="main"), Compared("0" * 40, (item,))
     run = Run(options, [Subject("a", CASE, proved)], is_planned=True, compared=compared)

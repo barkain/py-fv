@@ -12,14 +12,14 @@ import platform
 import tempfile
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from pyfv.config import Case
 from pyfv.git import environment
-from pyfv.inputs import Input, Source, save
+from pyfv.inputs import Input, Source, Unused, save
 from pyfv.limits import SECONDS, run_limited
 from pyfv.outcome import (
     Data,
@@ -71,7 +71,7 @@ class Item:
 @dataclass(frozen=True, slots=True)
 class Replay:
     items: tuple[Item, ...]
-    others: int = 0  # inputs of other cases
+    others: tuple[Unused, ...] = ()
     reports: tuple[Source, ...] = ()
 
     @property
@@ -206,31 +206,43 @@ def judge(given: Input, arguments: tuple[Argument, ...], runs: Runs, identity: I
 
 
 def save_differences(
-    folder: Path, known: dict[str, Input], name: str, identity: Identity, items: Sequence[Item]
+    folder: Path,
+    known: dict[str, Input],
+    case: Case,
+    identity: Identity,
+    items: Sequence[Item],
+    reports: Sequence[Source],
 ) -> list[Item]:
     """Save each input of a report for which the results are different.
 
-    `known` has the inputs that the folder contains.
+    `known` has the inputs that the folder contains. A report can be about another program. So its
+    goals stay together with its own program, and a saved input has both programs.
     """
-    goals: dict[tuple[Argument, ...], list[str]] = {}
+    goals: dict[tuple[Argument, ...], dict[str, list[str]]] = {}
     for item in items:
         if item.outcome is Outcome.DIFFERENT and item.input.goal is not None:
-            goals.setdefault(item.arguments, []).append(item.input.goal)
-    saved, files = [], dict[tuple[Argument, ...], Path]()
+            files = goals.setdefault(item.arguments, {})
+            files.setdefault(item.input.file, []).append(item.input.goal)
+    saved, places = [], dict[tuple[Argument, ...], Path]()
     for item in items:
         if item.arguments in goals and item.outcome is Outcome.DIFFERENT and item.input.goal:
             assert identity.specification and item.model and item.code
             origin = {
-                "goals": goals[item.arguments],
-                "code": item.code,
+                "references": asdict(case),
                 "program": identity.program,
+                "code": item.code,
                 "python": platform.python_version(),
+                "reports": [
+                    {"sha256": report.digest, "program": report.proof.program, "goals": found}
+                    for report in reports
+                    if (found := goals[item.arguments].get(report.file))
+                ],
             }
             data = arguments_as_data(item.arguments)
-            if item.arguments not in files:
+            if item.arguments not in places:
                 content = (identity.specification, data, item.model, origin)
-                files[item.arguments] = save(folder, known, name, *content)
-            item = replace(item, saved_as=str(files[item.arguments]))
+                places[item.arguments] = save(folder, known, item.input.case, *content)
+            item = replace(item, saved_as=str(places[item.arguments]))
         saved.append(item)
     return saved
 

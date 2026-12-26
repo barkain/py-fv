@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +95,7 @@ OPTIONS = {"only": None, "tla": False, "base": None, "accept_model_changes": Fal
 OPTIONS |= {"replay": None, "save": None}
 RUN = {"versions": VERSIONS, "project": ".", "options": OPTIONS, "head": None, "dirty": None}
 CASE = Case("implementation:f", "reference:f")
+ORIGIN: Json = {"references": asdict(CASE), "program": None}
 
 
 def read(place: Path, name: str = "f", *others: str) -> Found:
