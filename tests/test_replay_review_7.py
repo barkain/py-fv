@@ -367,6 +367,17 @@ def test_a_difference_that_the_program_does_not_have(wrong: tuple[Path, str], na
     assert replayed(report_of(project, *KEEP))["confirmation"] == "confirmed"
 
 
+def test_a_saved_difference_that_runs(wrong: tuple[Path, str]) -> None:
+    """No goal of this program is false for x=5. But a proof can be wrong, so Python decides."""
+    project, program = wrong
+    file = saved_for(project, "f", returns(5), "saved", program=program, code=returns(6))
+    data = json.loads(file.read_text())
+    data["arguments"][0]["value"] = "5"
+    file.write_text(json.dumps(data))
+    exit_code, _, found = replay(project, "saved")
+    assert (exit_code, outcomes(found)) == (1, ["contradiction"])
+
+
 GOAL = "(declare-const x Int)\n(declare-const y Int)\n(assert (= x {}))"
 X = Parameter("x", "x", "positional_or_keyword", "int")
 X_IS_1 = (Argument("x", "positional_or_keyword", 1),)
@@ -460,6 +471,20 @@ def test_another_result_of_the_same_program(wrong: tuple[Path, str], name: str) 
     assert refused(project, "have different results for one input")
     saved_for(project, name, ONE, "keep", program="0" * 64, code=returns(99))
     assert outcomes(report_of(project, *KEEP))[0] == "different", "it is another program"
+
+
+@pytest.mark.parametrize("place", ["expected", "origin.code"])
+def test_a_result_with_an_unknown_field(twins: tuple[Path, Json], place: str) -> None:
+    """The schema permits it, but then two equal results could look different."""
+    project, _ = twins
+    note = ONE | {"note": 1}
+    saved_for(project, "g", ONE, "saved")
+    assert replay(project, "saved")[2]["issues"][0]["code"] == "nothing_checked"
+    if place == "expected":
+        saved_for(project, "g", note, "saved")
+    else:
+        saved_for(project, "g", ONE, "saved", code=note)
+    assert rejected(project, f"saved/g.json: {place}: expected a returned value or a raised error")
 
 
 @pytest.mark.parametrize("name", ["f", "g"])
