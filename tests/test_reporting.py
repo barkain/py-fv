@@ -3,75 +3,45 @@
 import json
 import re
 import shutil
-import subprocess
-import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import replace as replace_in
 from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import EXAMPLES
 from jsonschema import Draft202012Validator
+from projects import (
+    DEFECT,
+    DOCS,
+    SCHEMA,
+    Edit,
+    Json,
+    git,
+    pyfv,
+    replace,
+    validate,
+    write_case,
+)
 
 from pyfv.base import Comparison, OldModel, Summary, old_model_of
 from pyfv.config import Case, System
 from pyfv.proving import Report
 from pyfv.reporting import LONGEST, MOST, Compared, Issue, Options, Run, Subject, as_json
+from pyfv.reports import proofs_in
 from pyfv.solve import Answer, Check, Status
+from pyfv.strict_json import FormError
 from pyfv.tla import Result
 from pyfv.witness import Witness, WitnessStatus
 
-DOCS = Path(__file__).parent.parent / "docs"
-SCHEMA = json.loads((DOCS / "report.schema.json").read_text())
-Draft202012Validator.check_schema(SCHEMA)
-
-type Edit = Callable[[Path], None]
-type Json = dict[str, Any]
-
-
-def closed(schema: Any) -> Any:
-    """Reject each field that the schema does not describe. A reader must accept a new one."""
-    if isinstance(schema, list):
-        return [closed(item) for item in schema]
-    if not isinstance(schema, dict):
-        return schema
-    found = {key: closed(value) for key, value in schema.items()}
-    return found | ({"additionalProperties": False} if "properties" in found else {})
-
-
-VALIDATOR = Draft202012Validator(closed(SCHEMA))
-
-
 # --- Projects --------------------------------------------------------------------------------
-
-
-@pytest.fixture
-def project(tmp_path: Path) -> Path:
-    folder = tmp_path / "repository/examples"
-    shutil.copytree(EXAMPLES, folder, ignore=shutil.ignore_patterns("__pycache__"))
-    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
-        git(folder, *command)
-    return folder
-
-
-def git(folder: Path, *arguments: str) -> None:
-    identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
-    settings = [*identity, "-c", "commit.gpgsign=false"]
-    subprocess.run(["git", *settings, *arguments], cwd=folder, check=True, capture_output=True)
-
-
-def pyfv(project: Path, *options: str) -> subprocess.CompletedProcess[str]:
-    command = [sys.executable, "-B", "-m", "pyfv.cli", project.name, *options]
-    return subprocess.run(command, cwd=project.parent, capture_output=True, text=True)
 
 
 def report_of(project: Path, *options: str) -> Json:
     """Run both forms. They must agree about the exit code and the messages."""
     text, run = pyfv(project, *options), pyfv(project, *options, "--format", "json")
     report: Json = json.loads(run.stdout)  # so the output contains nothing else
-    VALIDATOR.validate(report)
+    validate(report)
     assert report["exit_code"] == run.returncode == text.returncode
     assert run.stderr == text.stderr
     for goal in goals_in(report):
@@ -93,15 +63,6 @@ def goals_in(part: Any) -> Iterator[Json]:
         yield from goals_in(item)
 
 
-def replace(file: str, old: str, new: str) -> Edit:
-    def edit(project: Path) -> None:
-        text = (project / file).read_text()
-        assert old in text
-        (project / file).write_text(text.replace(old, new))
-
-    return edit
-
-
 def prove(report: Json, name: str = "billing") -> Json:
     [subject] = [s for s in report["subjects"] if (s["kind"], s["name"]) == ("case", name)]
     found: Json = subject["methods"]["prove"]
@@ -112,7 +73,6 @@ def codes(report: Json) -> list[str]:
     return [issue["code"] for issue in report["issues"]]
 
 
-DEFECT = replace("shop/billing.py", "price - paid if", "price if")
 SAME_MODEL = replace("models/billing.py", "max(price - paid, 0)", "max(0, price - paid)")
 
 
@@ -322,15 +282,6 @@ LOOP = (
 FLAT = "def f(x: int) -> int:\n    return {}\n"
 
 
-def write_case(folder: Path, code: str, model: str) -> Path:
-    folder.mkdir(exist_ok=True)
-    case = 'f = { code = "implementation:f", model = "reference:f" }'
-    (folder / "pyproject.toml").write_text(f"[tool.pyfv.cases]\n{case}\n")
-    (folder / "implementation.py").write_text(code)
-    (folder / "reference.py").write_text(model)
-    return folder
-
-
 @pytest.mark.parametrize(
     ("old", "new", "agrees", "verdict"),
     [
@@ -458,12 +409,15 @@ CASE, SYSTEM = Case("a:f", "b:f"), System("a.tla", {"F": "b:f"})
 
 def goal(status: Status, z3: Answer, cvc5: Answer, *, is_inside_loop: bool = False) -> Check:
     answers = {"z3": z3, "cvc5": cvc5}
-    return Check("result equals the model", "", status, answers, {}, is_inside_loop, is_result=True)
+    kind = WitnessStatus.INTERMEDIATE if is_inside_loop else WitnessStatus.UNAVAILABLE
+    witness = Witness(kind, "no values") if Answer.REFUTED in (z3, cvc5) else None
+    name = "result equals the model"
+    return Check(name, "", status, answers, {}, is_inside_loop, is_result=True, witness=witness)
 
 
 def json_of(run: Run) -> Json:
     report: Json = json.loads(as_json(run))
-    VALIDATOR.validate(report)
+    validate(report)
     return report
 
 
@@ -503,29 +457,29 @@ def test_a_gap_is_never_a_success() -> None:
     def without_plan(found: Run) -> None:
         found.is_planned = False
 
-    def without_goals(found: Run) -> None:
-        found.subjects[0].result = Report(())
-
     def with_only_a_skipped_system(found: Run) -> None:
         del found.subjects[0]
 
     def with_an_issue(found: Run) -> None:
         found.issues.append(Issue("tool_error", "no Java", (found.subjects[1],)))
 
-    assert (run().exit_code, json_of(run())["next_action"]) == (0, "none")
+    assert (run().exit_code, run().next_action) == (0, "none")
     for damage in (
         without_result,
         without_comparison,
         without_plan,
-        without_goals,
         with_only_a_skipped_system,
         with_an_issue,
     ):
         found = run()
         damage(found)
-        report = json_of(found)
-        assert report["exit_code"] in (1, 2), damage
-        assert report["next_action"] in ("hold", "investigate"), damage
+        assert found.exit_code in (1, 2), damage
+        assert found.next_action in ("hold", "investigate"), damage
+        with pytest.raises(FormError):  # a real run is never like this
+            proofs_in(json.loads(as_json(found)))
+    found = run()
+    found.subjects[0].result = Report(())
+    assert found.exit_code == 1
 
 
 @pytest.mark.parametrize(
@@ -577,7 +531,7 @@ def test_the_schema_names_each_summary() -> None:
     assert answers["z3"]["enum"] == answers["cvc5"]["enum"] == [*Answer]
     source = (Path(__file__).parent.parent / "src/pyfv/checker.py").read_text()
     assert set(re.findall(r'Issue\("(\w+)"', source)) <= set(enum("issue", "code"))
-    kinds = {item: Comparison("a", item).kind for item in Summary}
+    kinds = {item: item.kind for item in Summary}
     assert {k for k, kind in kinds.items() if kind == "project"} == {
         Summary.PROJECT_REMOVED,
         Summary.PROJECT_NOT_COMPARED,
@@ -616,7 +570,7 @@ def test_the_examples_in_the_documents(
     if edit:
         edit(project)
     example = json.loads((DOCS / f"reports/{name}.json").read_text())
-    VALIDATOR.validate(example)
+    validate(example)
     assert comparable(example) == comparable(report_of(project, *options))
 
 
@@ -628,7 +582,7 @@ def test_the_schema_accepts_an_old_report(name: str) -> None:
     assert "witness" not in text
     assert "is_result" not in text
     Draft202012Validator(SCHEMA).validate(old)
-    VALIDATOR.validate(old)
+    validate(old)
     new = json.loads((DOCS / f"reports/{name}.json").read_text())
     assert old["schema_version"] == new["schema_version"] == 1
     assert all({"witness", "is_result"} <= goal.keys() for goal in goals_in(new))
@@ -666,7 +620,7 @@ def test_only_a_certain_answer_is_true_or_false(report: Report, agrees: bool | N
 
 def test_an_old_model_that_does_not_run() -> None:
     old = OldModel("The new code does not run with the old specification: no module")
-    item = Comparison("a", Summary.MODEL_CHANGED, ("b.py",), True, old)
+    item = Comparison("a", Summary.MODEL_CHANGED, ("b.py",), old)
     proved = Report((goal(Status.PROVED, Answer.PROVED, Answer.PROVED),))
     options, compared = Options(".", base="main"), Compared("0" * 40, (item,))
     run = Run(options, [Subject("a", CASE, proved)], is_planned=True, compared=compared)

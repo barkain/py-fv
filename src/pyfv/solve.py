@@ -40,6 +40,7 @@ class Check:
     is_inside_loop: bool = False
     is_result: bool = False
     witness: Witness | None = None  # the same for a program, if a solver refuted the goal
+    path: tuple[str, ...] = ()  # the field of the result, or the complete result
 
 
 # The solvers look for values that break the claim, so "unsat" means proved.
@@ -55,6 +56,7 @@ class Problem:
     text: str  # "unsat" means proved
     is_inside_loop: bool = False
     is_result: bool = False
+    path: tuple[str, ...] = ()
 
 
 def problem_of(goal: Goal) -> Problem:
@@ -70,7 +72,7 @@ def problem_of(goal: Goal) -> Problem:
     check.add(z3.Or(z3.BoolVal(False, state()), *(a != b for a, b in pairs if not a.eq(b))))
     if len(again) != len(terms) or check.check() != z3.unsat:
         raise Untranslatable(f"z3 cannot write this goal as text: {goal.name}")
-    return Problem(goal.name, goal.where, text, goal.is_inside_loop, goal.is_result)
+    return Problem(goal.name, goal.where, text, goal.is_inside_loop, goal.is_result, goal.path)
 
 
 def solve_all(
@@ -119,7 +121,7 @@ def solve(
             witness = witness_of(claims, found, parameters, is_inside_loop=is_inside_loop)
         except z3.Z3Exception as error:
             witness = Witness(WitnessStatus.UNAVAILABLE, f"z3 stops with an error: {error}")
-    parts = (problem.is_inside_loop, problem.is_result, witness)
+    parts = (problem.is_inside_loop, problem.is_result, witness, problem.path)
     return Check(problem.name, problem.where, status, answers, example, *parts)
 
 

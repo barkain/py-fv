@@ -49,9 +49,21 @@ class Parameter:
 
 @dataclass(frozen=True, slots=True)
 class Argument:
+    """An exact value for a parameter. `True == 1` in Python, but here the type counts too."""
+
     name: str
     kind: str
     value: Exact
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Argument) and self.exact == other.exact
+
+    def __hash__(self) -> int:
+        return hash(self.exact)
+
+    @property
+    def exact(self) -> tuple[object, ...]:
+        return self.name, self.kind, type(self.value), self.value
 
 
 class WitnessStatus(StrEnum):
@@ -74,7 +86,7 @@ class Witness:
 
 
 def witness_of(
-    claims: Sequence[Any],
+    claims: Any,
     found: Any | None,
     parameters: Sequence[Parameter] | None,
     *,
@@ -102,14 +114,35 @@ def witness_of(
         return Witness(WitnessStatus.INCOMPLETE, ", ".join(problems))
     # z3 gives no value for a parameter that does not change the failure, and `value_in` then takes
     # a default. So do not trust the source of a value: evaluate the claims with the exact input.
-    values = [
-        (constant(parameter, found.ctx), literal(argument.value, found.ctx))
-        for parameter, argument in zip(parameters, arguments, strict=True)
-    ]
-    # This is a calculation and not a search.
-    if not all(z3.is_true(z3.simplify(z3.substitute(claim, *values))) for claim in claims):
+    if not breaks(claims, arguments, parameters):
         return Witness(WitnessStatus.UNAVAILABLE, "the goal does not fail for the values of z3")
     return Witness(WitnessStatus.CANDIDATE, arguments=tuple(arguments))
+
+
+def breaks(claims: Any, arguments: Sequence[Argument], parameters: Sequence[Parameter]) -> bool:
+    """Return True if the goal of a problem is false for this input."""
+    return holds(claims, arguments, parameters) is False
+
+
+def holds(
+    claims: Any, arguments: Sequence[Argument], parameters: Sequence[Parameter]
+) -> bool | None:
+    """Return the answer for one goal, or None if the input does not decide it.
+
+    The goal is false if all claims are true. It is true if one claim is false. For example, the
+    middle of a loop has other values too. This is a calculation and not a search.
+    """
+    values = [
+        (constant(parameter, claims.ctx), literal(argument.value, claims.ctx))
+        for parameter, argument in zip(parameters, arguments, strict=True)
+    ]
+    is_certain = True
+    for claim in reversed(claims):  # the last claim is the opposite of the goal
+        found = z3.simplify(z3.substitute(claim, *values))
+        if z3.is_false(found):
+            return True
+        is_certain = is_certain and z3.is_true(found)
+    return False if is_certain else None
 
 
 def constant(parameter: Parameter, state: Any) -> Any:
@@ -164,16 +197,20 @@ def as_data(witness: Witness) -> dict[str, Any]:
     return {
         "status": witness.status,
         "reason": witness.reason,
-        "arguments": [
-            {
-                "name": argument.name,
-                "kind": argument.kind,
-                "type": type(argument.value).__name__,
-                "value": argument.value if type(argument.value) is bool else str(argument.value),
-            }
-            for argument in witness.arguments
-        ],
+        "arguments": arguments_as_data(witness.arguments),
     }
+
+
+def arguments_as_data(arguments: Iterable[Argument]) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": argument.name,
+            "kind": argument.kind,
+            "type": type(argument.value).__name__,
+            "value": argument.value if type(argument.value) is bool else str(argument.value),
+        }
+        for argument in arguments
+    ]
 
 
 def arguments_from(data: Any, parameters: Sequence[Parameter]) -> tuple[Argument, ...]:
@@ -181,22 +218,47 @@ def arguments_from(data: Any, parameters: Sequence[Parameter]) -> tuple[Argument
 
     The parameters must come from the approved model. A report cannot say what is allowed.
     """
-    if type(data) is not list or len(data) != len(parameters):
-        raise WitnessError(f"expected a list with {len(parameters)} arguments")
-    return tuple(argument_from(item, p) for item, p in zip(data, parameters, strict=True))
+    return check_arguments(arguments_in(data), parameters)
 
 
-def argument_from(data: Any, parameter: Parameter) -> Argument:
-    expected = {"name": parameter.name, "kind": parameter.kind, "type": parameter.type}
-    if type(data) is not dict or data.keys() != {*expected, "value"}:
-        raise WitnessError(f"{parameter.name}: expected name, kind, type and value")
-    for key, text in expected.items():
-        if type(data[key]) is not str or data[key] != text:
-            raise WitnessError(f"{parameter.name}: another {key} than in the model")
-    value: Any = data["value"] if parameter.type == "bool" else number_from(data["value"])
-    if problem := problem_with(value, parameter):
-        raise WitnessError(problem)
-    return Argument(parameter.name, parameter.kind, value)
+def arguments_in(data: Any) -> tuple[Argument, ...]:
+    """Read arguments without the parameters. So the names, types and limits can be wrong."""
+    if type(data) is not list:
+        raise WitnessError("expected a list of arguments")
+    found = tuple(map(argument_in, data))
+    if len({argument.name for argument in found}) != len(found):
+        raise WitnessError("two arguments have the same name")
+    return found
+
+
+def argument_in(data: Any) -> Argument:
+    if type(data) is not dict or data.keys() != {"name", "kind", "type", "value"}:
+        raise WitnessError("an argument must have exactly a name, a kind, a type and a value")
+    if not all(type(data[key]) is str for key in ("name", "kind", "type")):
+        raise WitnessError("the name, the kind and the type of an argument must be texts")
+    name, kind = data["name"], data["type"]
+    if kind not in TYPES:
+        raise WitnessError(f"{name} has another type than int and bool")
+    value: Exact | None = data["value"] if kind == "bool" else number_from(data["value"])
+    if value is None or type(value) is not TYPES[kind]:
+        raise WitnessError(f"{name} has no exact value")
+    return Argument(name, data["kind"], value)
+
+
+def check_arguments(
+    arguments: tuple[Argument, ...], parameters: Sequence[Parameter]
+) -> tuple[Argument, ...]:
+    """Return the arguments, if the parameters permit them."""
+    if len(arguments) != len(parameters):
+        raise WitnessError(f"expected {len(parameters)} arguments")
+    for argument, parameter in zip(arguments, parameters, strict=True):
+        if argument.name != parameter.name:
+            raise WitnessError(f"{parameter.name}: another name than in the model")
+        if argument.kind != parameter.kind:
+            raise WitnessError(f"{parameter.name}: another kind than in the model")
+        if problem := problem_with(argument.value, parameter):
+            raise WitnessError(problem)
+    return arguments
 
 
 def as_call(arguments: Iterable[Argument]) -> tuple[list[Exact], dict[str, Exact]]:

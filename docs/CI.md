@@ -153,7 +153,7 @@ For a changed model, py-fv also checks the new code with the old files of the sp
 | 2 | The check cannot run, or it checked nothing. |
 | 3 | A person must approve a changed specification. |
 
-The option `--format json` prints the same results for a program. It does not change the exit code. The [report guide](REPORT.md) describes the format.
+The option `--format json` prints the same results for a program. It does not change the exit code. The [report guide](REPORT.md) describes the format. A check never calls your functions. Only the option [`--replay`](REPLAY.md) does this, and it needs the name of each case.
 
 ## Set up GitHub Actions
 

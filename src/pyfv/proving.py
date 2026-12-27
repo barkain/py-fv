@@ -51,6 +51,10 @@ class Translation:
     parameters: tuple[Parameter, ...] | None = None  # to give a refuted goal an exact input
 
 
+# For example, both functions return a record without fields.
+NO_GOALS = "the results have no value to compare, so nothing was proved"
+
+
 @dataclass(frozen=True, slots=True)
 class Report:
     checks: tuple[Check, ...]
@@ -93,7 +97,9 @@ class Report:
         """Return the reason why there are no goals."""
         if self.untranslatable:
             return self.untranslatable
-        return f"{self.depends_on_code}, so the proof is trivial" if self.depends_on_code else None
+        if self.depends_on_code:
+            return f"{self.depends_on_code}, so the proof is trivial"
+        return None if self.checks else NO_GOALS
 
     def lines(self, name: str) -> list[str]:
         """Describe the verdict about a case for a person."""
@@ -247,6 +253,13 @@ def parameters_of(function: Function) -> tuple[Parameter, ...]:
     )
 
 
+def fields_of(tp: Any, path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
+    """Return the path of each value in a result of this type, as in `compare`."""
+    if not is_record(tp):
+        return [path]
+    return [f for name, part in field_types(tp).items() for f in fields_of(part, (*path, name))]
+
+
 def exact_type(tp: Any) -> tuple[str | None, tuple[tuple[str, int], ...]]:
     """Return the name of a type and its limits. The name is None without exact values."""
     base, *found = get_args(tp) if get_origin(tp) is Annotated else (tp,)
@@ -334,16 +347,34 @@ def compare_state(t: Translator, name: str, code: Env, model: Env) -> None:
 
 
 def compare(
-    t: Translator, name: str, code: Value, model: Value, *, is_result: bool = False
+    t: Translator,
+    name: str,
+    code: Value,
+    model: Value,
+    *,
+    is_result: bool = False,
+    path: tuple[str, ...] = (),
 ) -> None:
     if isinstance(code, Record) and isinstance(model, Record) and code.cls is model.cls:
         for key in model.fields:
             ours, theirs = code.fields[key], model.fields[key]
-            compare(t, f"{name}.{key}", ours, theirs, is_result=is_result)
+            compare(t, f"{name}.{key}", ours, theirs, is_result=is_result, path=(*path, key))
     elif isinstance(code, Record) or isinstance(model, Record) or code.sort() != model.sort():
         raise Untranslatable(f"{name}: the code and the model have different types")
     else:
-        t.require(f"{name} equals the model", "", code == model, is_result=is_result)
+        claim = code == model
+        t.require(name_of_goal(name), "", claim, is_result=is_result, path=path)
+
+
+def name_of_goal(value: str) -> str:
+    """Name the goal that compares one value. The complete result has the name `result`."""
+    return f"{value} equals the model"
+
+
+def field_in(goal: str) -> tuple[str, ...] | None:
+    """Return the path that the name of a goal contains. It is None for a goal without a result."""
+    _, *path = goal.removesuffix(name_of_goal("")).split(".")
+    return tuple(path) if goal == name_of_goal(".".join(["result", *path])) else None
 
 
 find_generated()

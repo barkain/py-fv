@@ -47,6 +47,27 @@ class Summary(StrEnum):
     def is_unchanged(self) -> bool:
         return self in (Summary.MODEL_UNCHANGED, Summary.SPECIFICATION_UNCHANGED)
 
+    @property
+    def needs_approval(self) -> bool:
+        """Return True for each change. The base version has nothing to compare with a new case."""
+        return not self.is_unchanged and self not in (Summary.NEW_CASE, Summary.NEW_SYSTEM)
+
+    @property
+    def is_present(self) -> bool:
+        """Return True if it is about a case or a system that this version registers."""
+        return self.kind != "project" and not self.is_removed
+
+    @property
+    def is_removed(self) -> bool:
+        return self in (Summary.CASE_REMOVED, Summary.SYSTEM_REMOVED)
+
+    @property
+    def kind(self) -> str:
+        """Tell what the name means: a case, a system, or something in another project."""
+        if "PROJECT" in self:
+            return "project"
+        return "case" if "CASE" in self or "MODEL" in self else "system"
+
 
 @dataclass(frozen=True, slots=True)
 class OldModel:
@@ -71,15 +92,7 @@ class Comparison:
     name: str
     summary: Summary
     details: tuple[str, ...] = ()
-    needs_approval: bool = False
     old_model: OldModel | None = None
-
-    @property
-    def kind(self) -> str:
-        """Tell what the name means: a case, a system, or something in another project."""
-        if "PROJECT" in self.summary:
-            return "project"
-        return "case" if "CASE" in self.summary or "MODEL" in self.summary else "system"
 
     def lines(self) -> list[str]:
         lines = [*self.details]
@@ -130,9 +143,7 @@ def compare_with_base(tree: Tree, ref: str, after: Described) -> tuple[str, list
             for name, case in new[0].items()
         ]
         comparisons += [
-            Comparison(name, Summary.CASE_REMOVED, needs_approval=True)
-            for name in old[0]
-            if name not in new[0]
+            Comparison(name, Summary.CASE_REMOVED) for name in old[0] if name not in new[0]
         ]
         comparisons += [
             compare_system(name, old[1].get(name), new[1].get(name), before, after, base, tree)
@@ -170,19 +181,19 @@ def other_projects(base: Tree, tree: Tree, *, is_new: bool) -> list[Comparison]:
         except ProgramError as error:
             if before != after or not is_same_place:
                 why = (f"the base version is not correct: {error}", *details)
-                found.append(Comparison(str(folder), Summary.PROJECT_NOT_COMPARED, why, True))
+                found.append(Comparison(str(folder), Summary.PROJECT_NOT_COMPARED, why))
             continue
         new: Registered = {}, {}
         if is_same_place:
             with suppress(ProgramError):
                 new = registered(replace(tree, project=tree.root / folder))
         if any(old) and not any(new):
-            found.append(Comparison(str(folder), Summary.PROJECT_REMOVED, details, True))
+            found.append(Comparison(str(folder), Summary.PROJECT_REMOVED, details))
         elif is_new:
             cases = [name for name, case in old[0].items() if new[0].get(name) != case]
             systems = [name for name, system in old[1].items() if new[1].get(name) != system]
             found += [
-                Comparison(f"{folder}: {name}", Summary.CHANGED_IN_ANOTHER_PROJECT, details, True)
+                Comparison(f"{folder}: {name}", Summary.CHANGED_IN_ANOTHER_PROJECT, details)
                 for name in (*cases, *systems)
             ]
     return found
@@ -206,7 +217,7 @@ def compare_system(
     tree: Tree,
 ) -> Comparison:
     if new is None:
-        return Comparison(name, Summary.SYSTEM_REMOVED, needs_approval=True)
+        return Comparison(name, Summary.SYSTEM_REMOVED)
     if old is None:
         details = ("review the specification and its .cfg file",)
         return Comparison(name, Summary.NEW_SYSTEM, details)
@@ -223,7 +234,7 @@ def compare_system(
     changes += [earlier.problem] if earlier.problem else []
     if not changes:
         return Comparison(name, Summary.SPECIFICATION_UNCHANGED)
-    return Comparison(name, Summary.SPECIFICATION_CHANGED, tuple(changes), needs_approval=True)
+    return Comparison(name, Summary.SPECIFICATION_CHANGED, tuple(changes))
 
 
 def tla_files(tree: Tree, system: System) -> Snapshot:
@@ -250,13 +261,13 @@ def readable(specification: Specification) -> Specification:
 def installed(name: str, summary: Summary, found: Specification) -> Comparison:
     """Git does not contain this version, so a change could stay unnoticed."""
     details = ("Python uses an installed package, and not a file of this repository:",)
-    return Comparison(name, summary, details + found.installed, needs_approval=True)
+    return Comparison(name, summary, details + found.installed)
 
 
 def not_compared(name: str, summary: Summary, reason: str) -> Comparison:
     """The old specification can have another meaning, so a person must look at it."""
     details = (f"The base version does not run here: {reason}",)
-    return Comparison(name, summary, details, needs_approval=True)
+    return Comparison(name, summary, details)
 
 
 def compare_case(
@@ -271,7 +282,7 @@ def compare_case(
     # Compare the paths too, because one file can have two module names.
     if after.code in {file.path for file in after.files.values()}:
         details = (f"the model uses {after.code}, so the model is not independent",)
-        return Comparison(name, Summary.MODEL_DEPENDS_ON_THE_CODE, details, needs_approval=True)
+        return Comparison(name, Summary.MODEL_DEPENDS_ON_THE_CODE, details)
     readable(after)
     if after.installed:
         return installed(name, Summary.MODEL_NOT_COMPARED, after)
@@ -292,7 +303,7 @@ def compare_case(
         changes.append("The old model needs files that are not in the base version.")
     elif old.code == new.code:
         old_model = check_old_model(name, earlier.files, after, base, tree)
-    return Comparison(name, Summary.MODEL_CHANGED, tuple(changes), True, old_model)
+    return Comparison(name, Summary.MODEL_CHANGED, tuple(changes), old_model)
 
 
 def changed_files(before: Snapshot, after: Snapshot) -> dict[str, str]:

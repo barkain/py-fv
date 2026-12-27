@@ -10,7 +10,7 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -26,4 +26,12 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run ruff check .
       - run: uv run mypy src tests examples/shop examples/models examples/jobs
+      # The TLA+ tests need this file. GitHub sometimes refuses the download for some minutes.
+      - name: Download the TLA+ tools
+        run: |
+          for pause in 5 10 20 40 60 60 0; do
+            uv run python -c "from pyfv.tla import tools; print(tools())" && exit 0
+            sleep "$pause"
+          done
+          exit 1
       - run: uv run pytest

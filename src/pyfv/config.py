@@ -120,11 +120,14 @@ def hidden_modules(project: Path) -> list[str]:
 
 def import_program(project: Path, cases: dict[str, Case], systems: dict[str, System]) -> None:
     """Import all modules before any check, because one module can change another one."""
-    if hidden := hidden_modules(project):
-        raise ProgramError(f"These files hide an installed module: {', '.join(hidden)}")
     references = [reference for case in cases.values() for reference in case.references]
     references += [reference for item in systems.values() for reference in item.operators.values()]
-    modules = [reference.partition(":")[0] for reference in references]
+    import_modules(project, [reference.partition(":")[0] for reference in references])
+
+
+def import_modules(project: Path, modules: list[str]) -> None:
+    if hidden := hidden_modules(project):
+        raise ProgramError(f"These files hide an installed module: {', '.join(hidden)}")
     for module in modules:
         try:
             importlib.import_module(module)

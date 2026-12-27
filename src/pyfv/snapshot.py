@@ -196,8 +196,31 @@ def enter(tree: Tree) -> None:
 
 def fingerprint(content: bytes, *, is_python: bool) -> str:
     """Hash a file. Comments and formatting do not change the hash of Python code."""
-    text = ast.dump(ast.parse(content)).encode() if is_python else content
+    text = meaning(ast.parse(content)).encode() if is_python else content
     return hashlib.sha256(text).hexdigest()
+
+
+def meaning(node: Any) -> str:
+    """Write a syntax tree as text. The text is the same in each version of Python.
+
+    `ast.dump` is different. A new version can add a field, or leave out an empty one. So leave out
+    each empty field here. Only the value `None` of a constant has a meaning. Python 3.12 also adds
+    an empty text to some f-strings.
+    """
+    if isinstance(node, ast.JoinedStr):
+        texts = [v for v in node.values if not (isinstance(v, ast.Constant) and v.value == "")]
+        return f"JoinedStr({meaning(texts)})"
+    if isinstance(node, list):
+        return f"[{', '.join([meaning(item) for item in node])}]"
+    if not isinstance(node, ast.AST):
+        return ascii(node)  # `repr` depends on the version of Unicode
+    is_constant = isinstance(node, ast.Constant | ast.MatchSingleton)
+    fields = [
+        f"{name}={meaning(value)}"
+        for name, value in ast.iter_fields(node)
+        if (value is not None and value != []) or (is_constant and name == "value")
+    ]
+    return f"{type(node).__name__}({', '.join(fields)})"
 
 
 def take(tree: Tree, modules: Iterable[str]) -> Snapshot:

@@ -231,7 +231,7 @@ pyfv ─▶ checker ─▶ worker: imports the project, translates it ─▶ goa
 - **The command `pyfv`** only starts the checker, in the isolated mode of Python (`python -I`). This mode ignores the current folder and `PYTHONPATH`. So a file of the project with the name of a library, such as `tomllib.py`, cannot take the place of this library. The command itself uses only modules that are a part of the interpreter.
 - **The checker** reads the registration and starts the workers. It runs both solvers and TLC, compares the versions, and prints the results as text or as [JSON](REPORT.md).
 - **A worker** imports one version, translates its cases, and describes the files of the specification. Each worker starts with the same folder, environment and search path, so one version cannot change the other one. It writes its answer to a file as its last step.
-- The checker accepts only a complete answer. It ignores the exit code of the worker. If the project stops the worker, the exit code of `pyfv` is 2.
+- The checker accepts only a complete answer: each field must exist and have the correct type. The worker must also stop with the exit code 0. If the project stops the worker, also after its answer, the exit code of `pyfv` is 2.
 - An error in one case does not change the verdicts of the other cases.
 - The standard output contains only the results of the checker. The output of the project goes to the standard error.
 
@@ -242,6 +242,24 @@ Three limits stay:
 - A proof is about the files that Python loads. py-fv rejects a production function from an installed package. It also rejects each file from an installed copy of the project. But the code can use functions of another installed package, and its version belongs to the environment.
 - Python itself can load files before py-fv starts, for example `sitecustomize.py` and the `.pth` files of installed packages. These files belong to the environment.
 - The Python function `prove` has no other process, because its caller has already imported the program. In CI, use the command.
+
+### 5.4 A replay is the only place that runs a function
+
+The option [`--replay`](REPLAY.md) runs the code and the model with the exact input of a failed goal. It is the only part of py-fv that calls a function of the project, and only the command line can start it.
+
+```
+checker ─▶ worker: describes the model ─▶ parameters and hashes
+   │
+   ├─▶ trial: the model ─▶ outcome ─┐
+   ├─▶ trial: the code  ─▶ outcome ─┼─▶ the checker compares, two times
+   └─▶ ...                          ┘
+```
+
+- **The checker** reads the input, compares its hash with the present model, and checks each argument. It accepts only a report that py-fv can write: the file has the form of the published schema, and each derived part is correct. A report about the present program must have exactly the goals of its translation, and each input must break its goal. No exact input of all files can break a proved goal. A hash says what a file is about, and not the name of its case, because two cases can have the same functions. So two files with the same hash must agree with each other. z3 calculates this in a process of its own, because it can stop its process if the memory is not enough. Only then the checker starts a function.
+- **A trial** is a new process for one call of one function. It compiles the source again, compares the hashes of its files, limits its own resources, calls the function, and writes the outcome as its last step. It gives no outcome if the other function of the case starts too. In the second trial of a function, this check starts after all imports, because a module can call its own function there. An outcome is data: the exact type and value, or the class of the error. A dataclass must be exactly the one in its source file, because the checker can only compare its name. Its module must also have this class before the call, because a function can load a module two times. The second trial of a function also imports the other modules of the case, in the order of the proof. A change by another module then gives another outcome.
+- **The checker compares** the outcomes of two complete runs. It accepts only a complete answer of the correct trial.
+
+A replay can never improve a verdict. It confirms a failed goal, or shows a contradiction: if the program is the same and Python shows no difference, then py-fv itself, a solver or the environment has an error.
 
 ## 6. When the code changes
 
@@ -352,6 +370,8 @@ The checker imports the modules that it checks, so their top-level code runs. Wi
 | D12 | The text and the JSON report come from the same objects. | Nobody has to read a verdict from printed text. Text of the project could look like a verdict. |
 | D13 | The decision about a merge is a [pure function](GATE.md), separate from the checks. | Its rules can then be tested without a project or a solver. An approval is a fact for the decision, and never changes a result. |
 | D14 | An exact input is separate from the text for a person, and py-fv calculates the goal again with it. | A program must never read a printed value as code. The source of a value is then not important: z3 gives no value for a parameter that does not change the failure. |
+| D15 | A run of the functions needs its own option and the name of the case. | A proof runs no code of the project, and this must stay true. The project must not decide what runs. |
+| D16 | A saved input belongs to a hash of the model. | An input for another model says nothing. A person must decide about it, so py-fv stops and never ignores it. |
 
 D1 to D3 replace the design of draft v0.2, which used annotations in the code and specs in the language of each prover.
 

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/barkain/py-fv/blob/main/docs/report.schema.json",
+  "$id": "https://github.com/barkain/py-fv/blob/main/src/pyfv/report.schema.json",
   "title": "The report of `pyfv --format json`",
   "description": "Version 1. A new field can appear without a new version. A reader must reject another version, and a value that is not in an enum.",
   "type": "object",
@@ -20,10 +20,11 @@
       "const": 1
     },
     "scope": {
-      "description": "`local`: the run included each registered case and system. `partial`: it left out at least one.",
+      "description": "`local`: the run included each registered case and system. `partial`: it left out at least one. `replay`: the run used `--replay`, so it proved nothing.",
       "enum": [
         "local",
-        "partial"
+        "partial",
+        "replay"
       ]
     },
     "complete": {
@@ -109,6 +110,20 @@
             },
             "accept_model_changes": {
               "type": "boolean"
+            },
+            "replay": {
+              "description": "The file or folder with the inputs. A report of an earlier version does not contain this field.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "save": {
+              "description": "The folder for new regressions. A report of an earlier version does not contain this field.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           }
         },
@@ -202,27 +217,7 @@
           "type": "string"
         },
         "references": {
-          "description": "The registration.",
-          "type": "object",
-          "required": [
-            "code",
-            "model",
-            "rules"
-          ],
-          "properties": {
-            "code": {
-              "type": "string"
-            },
-            "model": {
-              "type": "string"
-            },
-            "rules": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
+          "$ref": "#/$defs/references"
         },
         "required": {
           "const": [
@@ -230,7 +225,7 @@
           ]
         },
         "methods": {
-          "description": "One result for each required method.",
+          "description": "One result for each required method. `replay` exists only with the option `--replay`. The required proof is then `NOT RUN`.",
           "type": "object",
           "required": [
             "prove"
@@ -245,6 +240,35 @@
                   "$ref": "#/$defs/not_run"
                 }
               ]
+            },
+            "replay": {
+              "$ref": "#/$defs/replay"
+            }
+          }
+        },
+        "fingerprints": {
+          "description": "What the results depend on. A hash is null if py-fv cannot read this part, or if the check did not run. Comments, formatting and the version of Python do not change it. A report of an earlier version does not contain this field.",
+          "type": "object",
+          "required": [
+            "specification",
+            "program"
+          ],
+          "properties": {
+            "specification": {
+              "description": "The model, its rules, and the types and helpers of both.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "program": {
+              "description": "The same files, the code, and its types and helpers.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[0-9a-f]{64}$"
             }
           }
         }
@@ -316,6 +340,29 @@
         }
       }
     },
+    "references": {
+      "description": "The registered functions of a case.",
+      "type": "object",
+      "required": [
+        "code",
+        "model",
+        "rules"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "rules": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "not_run": {
       "description": "There is no result. `SKIPPED`: a system without `--tla`. `NOT RUN`: an issue stopped the run before this check.",
       "type": "object",
@@ -351,7 +398,7 @@
           ]
         },
         "reason": {
-          "description": "Why there are no goals, for `NOT TRANSLATABLE` and `NOT CHECKED`.",
+          "description": "Why there are no goals. `NOT TRANSLATABLE` and `NOT CHECKED` always have a reason. `FAILED` has one only without goals, for example if the results are records without fields.",
           "type": [
             "string",
             "null"
@@ -447,6 +494,16 @@
           "description": "True if the goal compares the results of the code and the model. Another goal can fail although both results are equal. A report of an earlier version does not contain this field.",
           "type": "boolean"
         },
+        "result_path": {
+          "description": "The field of the result that the goal compares, for example `[\"payment\", \"paid\"]`. The list is empty for the complete result. It is null if the goal is not about the results. A report of an earlier version does not contain this field.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
         "witness": {
           "description": "The input for which the goal fails, for a program. It is null if no solver refuted the goal. A report of an earlier version does not contain this field.",
           "anyOf": [
@@ -486,70 +543,7 @@
           ]
         },
         "arguments": {
-          "description": "All arguments in the order of the parameters. The list is empty if the status is not `candidate`, and also if the function has no parameters.",
-          "type": "array",
-          "items": {
-            "oneOf": [
-              {
-                "type": "object",
-                "required": [
-                  "name",
-                  "kind",
-                  "type",
-                  "value"
-                ],
-                "properties": {
-                  "name": {
-                    "type": "string"
-                  },
-                  "kind": {
-                    "description": "How a caller passes the argument.",
-                    "enum": [
-                      "positional_only",
-                      "positional_or_keyword",
-                      "keyword_only"
-                    ]
-                  },
-                  "type": {
-                    "const": "int"
-                  },
-                  "value": {
-                    "description": "A decimal number as text, because some JSON readers round a long number.",
-                    "type": "string",
-                    "pattern": "^(0|-?[1-9][0-9]{0,639})$"
-                  }
-                }
-              },
-              {
-                "type": "object",
-                "required": [
-                  "name",
-                  "kind",
-                  "type",
-                  "value"
-                ],
-                "properties": {
-                  "name": {
-                    "type": "string"
-                  },
-                  "kind": {
-                    "description": "How a caller passes the argument.",
-                    "enum": [
-                      "positional_only",
-                      "positional_or_keyword",
-                      "keyword_only"
-                    ]
-                  },
-                  "type": {
-                    "const": "bool"
-                  },
-                  "value": {
-                    "type": "boolean"
-                  }
-                }
-              }
-            ]
-          }
+          "$ref": "#/$defs/arguments"
         }
       }
     },
@@ -762,7 +756,11 @@
             "not_independent",
             "tool_error",
             "base_unavailable",
-            "nothing_checked"
+            "nothing_checked",
+            "invalid_input",
+            "incomplete_replay",
+            "not_saved",
+            "replay_unavailable"
           ]
         },
         "message": {
@@ -791,6 +789,363 @@
           }
         }
       }
+    },
+    "arguments": {
+      "description": "All arguments in the order of the parameters. The list is empty if the status is not `candidate`, and also if the function has no parameters.",
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "kind",
+              "type",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "description": "How a caller passes the argument.",
+                "enum": [
+                  "positional_only",
+                  "positional_or_keyword",
+                  "keyword_only"
+                ]
+              },
+              "type": {
+                "const": "int"
+              },
+              "value": {
+                "description": "A decimal number as text, because some JSON readers round a long number.",
+                "type": "string",
+                "pattern": "^(0|-?[1-9][0-9]{0,639})$"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "kind",
+              "type",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "description": "How a caller passes the argument.",
+                "enum": [
+                  "positional_only",
+                  "positional_or_keyword",
+                  "keyword_only"
+                ]
+              },
+              "type": {
+                "const": "bool"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "replay": {
+      "description": "What the code and the model really did with single inputs. This is never a proof.",
+      "type": "object",
+      "required": [
+        "summary",
+        "confirmation",
+        "reports",
+        "inputs",
+        "unused_inputs"
+      ],
+      "properties": {
+        "summary": {
+          "description": "`SAME RESULTS`: for each input, the results are equal. `DIFFERENT RESULTS`: for at least one input, they are different. `NO CONCLUSION`: all other situations.",
+          "enum": [
+            "SAME RESULTS",
+            "DIFFERENT RESULTS",
+            "NO CONCLUSION"
+          ]
+        },
+        "confirmation": {
+          "description": "The fact `replay` for the strict rules. It is `confirmed` only if each goal that is not proved has an input that confirms exactly this goal. It says nothing about `exit_code` and `issues`.",
+          "enum": [
+            "confirmed",
+            "unavailable",
+            "unstable",
+            "none"
+          ]
+        },
+        "reports": {
+          "description": "Each report that gave an input. A confirmation belongs only to these files, so compare `sha256` with the report that you have.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "file",
+              "sha256"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        },
+        "inputs": {
+          "description": "One entry for each goal of a report that is not proved, and for each saved input. A proof that failed without any goal also gives one entry.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/replayed_input"
+          }
+        },
+        "unused_inputs": {
+          "description": "One entry for each input that did not run. It belongs to another case, or it is in the folder of `--save`.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "file",
+              "case",
+              "goal",
+              "is_current"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "case": {
+                "type": "string"
+              },
+              "goal": {
+                "description": "The failed goal of a report. It is null for a saved input, and for a proof without goals.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "is_current": {
+                "description": "True if the file has the functions that are registered for this case now. If it is false, a person must check the name of the case.",
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    },
+    "replayed_input": {
+      "description": "One input.",
+      "type": "object",
+      "required": [
+        "file",
+        "goal",
+        "outcome",
+        "reason",
+        "confirms_goal",
+        "arguments",
+        "model",
+        "code",
+        "saved_as"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "goal": {
+          "description": "The name of the goal that is not proved. Null for a saved input, and for a proof that failed without any goal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "description": "`equal` and `different` compare the results. `contradiction`: they are equal, although this exact program had a difference before, also in a file that does not run. `unstable`: a function did not do the same two times, or a saved input says something else about the same model or program. `model error`: the model gave no value to compare with. `no input`: the goal or the case is not proved, and no comparison of results can confirm this. `stale`: the input belongs to another version of the model. `failed`: a process gave no correct answer.",
+          "enum": [
+            "equal",
+            "different",
+            "contradiction",
+            "unstable",
+            "model error",
+            "no input",
+            "stale",
+            "failed"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confirms_goal": {
+          "description": "True if this input shows the failure of exactly this goal, for exactly the program of the report.",
+          "type": "boolean"
+        },
+        "arguments": {
+          "$ref": "#/$defs/arguments"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/outcome"
+            }
+          ]
+        },
+        "code": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/outcome"
+            }
+          ]
+        },
+        "saved_as": {
+          "description": "The file of the regression, or null.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "outcome": {
+      "description": "What a function did.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "returned"
+          ],
+          "properties": {
+            "returned": {
+              "$ref": "#/$defs/value"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "raised"
+          ],
+          "properties": {
+            "raised": {
+              "description": "The class of the error, for example `builtins.ValueError`.",
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "value": {
+      "description": "A value with its exact type. A number is a text, because some readers round it. `other` is a value that py-fv cannot compare.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "int"
+            },
+            "value": {
+              "type": "string",
+              "pattern": "^(0|-?[1-9][0-9]{0,4299})$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "bool"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "str"
+            },
+            "value": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "class",
+            "fields"
+          ],
+          "properties": {
+            "type": {
+              "const": "record"
+            },
+            "class": {
+              "type": "string",
+              "minLength": 1
+            },
+            "fields": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/value"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "class"
+          ],
+          "properties": {
+            "type": {
+              "const": "other"
+            },
+            "class": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
     }
   }
 }

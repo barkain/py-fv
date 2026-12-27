@@ -15,7 +15,9 @@
       "only": "billing",
       "tla": false,
       "base": "missing",
-      "accept_model_changes": false
+      "accept_model_changes": false,
+      "replay": null,
+      "save": null
     },
     "head": null,
     "dirty": null
@@ -50,6 +52,7 @@
               "display_values": {},
               "is_inside_loop": false,
               "is_result": false,
+              "result_path": null,
               "witness": null
             },
             {
@@ -63,6 +66,7 @@
               "display_values": {},
               "is_inside_loop": false,
               "is_result": false,
+              "result_path": null,
               "witness": null
             },
             {
@@ -76,11 +80,16 @@
               "display_values": {},
               "is_inside_loop": false,
               "is_result": true,
+              "result_path": [],
               "witness": null
             }
           ],
           "not_compared": []
         }
+      },
+      "fingerprints": {
+        "specification": "251a1f887c36aad6de3b1e94dfe13937b014fc3648bb69706c27b7039889764e",
+        "program": "004e78934dce0687d14e5536108db1419ac2182858f992df66301baea7f6a460"
       }
     }
   ],
