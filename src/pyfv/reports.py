@@ -30,6 +30,8 @@ from pyfv.witness import (
 NOT_RUN, SKIPPED, NOT_CHECKED = "NOT RUN", "SKIPPED", "NOT CHECKED"
 WITHOUT_GOALS = ("NOT TRANSLATABLE", NOT_CHECKED)
 SUCCESSES = ("PROVED", "CHECKED")
+DID_NOT_RUN = "the proof did not run"
+HASHES = "the fingerprints of two cases do not agree with their functions"
 METHODS = {"case": "prove", "system": "tlc"}
 RESULTS = {  # the fields of a check that ran
     *("reason", "goal_count", "goals", "not_compared"),
@@ -118,13 +120,19 @@ def proofs_in(report: dict[str, Any]) -> list[Proof]:
 
 
 def check_hashes(proofs: Sequence[Proof]) -> None:
-    """In one report, equal functions have equal hashes, and other functions have other hashes."""
+    """In one report, equal functions have equal hashes, and other functions have other hashes.
+
+    A hash can be missing. Then it is missing for each name of these functions.
+    """
     models = {(p.specification, (p.functions.model, p.functions.rules)) for p in proofs}
     programs = {(p.program, p.functions) for p in proofs}
     for pairs in (models, programs):
         known = [(digest, functions) for digest, functions in pairs if digest is not None]
         is_correct = all(len({*column}) == len(known) for column in zip(*known, strict=True))
-        require(is_correct, "the fingerprints of two cases do not agree with their functions")
+        require(is_correct, HASHES)
+    complete = [p for p in proofs if p.problem != DID_NOT_RUN]
+    versions = {(p.functions, p.specification, p.program) for p in complete}
+    require(len(versions) == len({p.functions for p in complete}), HASHES)
 
 
 def arguments_of(report: dict[str, Any]) -> list[tuple[Argument, ...]]:
@@ -246,7 +254,7 @@ def comparison_in(item: dict[str, Any], *, is_old: bool) -> Comparison:
 def proof_in(name: str, subject: dict[str, Any], result: dict[str, Any], *, is_old: bool) -> Proof:
     case = functions_in(subject["references"])
     if result["summary"] == NOT_RUN:
-        return Proof(name, case, Report(()), "the proof did not run")
+        return Proof(name, case, Report(()), DID_NOT_RUN)
     report = report_in(name, result, is_old=is_old)
     reason = result["reason"] or report.reason
     problem = None if report.checks else f"the proof has no goals: {reason}"

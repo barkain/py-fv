@@ -605,7 +605,7 @@ def test_the_decision_about_one_input(
 ) -> None:
     source = replace(Input("file", "f", HASH, HASH, CASE, (), goal="a goal"), **given)
     identity = Identity(HASH, HASH)
-    item = judge(source, (), Runs(model, code), identity, facts_in([source], identity))
+    item = judge(source, (), Runs(model, code), identity, facts_in([source], [], identity))
     assert (item.outcome, item.confirms_goal) == (expected, confirms)
 
 

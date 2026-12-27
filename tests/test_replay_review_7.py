@@ -319,7 +319,7 @@ def test_what_the_same_program_did_before(
     source = Input("own", "f", HASH, HASH, CASE, (), goal="a goal", path=path)
     other = Input("other", "g", HASH, HASH, CASE, (), expected=record(1, 2), code=known)
     identity = Identity(HASH, HASH)
-    facts = facts_in([source, other], identity)
+    facts = facts_in([source], [other], identity)
     item = judge(source, (), Runs(record(1, 2), code), identity, facts)
     assert item.outcome == expected
     if expected == "unstable":

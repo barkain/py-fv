@@ -12,7 +12,7 @@ import platform
 import tempfile
 import uuid
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -123,6 +123,8 @@ class Facts:
 
     models: dict[frozenset[Argument], Input]  # the file says what the present model returned
     codes: dict[frozenset[Argument], Input]  # the file says what the present program did
+    # The present program had a difference, but this input does not run and has no own item.
+    differences: dict[frozenset[Argument], list[Input]] = field(default_factory=dict)
 
 
 def replay(
@@ -137,7 +139,7 @@ def replay(
 
     `others` do not run. But no result can contradict one of them.
     """
-    facts = facts_in((*inputs, *others), identity)
+    facts = facts_in(inputs, others, identity)
     prepared = [prepare(given, identity) for given in inputs]
     known: dict[tuple[Argument, ...], Runs] = {}
     items = []
@@ -151,16 +153,19 @@ def replay(
     return items
 
 
-def facts_in(inputs: Sequence[Input], identity: Identity) -> Facts:
-    facts = Facts({}, {})
-    for given in inputs:
-        if given.specification != identity.specification:
-            continue
-        key = frozenset(given.arguments or ())
-        if given.expected is not None:
-            facts.models[key] = given
-        if given.code is not None and identity.is_program(given.program):
-            facts.codes[key] = given
+def facts_in(inputs: Sequence[Input], others: Sequence[Input], identity: Identity) -> Facts:
+    def key(given: Input) -> frozenset[Argument]:
+        return frozenset(given.arguments or ())
+
+    present = [g for g in (*inputs, *others) if g.specification == identity.specification]
+    ran = [g for g in present if g.code is not None and identity.is_program(g.program)]
+    facts = Facts(
+        models={key(given): given for given in present if given.expected is not None},
+        codes={key(given): given for given in ran},
+    )
+    for given in others:
+        if given.is_difference_of(identity):
+            facts.differences.setdefault(key(given), []).append(given)
     return facts
 
 
@@ -224,7 +229,10 @@ def judge(
 ) -> Item:
     """Compare the outcomes of both functions."""
     model, code, key = runs.model, runs.code, frozenset(arguments)
-    is_same_program = identity.is_program(given.program)
+    before = [
+        *([given] if given.is_difference_of(identity) else []),
+        *facts.differences.get(key, ()),
+    ]
 
     def item(outcome: Outcome, reason: str | None = None, *, confirms: bool = False) -> Item:
         return Item(given, outcome, reason, arguments, model, code, confirms)
@@ -240,18 +248,19 @@ def judge(
     try:
         check_classes(model, code)
         is_wrong = is_different(model, code, given.path)
+        is_equal_now = [known.file for known in before if not is_different(model, code, known.path)]
     except OutcomeError as error:
         return item(Outcome.FAILED, f"no comparison is possible: {error}")
-    if is_same_program and not is_wrong:
-        reason = "this program had a difference here before, and Python does not show it now"
+    if is_equal_now:
+        reason = f"this program had a difference in {is_equal_now[0]}, but Python does not show it"
         return item(Outcome.CONTRADICTION, reason)
     saved = facts.codes.get(key)
     if saved and saved.code is not None and is_different(code, saved.code):
         reason = f"the code {shown(code)}, but in {saved.file} it {shown(saved.code)}"
         return item(Outcome.UNSTABLE, reason)
     if is_wrong:
-        is_goal = given.goal is not None
-        return item(Outcome.DIFFERENT, confirms=is_goal and is_same_program)
+        confirms = given.goal is not None and identity.is_program(given.program)
+        return item(Outcome.DIFFERENT, confirms=confirms)
     if is_different(model, code):
         reason = "the difference is in another part of the result than the failed goal"
         return item(Outcome.DIFFERENT, reason)

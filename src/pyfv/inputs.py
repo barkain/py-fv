@@ -55,6 +55,16 @@ class Input:
     path: tuple[str, ...] = ()  # the field of the result that the goal compares
     expected: Data | None = None  # what the model did, for a saved input
     code: Data | None = None  # what the program did, if a saved input says it
+    reported: tuple[str | None, ...] = ()  # the programs of the reports that a saved input names
+
+    def is_difference_of(self, identity: Identity) -> bool:
+        """Return True if the file says that the present program had a difference for this input.
+
+        A saved input names the program that ran. It also names the programs of its reports, and
+        their proofs failed for the same input. A failed goal about an argument is no difference.
+        """
+        is_present = self.specification == identity.specification and self.problem is None
+        return is_present and any(map(identity.is_program, (self.program, *self.reported)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,7 +305,7 @@ def differences_in(inputs: Iterable[Input], identity: Identity) -> dict[tuple[Ar
             check_arguments(given.arguments, identity.parameters or ())
         except WitnessError as error:
             raise InputError(f"{given.file}: {error}") from error
-        if given.expected is not None and identity.is_program(given.program):
+        if given.expected is not None and given.is_difference_of(identity):
             if given.code == given.expected:
                 raise InputError(f"{given.file}: both results are equal, so there is no difference")
             found[given.arguments] = given.file
@@ -330,8 +340,10 @@ def from_saved(file: str, data: dict[str, Any]) -> Input:
     expected, code = results.values()
     require(is_comparable(expected), "expected: the model must return a value")
     program, functions = data["origin"]["program"], functions_in(data["origin"]["references"])
+    reported = tuple(report["program"] for report in data["origin"].get("reports", ()))
     origin = file, data["case"], data["specification"], program, functions
-    return Input(*origin, arguments_in(data["arguments"]), expected=expected, code=code)
+    results = {"expected": expected, "code": code, "reported": reported}
+    return Input(*origin, arguments_in(data["arguments"]), **results)
 
 
 def key_of(case: str, specification: str, arguments: Any) -> str:

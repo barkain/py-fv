@@ -34,7 +34,7 @@
       "$ref": "report.schema.json#/$defs/outcome"
     },
     "origin": {
-      "description": "Where the input comes from. py-fv reads `references`, `program` and `code`. Another program can add fields, for example a commit.",
+      "description": "Where the input comes from. py-fv reads `references`, `program`, `code` and the programs in `reports`. Another program can add fields, for example a commit.",
       "type": "object",
       "required": [
         "references",
@@ -61,7 +61,7 @@
           "type": "string"
         },
         "reports": {
-          "description": "The reports with this input. Each one has its own goals. If its `program` is another hash, then its goals say nothing about the program above.",
+          "description": "The reports with this input. Each one has its own goals. If its `program` is another hash, then its goals are about this other program, and not about the program above.",
           "type": "array",
           "items": {
             "type": "object",
