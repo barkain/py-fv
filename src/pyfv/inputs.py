@@ -9,7 +9,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from itertools import chain, count
@@ -18,7 +18,7 @@ from typing import Any, NoReturn
 
 from pyfv.config import Case
 from pyfv.outcome import Data, OutcomeError, check_outcome, is_comparable, is_different
-from pyfv.proving import Translation, field_in, name_of_goal
+from pyfv.proving import Report, Translation, field_in, name_of_goal
 from pyfv.reports import (
     Proof,
     arguments_of,
@@ -30,6 +30,7 @@ from pyfv.reports import (
 from pyfv.schema import INPUT, check_form
 from pyfv.solve import Check, Status
 from pyfv.strict_json import FormError, parse, require
+from pyfv.versions import Versions, check_saved, versions_in
 from pyfv.witness import Argument, WitnessError, WitnessStatus, arguments_in, check_arguments
 from pyfv.worker import Identity
 
@@ -118,6 +119,7 @@ class Found:
     saved: dict[str, Input] = field(default_factory=dict)  # key -> a saved input of any case
     # Each exact input that this run read -> its file, also for another case or an older model.
     arguments: dict[tuple[Argument, ...], str] = field(default_factory=dict)
+    digests: dict[str, str] = field(default_factory=dict)  # the hash of each file -> its name
 
     @property
     def used_reports(self) -> tuple[Source, ...]:
@@ -134,6 +136,7 @@ class Found:
             (*self.others, *new),
             (*self.reports, *other.reports),
             arguments=self.arguments | other.arguments,
+            digests=other.digests | self.digests,
         )
 
     def unused(self, cases: Mapping[str, Case]) -> tuple[Unused, ...]:
@@ -150,15 +153,15 @@ def read_inputs(place: Path, name: str, cases: Mapping[str, Case]) -> Found:
     without a message, so each name must be registered.
     """
     inputs, reports, known = list[Input](), list[Source](), dict[str, Input]()
-    exact = dict[tuple[Argument, ...], str]()
+    exact, digests = dict[tuple[Argument, ...], str](), dict[str, str]()
     for file in files_in(place):
         try:
             content = read(file)
             data = parsed(content)
+            digests[digest := hashlib.sha256(content).hexdigest()] = str(file)
             if ONLY_SAVED.isdisjoint(data):  # then it must be a report
                 proofs = proofs_in(data)
                 check_names(data, name, cases)
-                digest = hashlib.sha256(content).hexdigest()
                 reports += [Source(str(file), digest, proof) for proof in proofs]
                 inputs += [given for proof in proofs for given in inputs_of(str(file), proof)]
                 exact |= dict.fromkeys(arguments_of(data), str(file))
@@ -175,7 +178,7 @@ def read_inputs(place: Path, name: str, cases: Mapping[str, Case]) -> Found:
         exact[saved.arguments or ()] = str(file)
     own = tuple(given for given in inputs if given.case == name)
     others = tuple(given for given in inputs if given.case != name)
-    return Found(own, others, tuple(reports), known, exact)
+    return Found(own, others, tuple(reports), known, exact, digests)
 
 
 def files_in(place: Path) -> list[Path]:
@@ -265,8 +268,8 @@ def check_reports(
 ) -> tuple[Input, ...]:
     """Compare the files with each other and with the present program.
 
-    Return the inputs that do not run. If one is about the present functions, but with other rules,
-    then it gets the hashes of the present case.
+    Return the inputs that do not run. If one is about the present functions, but without a hash or
+    with other rules, then it gets the hashes of the present case.
 
     A hash says what a proof or a saved input is about, and not the name of its case. Two cases can
     have the same functions.
@@ -275,82 +278,89 @@ def check_reports(
     input can confirm a goal. A person can still change all parts of a goal together. So a
     confirmation belongs to exactly one file (`Source.digest`).
     """
-    case, parameters = cases[name], identity.parameters or ()
-    everything = (*found.inputs, *found.others)
-    for given in everything:
-        check_functions(given.file, given, case, identity)
-        if given.functions == case and cases[given.case] != case:  # a run would not use this input
-            raise InputError(f"{given.file}: {given.case} is the wrong name for the case {name}")
-    for report in found.reports:  # also a proof without any input
-        check_functions(report.file, report.proof, case, identity)
-        is_same_model = report.proof.specification == identity.specification
-        if identity.is_program(report.proof.program) and not is_same_model:
-            raise InputError(f"{report.file}: this program has another specification")
-    check_origins(everything, found.reports)
-    files = dict[str, list[Proof]]()
-    for report in found.reports:
-        files.setdefault(report.file, []).append(report.proof)
-    models, programs = present_hashes(files.values(), case, identity)
-    others = tuple(with_hashes(given, identity, models, programs) for given in found.others)
-    everything = (*found.inputs, *others)
-    check_results(everything)
-    check_goals(everything, identity, proof)
-    proofs = [(r.file, r.proof) for r in found.reports if identity.is_program(r.proof.program)]
-    differences = differences_in(others, identity)
-    inputs = dict[tuple[Argument, ...], str]()
-    for arguments, file in found.arguments.items():
-        # Only the values are important. Another function can have more parameters or other kinds.
-        values = {argument.name: argument.value for argument in arguments}
-        with suppress(WitnessError, KeyError):  # this function cannot have such arguments
-            own = tuple(Argument(p.name, p.kind, values[p.name]) for p in parameters)
-            inputs[check_arguments(own, parameters)] = file
-    with_other_rules = [
-        (file, each)
-        for file, present in files.items()
-        if any(each.program in programs for each in present)
-        for each in present
-        if each.report.checks and each.functions.rules != case.rules
-        if (each.functions.code, each.functions.model) == (case.code, case.model)
-    ]
+    case, everything = cases[name], (*found.inputs, *found.others)
+    present = Proof(name, case, Report(()), None, identity.specification, identity.program)
     try:
-        check_proofs(proofs, inputs, differences, proof, with_other_rules)
-        for file, present in files.items():
-            if any(each.specification in models for each in present):
-                check_signature(file, present, case.model, parameters, identity.fields)
+        versions = versions_in(case, present, ((Path(r.file), r.proof) for r in found.reports))
+        for given in everything:
+            if given.expected is not None and given.specification is not None:
+                hashes = given.specification, given.program
+                check_saved(given.file, given.functions, *hashes, versions)
+            if given.functions == case and cases[given.case] != case:  # nothing would use it
+                reason = f"{given.case} is the wrong name for the case {name}"
+                raise InputError(f"{given.file}: {reason}")
+        check_origins(everything, found.reports, found.digests)
+        others = tuple(inputs_without_run(found, versions, identity))
+        check_results((*found.inputs, *others))
+        check_goals((*found.inputs, *others), identity, proof)
+        check_present(found, others, versions, identity, proof)
     except FormError as error:
         raise InputError(str(error)) from error
     return others
 
 
-def present_hashes(
-    files: Collection[Sequence[Proof]], case: Case, identity: Identity
-) -> tuple[set[str], set[str]]:
-    """Return each `specification` with the present model, and each `program` with its code too.
+def check_present(
+    found: Found,
+    others: Iterable[Input],
+    versions: Versions,
+    identity: Identity,
+    goals: Translation,
+) -> None:
+    """Compare each proof that is related to the present program with its goals and signature."""
+    parameters, inputs = identity.parameters or (), dict[tuple[Argument, ...], str]()
+    for arguments, name in found.arguments.items():
+        # Only the values are important. Another function can have more parameters or other kinds.
+        values = {argument.name: argument.value for argument in arguments}
+        with suppress(WitnessError, KeyError):  # this function cannot have such arguments
+            own = tuple(Argument(p.name, p.kind, values[p.name]) for p in parameters)
+            inputs[check_arguments(own, parameters)] = name
+    proofs = [(report.file, report.proof) for report in found.reports]
+    present = [(file, proof) for file, proof in proofs if identity.is_program(proof.program)]
+    related = [
+        (file, proof)
+        for file, proof in proofs
+        if proof.report.checks and not identity.is_program(proof.program)
+        if versions.is_present(Path(file), proof.functions, "code", "model")
+    ]
+    check_proofs(present, inputs, differences_in(others, identity), goals, related)
+    same_signature = [
+        (file, proof)
+        for file, proof in proofs
+        if versions.has_signature(Path(file), proof.functions.model)
+    ]
+    check_signature(same_signature, parameters, identity.fields)
 
-    A report is about one version of all files. So if one hash is a present one, then its other
-    proofs with the same functions are also about the present ones. Their rules can be different,
-    and then their hashes are different too.
-    """
-    models = {identity.specification} if identity.specification else set[str]()
-    programs = {identity.program} if identity.program else set[str]()
-    size = 0
-    while size != (size := len(models) + len(programs)):  # one file can explain another one
-        for proofs in files:
-            same = [proof for proof in proofs if proof.functions.model == case.model]
-            if any(proof.specification in models for proof in proofs):
-                models |= {proof.specification for proof in same if proof.specification}
-            if any(proof.program in programs for proof in proofs):
-                programs |= {p.program for p in same if p.program and p.functions.code == case.code}
-    return models, programs
+
+def inputs_without_run(found: Found, versions: Versions, identity: Identity) -> Iterator[Input]:
+    """Return each input that no run uses. The present hashes replace the ones of other rules."""
+    own = [given for given in found.inputs if given.specification == identity.specification]
+    running = {(given.file, given.case) for given in own}
+    for source in found.reports:
+        file, proof = Path(source.file), source.proof
+        if (source.file, proof.name) in running:
+            continue
+        if versions.is_present(file, proof.functions, "model"):
+            proof = replace(proof, specification=identity.specification)
+            if versions.is_present(file, proof.functions, "code"):
+                proof = replace(proof, program=identity.program)
+        yield from inputs_of(source.file, proof)
+    for given in (*found.inputs, *found.others):
+        if given.expected is None or (given.file, given.case) in running:
+            continue
+        if versions.is_present(given.specification, given.functions, "model"):
+            yield with_present_hashes(given, versions, identity)
+        else:
+            yield given
 
 
-def with_hashes(given: Input, identity: Identity, models: set[str], programs: set[str]) -> Input:
-    """Return an input of a case with other rules as an input of the present case."""
-    if given.specification not in models:
-        return given
-    present = dict.fromkeys(programs, identity.program or "")
-    program = given.program and present.get(given.program, given.program)
-    reported = tuple(replace(r, program=present.get(r.program, r.program)) for r in given.reported)
+def with_present_hashes(given: Input, versions: Versions, identity: Identity) -> Input:
+    """Return a saved input about the present model. Its programs can have the present code."""
+
+    def program_of(digest: str) -> str:
+        return identity.program if identity.program and versions.is_program(digest) else digest
+
+    program = given.program and program_of(given.program)
+    reported = tuple(replace(r, program=program_of(r.program)) for r in given.reported)
     return replace(given, specification=identity.specification, program=program, reported=reported)
 
 
@@ -369,10 +379,13 @@ def check_results(inputs: Iterable[Input]) -> None:
                 raise InputError(f"{file} and {given.file} have different results for one input")
 
 
-def check_origins(inputs: Iterable[Input], reports: Iterable[Source]) -> None:
+def check_origins(
+    inputs: Iterable[Input], reports: Iterable[Source], digests: Mapping[str, str]
+) -> None:
     """Compare each saved input with the reports that it names, if they are here.
 
     A person can renew an input for another model. Then only its arguments can be different.
+    `digests` has the hash and the name of each file, also of a file without any proof.
     """
     proofs = dict[str, list[Source]]()
     for report in reports:
@@ -388,8 +401,9 @@ def check_origins(inputs: Iterable[Input], reports: Iterable[Source]) -> None:
     for given in inputs:
         for origin in given.reported:
             known = proofs.get(origin.digest, [])
-            if known and not any(is_from(given, origin, report.proof) for report in known):
-                reason = f"{known[0].file} does not have these failed goals for its input"
+            is_here = origin.digest in digests
+            if is_here and not any(is_from(given, origin, report.proof) for report in known):
+                reason = f"{digests[origin.digest]} does not have these failed goals for its input"
                 raise InputError(f"{given.file}: {reason}")
 
 
@@ -431,20 +445,6 @@ def differences_in(inputs: Iterable[Input], identity: Identity) -> dict[Differen
                 raise InputError(f"{given.file}: both results are equal, so there is no difference")
             found[given.arguments, path] = given.file
     return found
-
-
-def check_functions(file: str, found: Input | Proof, case: Case, identity: Identity) -> None:
-    """Reject the hashes of the present case with other functions. A hash depends on their names.
-
-    A person can renew a saved input for another model. Then it has the functions of this model, and
-    its program is only history. So a file is about the present case only if its model is.
-    """
-    if found.specification != identity.specification:
-        return
-    functions = found.functions
-    is_correct = (functions.model, functions.rules) == (case.model, case.rules)
-    if not is_correct or (identity.is_program(found.program) and functions != case):
-        raise InputError(f"{file}: its functions do not belong to its hashes")
 
 
 # --- A saved input ---------------------------------------------------------------------------

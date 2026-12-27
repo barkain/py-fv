@@ -454,7 +454,7 @@ def test_another_specification_for_the_same_program(wrong: tuple[Path, str], nam
     report["subjects"][0]["fingerprints"]["specification"] = "0" * 64
     write(project.parent / "all", report, "b.json")
     assert refused(project, "all/b.json: this program has another specification")
-    report["subjects"][0]["fingerprints"]["program"] = "0" * 64
+    report["subjects"][0]["fingerprints"]["program"] = "1" * 64
     write(project.parent / "all", report, "b.json")
     codes_found = codes(report_of(project, *KEEP))
     assert codes_found == (["incomplete_replay"] if name == "f" else []), "it is another version"

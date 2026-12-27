@@ -6,7 +6,7 @@ agree with the others any more. A person can change all parts together. `check_p
 only what contradicts the present program.
 """
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import Any
@@ -354,31 +354,24 @@ def is_possible(witness: Witness | None, answers: dict[str, Answer], is_inside_l
 
 
 def check_signature(
-    file: str,
-    proofs: Sequence[Proof],
-    model: str,
+    proofs: Iterable[tuple[str, Proof]],
     parameters: Sequence[Parameter],
     fields: Collection[tuple[str, ...]] | None,
 ) -> None:
-    """Compare the proofs of one report with the signature of the present model.
+    """Compare proofs with the signature of the present model.
 
-    A report is about one version of all files. And both functions of a proof have the same
-    parameters and the same type of result. So each proof with a known function has this signature,
-    also with other code, with other rules or without a hash.
+    Both functions of a proof have the same parameters and the same type of result. So each proof
+    with a present function has this signature, also with other code, other rules or without a hash.
     """
-    known, others = {model}, [p for p in proofs if p.report.checks]
-    while found := [p for p in others if known & {p.functions.code, p.functions.model}]:
-        others = [p for p in others if p not in found]
-        known |= {name for p in found for name in (p.functions.code, p.functions.model)}
-        for name, check in ((p.name, check) for p in found for check in p.report.checks):
-            place = f"{file}: {name}: {check.name}"
-            is_known = not check.is_result or fields is None or check.path in fields
-            require(is_known, f"{place}: the result of the model does not have this field")
-            if check.witness and check.witness.status is WitnessStatus.CANDIDATE:
-                try:
-                    check_arguments(check.witness.arguments, parameters)
-                except WitnessError as error:
-                    raise FormError(f"{place}: {error}") from error
+    for file, proof, check in ((f, p, check) for f, p in proofs for check in p.report.checks):
+        place = f"{file}: {proof.name}: {check.name}"
+        is_known = not check.is_result or fields is None or check.path in fields
+        require(is_known, f"{place}: the result of the model does not have this field")
+        if check.witness and check.witness.status is WitnessStatus.CANDIDATE:
+            try:
+                check_arguments(check.witness.arguments, parameters)
+            except WitnessError as error:
+                raise FormError(f"{place}: {error}") from error
 
 
 def check_proofs(
@@ -399,8 +392,9 @@ def check_proofs(
     goal of this field must be false. This puts exact values into the goals. So nothing here is a
     search.
 
-    `with_other_rules` has the proofs of the present code and model with other rules. The goals of
-    the rules are the last ones, so all goals before them are the same.
+    `with_other_rules` has the proofs of the present code and model with other rules, or without a
+    hash. The goals of the rules are the last ones, so all goals before them are the same. None of
+    the last ones can be about the result.
     """
     problems, parameters = translation.problems, translation.parameters or ()
     goals = [(p.name, p.is_inside_loop, p.is_result, p.path) for p in problems]
@@ -412,6 +406,9 @@ def check_proofs(
         (file, proof, proof.report.checks[:before_rules], goals[:before_rules])
         for file, proof in with_other_rules
     ]
+    for file, proof in with_other_rules:
+        has_other = any(check.is_result for check in proof.report.checks[before_rules:])
+        require(not has_other, f"{file}: {proof.name}: a goal of its rules is about the result")
     for file, proof, checks, expected in (*complete, *partial):
         place = f"{file}: {proof.name}"
         found = [(c.name, c.is_inside_loop, c.is_result, c.path) for c in checks]

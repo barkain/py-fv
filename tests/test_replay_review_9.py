@@ -21,12 +21,13 @@ from test_replay_review_7 import HASHES, KEEP, refused, say_proved, subject_in, 
 from test_replay_review_8 import helper, reports, saved_for
 
 from pyfv.config import Case
-from pyfv.inputs import Input, InputError, Reported, check_goals, present_hashes
+from pyfv.inputs import Input, InputError, Reported, check_goals
 from pyfv.proving import Report, Translation, field_in, fields_of, name_of_goal
 from pyfv.reports import Proof
 from pyfv.schema import INPUT, check_form
 from pyfv.solve import Problem
 from pyfv.strict_json import FormError
+from pyfv.versions import versions_in
 from pyfv.worker import Identity
 
 __all__ = ["helper", "twins"]  # fixtures
@@ -301,22 +302,32 @@ def test_another_signature_in_its_own_report(related: tuple[Path, Json], tmp_pat
 def test_the_hashes_of_the_present_functions() -> None:
     """One report can explain another one. A report about another version explains nothing."""
 
-    def proof(rules: str | None, *hashes: str | None, code: str = "implementation:f") -> Proof:
+    def proof(
+        rules: str | None, model: str | None, program: str | None, code: str = "implementation:f"
+    ) -> Proof:
         functions = Case(code, "reference:f", rules)
-        return Proof("f", functions, Report(()), None, *hashes)
+        return Proof("f", functions, Report(()), None, model, program)
 
-    case, identity = Case("implementation:f", "reference:f"), Identity(HASH, HASH)
+    case = Case("implementation:f", "reference:f")
     files = [
         [proof("rules:c", "c", "C"), proof("rules:b", "b", "B")],
-        [proof(None, HASH, HASH), proof("rules:b", "b", "B"), proof("rules:x", None, None)],
-        [proof(None, HASH, HASH), proof("rules:d", "d", "D", code="other:f")],
-        [proof(None, HASH, "older"), proof("rules:e", "e", "E")],
-        [proof(None, "older", "older"), proof("rules:g", "g", "G")],
+        [proof(None, "a", "A"), proof("rules:b", "b", "B"), proof("rules:x", None, None)],
+        [proof(None, "a", "A"), proof("rules:d", "d", "D", code="other:f")],
+        [proof(None, "a", "N"), proof("rules:e", "e", "E")],
+        [proof(None, "o", "O"), proof("rules:g", "g", "G")],
         [proof(None, None, None), proof("rules:h", "h", "H")],
     ]
-    expected = {HASH, "b", "c", "d", "e"}, {HASH, "B", "C"}
-    assert present_hashes(files, case, identity) == expected
-    assert present_hashes(files, case, Identity()) == (set(), set())
+    named = [(Path(str(number)), each) for number, proofs in enumerate(files) for each in proofs]
+    for hashes, models, programs in (
+        (("a", "A"), {"a", "b", "c", "d", "e"}, {"A", "B", "C"}),
+        ((None, None), set[str](), set[str]()),
+    ):
+        versions = versions_in(case, proof(None, *hashes), named)
+        found = {
+            n for n, each in versions.contents.items() if versions.is_present(n, each, "model")
+        }
+        assert {name for name in found if versions.contents[name].code is None} == models
+        assert {name for name in versions.contents if versions.is_program(name)} == programs
 
 
 # --- 2: the goals in a saved input ---------------------------------------------------------------

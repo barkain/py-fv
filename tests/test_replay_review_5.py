@@ -30,11 +30,11 @@ from test_replay_review_3 import Place, changes_of, places_in, rejected
 from test_replay_review_4 import WRONG, as_proved, codes, reasons
 
 from pyfv.config import Case
-from pyfv.inputs import Input, InputError, check_functions, read_inputs
-from pyfv.proving import NO_GOALS
-from pyfv.reports import proofs_in
+from pyfv.inputs import InputError, read_inputs
+from pyfv.proving import NO_GOALS, Report
+from pyfv.reports import Proof, proofs_in
 from pyfv.strict_json import FormError, decode, encode, parse
-from pyfv.worker import Identity
+from pyfv.versions import versions_in
 
 TWO_CASES = 'g = { code = "other:g", model = "second:g" }\nf = {'
 CONTRADICTS = "it is proved, but it fails for an input in"
@@ -282,8 +282,13 @@ def test_functions_that_do_not_belong_to_the_hashes(
 def test_two_unknown_programs_are_not_the_same() -> None:
     """py-fv cannot read each program completely. Then it does not know the hash."""
     case, other = Case("a:f", "b:f"), Case("c:f", "b:f")
-    found = Input("x.json", "f", None, None, other)
-    check_functions("x.json", found, case, Identity("0" * 64))
+    present, found = (
+        Proof("f", functions, Report(()), None, "0" * 64) for functions in (case, other)
+    )
+    versions = versions_in(case, present, [(Path("x.json"), found)])
+    assert not versions.is_program(None)
+    assert versions.is_present(Path("x.json"), other, "model")
+    assert not versions.is_present(Path("x.json"), other, "code")
 
 
 def with_other_fields(data: Json) -> Iterator[tuple[Place, Json]]:
