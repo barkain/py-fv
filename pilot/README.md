@@ -41,7 +41,7 @@ The agent can be any command. It starts in a copy of the repository, and its las
 
 1. **The approved version.** The program proves the commit of `--base` completely. The cases, systems, functions and specifications of this proof are the inventory. Each later version must have the same ones.
 2. **The defect.** It runs the proof of the case for `--candidate`, and the replay of each failed goal. The agent starts only if [`decide`](../docs/GATE.md) says `repair`. So each failed goal has an input that gives a different result in Python.
-3. **The attempt.** The agent works in a new copy. The program compares all files of this copy before and after the agent. If a file that is not permitted is new, different or missing, it stops. If not, it copies the permitted files and makes a commit in its own copy.
+3. **The attempt.** The agent works in a new copy. The program compares all files of this copy before and after the agent. If a file that is not permitted is new, different or missing, it stops. The permissions of a file count too. If not, it copies the permitted files and makes a commit in its own copy.
 4. **The check.** The program runs all saved inputs and the proof of the case again. The agent gets another attempt only if an earlier failure is gone or has another result. It then gets all inputs that fail now.
 5. **The end.** If the case is proved, the program runs the complete proof with `--base`, TLC if there is a system, and the tests. `repair.patch` is the proposal for a person.
 
@@ -52,7 +52,7 @@ Each check uses a new copy of a commit. The list of checks is in [REPLAY.md](../
 | Reason | Meaning |
 | --- | --- |
 | `forbidden_change` | The agent changed another file, or replaced a permitted file by a link. Files that git ignores count too, for example `__pycache__`. Nothing runs then. |
-| `no_change`, `agent_failed` | The agent changed nothing, or its exit code is not 0. |
+| `no_change`, `agent_failed` | The agent changed no content, or its exit code is not 0. |
 | `no_attempts_left`, `no_time_left` | The limits of the plan. |
 | `same_failure` | Each earlier failure is still there with the same result, also if there is a new one. |
 | `investigate` | A goal is open, the solvers disagree, py-fv does not support the code, a replay is not stable, or a goal has no exact input. |
@@ -75,7 +75,7 @@ A second start with the same folder of records is not possible. So a restart nev
 | `result.json` | The result, the reason, the commits and the time. |
 | `candidate.patch` | The defect: the difference between `--base` and `--candidate`. |
 | `regressions/` | Each input that showed a defect. |
-| `attempt-1/`, ... | The task, the output and the time of the agent, and all reports of py-fv. The folder `files` has each new or different file. `changes.patch` is the change that py-fv checked. |
+| `attempt-1/`, ... | The task, the output and the time of the agent, and all reports of py-fv. The folder `files` has each new or different normal file. `agent.json` also names the links and the missing files. `changes.patch` is the change that py-fv checked. |
 | `repair.patch` | The correct repair. This file is missing if there is none. |
 
 The records are sufficient to see the defect again. Apply `candidate.patch` to the approved commit, and replay the folder `regressions`. To see a defect of an attempt, also apply its `changes.patch` and the ones before it. A person can also add these inputs to the repository. The program never does this.

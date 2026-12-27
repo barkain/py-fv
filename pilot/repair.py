@@ -10,6 +10,7 @@ all checks itself, in new copies. It never merges. `README.md` in this folder de
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import stat
 import subprocess
@@ -37,7 +38,6 @@ type Subjects = dict[tuple[str, str], Json]  # kind and name of a case or a syst
 
 DEFAULTS: Json = {"attempts": 3, "minutes": 15, "tests": []}  # of the plan
 SECONDS = 600  # for one run of py-fv or of the tests
-NORMAL = "normal file"  # not a link, for example
 IDENTITY = ["-c", "user.name=pilot", "-c", "user.email=pilot@localhost", "-c", "commit.gpgsign=0"]
 GOALS = {"refuted": "REFUTED", "open": "OPEN", "conflict": "CONFLICT"}
 SUMMARIES = {"PROVED": "PROVED", "CHECKED": "CHECKED", "NOT TRANSLATABLE": "UNSUPPORTED"}
@@ -101,7 +101,7 @@ class Pilot:
         commit, end = candidate, time.monotonic() + 60 * self.plan.minutes
         for number in range(1, self.plan.attempts + 1):
             self.check_refs()
-            commit = self.attempt(number, commit, found.failures, end - time.monotonic())
+            commit = self.attempt(number, commit, found.failures, end)
             before, found = found, self.examine(commit, f"attempt-{number}")
             if found.action is Action.ELIGIBLE:
                 self.finish(commit, found.program)
@@ -110,9 +110,8 @@ class Pilot:
             need(is_new, "same_failure", "each input fails in the same way as before")
         raise Stop("no_attempts_left", f"{self.plan.attempts} repairs did not pass")
 
-    def attempt(self, number: int, commit: str, failures: list[Json], seconds: float) -> str:
+    def attempt(self, number: int, commit: str, failures: list[Json], end: float) -> str:
         """Start the agent, and commit its change of the permitted files."""
-        need(seconds > 0, "no_time_left", f"the limit is {self.plan.minutes} minutes")
         name, editable = f"attempt-{number}", self.plan.editable
         references = self.approved["case", self.plan.case]["references"]
         task = {"case": self.plan.case, "references": references, "editable": list(editable)}
@@ -120,23 +119,23 @@ class Pilot:
         with self.copy_of(commit) as tree:
             (file := tree.parent / "task.json").write_text(text)
             before, start = files_in(tree), time.monotonic()
-            command = [*self.command, str(file)]
-            status, output = run_limited(command, tree, environment(), int(seconds) + 1, show=False)
-            used, after = time.monotonic() - start, files_in(tree)
+            need(start < end, "no_time_left", f"the limit is {self.plan.minutes} minutes")
+            command, seconds = [*self.command, str(file)], int(end - start) + 1
+            status, output = run_limited(command, tree, environment(), seconds, show=False)
+            stopped, after = time.monotonic(), files_in(tree)
             paths = sorted(before.keys() | after.keys())
             changed = [path for path in paths if before.get(path) != after.get(path)]
-            normal = [path for path in changed if after.get(path, "").startswith(NORMAL)]
-            result = {"parent": commit, "seconds": round(used, 1), "exit_code": status}
+            normal = [path for path in changed if path in after and stat.S_ISREG(after[path][0])]
+            result = {"parent": commit, "seconds": round(stopped - start, 1), "exit_code": status}
             result |= {"changed": changed, "output": output}
             self.keep(f"{name}/agent.json", as_text(result))
             for path in normal:
                 self.keep(f"{name}/files/{path}", (tree / path).read_bytes())
             forbidden = [path for path in changed if path not in editable or path not in normal]
             need(not forbidden, "forbidden_change", ", ".join(forbidden))
-            in_time = status is not None and used <= seconds
+            in_time = status is not None and stopped <= end
             need(in_time, "no_time_left", "the agent did not stop in time")
             need(status == 0, "agent_failed", f"its exit code is {status}")
-            need(bool(changed), "no_change", "the agent changed no file")
             new = self.commit_files(tree, changed, f"Repair {self.plan.case}: {name}")
         self.keep_patch(f"{name}/changes.patch", commit, new)
         return new
@@ -148,6 +147,8 @@ class Pilot:
             place.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(tree / path, place)
         git(self.own, "add", "-f", "--", *paths)  # also a file that git ignores
+        is_new = bool(git(self.own, "diff", "--cached", "--name-only"))
+        need(is_new, "no_change", "the agent changed no content")
         git(self.own, *IDENTITY, "commit", "-q", "-m", message)
         return commit_of(self.own, "HEAD")
 
@@ -196,7 +197,7 @@ class Pilot:
 
     def run_case(self, tree: Path, name: str, *options: str | Path) -> Json:
         """Check only the case. It must have the approved functions and the approved model."""
-        report = self.pyfv(tree, name, "--only", self.plan.case, *options)
+        report = self.pyfv(tree, name, f"--only={self.plan.case}", *options)
         codes = [issue["code"] for issue in report["issues"]]
         is_complete = report["complete"] and not codes and report["exit_code"] in (0, 1)
         need(is_complete, "incomplete", f"the exit code is {report['exit_code']} {codes}")
@@ -324,8 +325,8 @@ class Pilot:
         file.write_bytes(data)
 
 
-def files_in(tree: Path) -> dict[str, str]:
-    """Return each file of a copy with a hash. Only the folder `.git` of the copy is not there.
+def files_in(tree: Path) -> dict[str, tuple[int, str]]:
+    """Return the mode and the exact content of each file, except the folder `.git` of the copy.
 
     git itself does not list an ignored file, and an agent can hide other ones from it.
     """
@@ -333,17 +334,17 @@ def files_in(tree: Path) -> dict[str, str]:
     def refuse(error: OSError) -> None:
         raise error
 
-    result = dict[str, str]()
+    result = dict[str, tuple[int, str]]()
     for folder, folders, names in tree.walk(on_error=refuse):
         if folder == tree and ".git" in folders:
             folders.remove(".git")
         for file in (folder / name for name in names):
-            mode = file.lstat().st_mode
+            mode, content = file.lstat().st_mode, ""
             if stat.S_ISREG(mode):
-                text = f"{NORMAL} {bool(mode & stat.S_IXUSR)} {digest_of(file)}"
-            else:
-                text = f"link to {file.readlink()}" if stat.S_ISLNK(mode) else f"other {mode}"
-            result[file.relative_to(tree).as_posix()] = text
+                content = digest_of(file)
+            elif stat.S_ISLNK(mode):
+                content = os.readlink(file)  # `Path.readlink` removes a slash at the end
+            result[file.relative_to(tree).as_posix()] = mode, content
     return result
 
 

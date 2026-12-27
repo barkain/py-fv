@@ -24,8 +24,8 @@ billing = { code = "shop.billing:additional_charge", model = "models.billing:add
 double = { code = "shop.billing:double", model = "models.billing:double" }
 """
 SAME_NAME = (
-    CASES
-    + """[tool.pyfv.systems.billing]
+    CASES.replace("billing =", "-billing =")
+    + """[tool.pyfv.systems.-billing]
 spec = "specs/JobQueue.tla"
 operators = { Step = "models.job:step", ValidJob = "jobs.domain:Job" }
 """
@@ -151,6 +151,7 @@ def create_small(folder: Path, settings: str = CASES) -> Fixture:
 
     def change(project: Path) -> None:
         (project / "pyproject.toml").write_text(settings)
+        (project / "shop" / "alias.py").symlink_to("billing.py")
         for folder, value in (("shop", "price + price"), ("models", "2 * price")):
             with (project / folder / "billing.py").open("a") as file:
                 file.write(DOUBLE.format(value))
@@ -203,9 +204,13 @@ def test_a_second_attempt(small: Fixture) -> None:
 
 
 def test_a_system_with_the_same_name(tmp_path: Path) -> None:
-    """The option `--only` selects both. The proof of the case does not check the system."""
+    """The option `--only` selects both. The proof of the case does not check the system.
+
+    The name starts with a dash, so it also looks like an option.
+    """
     fixture = create_small(tmp_path, SAME_NAME)
-    fixture.repair(REPAIR)
+    done = fixture.start(REPAIR, case="-billing")
+    assert done.returncode == 0, done.stdout
     results = {s["kind"]: s["methods"] for s in fixture.read("complete.json")["subjects"]}
     assert results["system"]["tlc"]["summary"] == "CHECKED"
 
@@ -255,6 +260,7 @@ def test_the_defect_of_the_guide() -> None:
 
 # --- A change that is not permitted -------------------------------------------------------------
 
+ALIAS = "app/shop/alias.py"
 HIDE = edit(MODEL, "max(price - paid, 0)", SAME_AS_BAD) + (
     "Path('.git/info/exclude').write_text('*')\n"
     f"subprocess.run(['git', 'update-index', '--assume-unchanged', {MODEL!r}], check=True)\n"
@@ -268,6 +274,8 @@ HIDE = edit(MODEL, "max(price - paid, 0)", SAME_AS_BAD) + (
         (REPAIR + edit(MODEL, "max(price - paid, 0)", "max(0, price - paid)"), MODEL),
         (HIDE, MODEL),
         (f"Path({SETTINGS!r}).unlink()", SETTINGS),
+        (f"{REPAIR}Path({MODEL!r}).chmod(0o600)", MODEL),
+        (f"{REPAIR}Path({ALIAS!r}).unlink(); Path({ALIAS!r}).symlink_to('billing.py/')", ALIAS),
         (REPAIR + "Path('app/shop/new.py').write_text('')", "app/shop/new.py"),
         (REPAIR + "Path('dist').mkdir(); Path('dist/new.py').touch()", "dist/new.py"),
         (REPAIR + "Path('app/.git').mkdir(); Path('app/.git/new.py').touch()", "app/.git/new.py"),
@@ -299,11 +307,12 @@ IMPORT = "from models.billing import additional_charge as m\nfrom shop"
         (becomes("return price -"), "incomplete"),
         (edit(CODE, "from shop", IMPORT) + becomes("return m(price, paid)"), "incomplete"),
         ("pass", "no_change"),
+        (f"Path({CODE!r}).chmod(0o600)", "no_change"),
         ("sys.exit(3)", "agent_failed"),
         (edit(CODE, BAD, f"{BAD}  # correct now"), "same_failure"),
         (REPAIR + edit(CODE, "price + price", "price"), "complete_proof_failed"),
     ],
-    ids=["open", "unsupported", "syntax", "model", "nothing", "exit", "same", "other case"],
+    ids=["open", "unsupported", "syntax", "model", "nothing", "mode", "exit", "same", "other case"],
 )
 def test_a_reason_to_stop(small: Fixture, step: str, reason: str) -> None:
     detail = small.reason(step, REPAIR)
@@ -317,15 +326,29 @@ def test_the_time(small: Fixture) -> None:
     assert time.monotonic() - start < 60
 
 
-def test_an_agent_that_needs_a_little_more_time(small: Fixture) -> None:
-    assert small.reason(f"time.sleep(0.5)\n{REPAIR}", minutes=0.005).startswith("no_time_left")
+@pytest.mark.parametrize(("name", "is_started"), [("files_in", False), ("run_limited", True)])
+def test_the_exact_end_of_the_time(
+    small: Fixture, monkeypatch: pytest.MonkeyPatch, name: str, is_started: bool
+) -> None:
+    """The time ends directly before the start of the agent, or directly after its end."""
+    function = getattr(repair, name)
+
+    def slow(*arguments: Any, **options: Any) -> Any:
+        result = function(*arguments, **options)
+        time.sleep(3)
+        return result
+
+    monkeypatch.setattr(repair, name, slow)
+    assert repair.main(small.options(REPAIR, minutes=0.05)) == 1
+    assert small.read("result.json")["reason"] == "no_time_left"
+    assert (small.records / "attempt-1" / "agent.json").exists() == is_started
 
 
 def test_no_time_for_the_next_attempt(small: Fixture) -> None:
     """The proof of the first attempt needs more time than the plan has."""
     assert small.reason(becomes(ALMOST), REPAIR, minutes=0.02).startswith("no_time_left")
     assert small.left() == 1
-    assert not (small.folder / "stopped" / "attempt-2").exists()
+    assert not (small.folder / "stopped" / "attempt-2" / "agent.json").exists()
 
 
 def test_the_number_of_attempts(small: Fixture) -> None:
