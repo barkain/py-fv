@@ -713,6 +713,7 @@ def test_the_goals_that_an_input_breaks() -> None:
         ("(= x 1)) (assert (= x y)", [True, None]),
         ("(= x y)) (assert (= x 1)", [True, None]),
         ("(= x y)) (assert (= x x)", [None, None]),
+        ("(= x x)) (assert (= x y)", [None, None]),
     ],
 )
 def test_an_input_that_does_not_decide_a_goal(claims: str, expected: list[bool | None]) -> None:
