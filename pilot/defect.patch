@@ -1,0 +1,8 @@
+--- a/examples/shop/billing.py
++++ b/examples/shop/billing.py
+@@ -2,4 +2,4 @@
+ 
+ 
+ def additional_charge(price: Cents, paid: Cents) -> Cents:
+-    return price - paid if paid < price else 0
++    return price if paid < price else 0

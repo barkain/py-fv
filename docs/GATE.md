@@ -66,4 +66,4 @@ An approval never changes a failed check. A failed check gives the exit code 1 o
 
 - **The rules trust the facts.** For example, they do not know the old plan. If somebody removes a case, then `comparison` must say `weakened`.
 - **The rules do not limit a repair.** The program that starts an agent must also check the number of attempts and the files that the agent changed.
-- **The facts are not complete yet.** py-fv has no generated tests. No program collects the facts from the report of a check and the report of a replay. The result of TLC does not name its cause as a fixed value, and nobody must read it from the text.
+- **The facts are not complete yet.** py-fv has no generated tests. The program in [`pilot`](../pilot/README.md) collects the facts from the report of a check and the report of a replay, but only for the repair of one case. The result of TLC does not name its cause as a fixed value, and nobody must read it from the text.

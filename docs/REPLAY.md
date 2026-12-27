@@ -140,7 +140,7 @@ Put the files into your repository, and let a person review them. Protect the fo
 
 ## Use a confirmation in another program
 
-For example, a CI job can start a coding agent for a failure that is real. The value `confirmed` alone is not enough for this.
+For example, a CI job can start a coding agent for a failure that is real. The value `confirmed` alone is not enough for this. The [pilot](../pilot/README.md) is a small program with these checks, for the repair of one case.
 
 The job must have a fixed plan: the project, all required cases and systems with their registered functions, the approved commit, and the files that a repair can change. Nobody who writes the repair can change this plan.
 
