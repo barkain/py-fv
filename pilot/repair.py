@@ -10,11 +10,14 @@ all checks itself, in new copies. It never merges. `README.md` in this folder de
 import argparse
 import hashlib
 import json
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+import traceback
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -24,7 +27,7 @@ from typing import Any
 
 from pyfv.config import read_systems
 from pyfv.gate import Action, Evidence, Facts, Obligation, decide
-from pyfv.git import GitError, environment, files, git
+from pyfv.git import GitError, environment, git
 from pyfv.limits import run_limited
 from pyfv.schema import REPORT, check_form
 from pyfv.strict_json import decode, read_as
@@ -34,6 +37,7 @@ type Subjects = dict[tuple[str, str], Json]  # kind and name of a case or a syst
 
 DEFAULTS: Json = {"attempts": 3, "minutes": 15, "tests": []}  # of the plan
 SECONDS = 600  # for one run of py-fv or of the tests
+NORMAL = "normal file"  # not a link, for example
 IDENTITY = ["-c", "user.name=pilot", "-c", "user.email=pilot@localhost", "-c", "commit.gpgsign=0"]
 GOALS = {"refuted": "REFUTED", "open": "OPEN", "conflict": "CONFLICT"}
 SUMMARIES = {"PROVED": "PROVED", "CHECKED": "CHECKED", "NOT TRANSLATABLE": "UNSUPPORTED"}
@@ -91,7 +95,7 @@ class Pilot:
         """Return the commit of a correct repair. It still needs the normal review."""
         base, candidate = self.refs["base"], self.refs["candidate"]
         self.approved = self.approve(base)
-        self.keep("candidate.patch", git(self.own, "diff", "--binary", base, candidate))
+        self.keep_patch("candidate.patch", base, candidate)
         found = self.examine(candidate, "candidate")
         need(found.action is not Action.ELIGIBLE, "nothing_to_repair", "the case is proved")
         commit, end = candidate, time.monotonic() + 60 * self.plan.minutes
@@ -113,31 +117,39 @@ class Pilot:
         references = self.approved["case", self.plan.case]["references"]
         task = {"case": self.plan.case, "references": references, "editable": list(editable)}
         self.keep(f"{name}/task.json", text := as_text(task | {"failures": failures}))
-        start = time.monotonic()
         with self.copy_of(commit) as tree:
             (file := tree.parent / "task.json").write_text(text)
+            before, start = files_in(tree), time.monotonic()
             command = [*self.command, str(file)]
             status, output = run_limited(command, tree, environment(), int(seconds) + 1, show=False)
-            view = [f"--git-dir={self.own / '.git'}", f"--work-tree={tree}"]
-            # Only the settings and the index of the own copy count, and not the ones of the agent.
-            states = files(self.own, *view, "status", "--porcelain", "-uall", "--no-renames")
-            changed = sorted(state[3:] for state in states)
-            self.keep(f"{name}/changes.patch", git(self.own, *view, "diff", "--binary", commit))
-            result = {"parent": commit, "seconds": round(time.monotonic() - start, 1)}
-            result |= {"exit_code": status, "changed": changed, "output": output}
+            used, after = time.monotonic() - start, files_in(tree)
+            paths = sorted(before.keys() | after.keys())
+            changed = [path for path in paths if before.get(path) != after.get(path)]
+            normal = [path for path in changed if after.get(path, "").startswith(NORMAL)]
+            result = {"parent": commit, "seconds": round(used, 1), "exit_code": status}
+            result |= {"changed": changed, "output": output}
             self.keep(f"{name}/agent.json", as_text(result))
-            forbidden = [path for path in changed if path not in editable]
+            for path in normal:
+                self.keep(f"{name}/files/{path}", (tree / path).read_bytes())
+            forbidden = [path for path in changed if path not in editable or path not in normal]
             need(not forbidden, "forbidden_change", ", ".join(forbidden))
-            need(status is not None, "no_time_left", "the agent did not stop in time")
+            in_time = status is not None and used <= seconds
+            need(in_time, "no_time_left", "the agent did not stop in time")
             need(status == 0, "agent_failed", f"its exit code is {status}")
             need(bool(changed), "no_change", "the agent changed no file")
-            for path in changed:
-                is_file = (tree / path).is_file() and (tree / path).resolve() == tree / path
-                need(is_file, "forbidden_change", f"{path} is not a normal file any more")
-                (self.own / path).write_bytes((tree / path).read_bytes())
-        git(self.own, "add", "--", *changed)
-        git(self.own, *IDENTITY, "commit", "-q", "-m", f"Repair {self.plan.case}: {name}")
-        return git(self.own, "rev-parse", "HEAD").strip()
+            new = self.commit_files(tree, changed, f"Repair {self.plan.case}: {name}")
+        self.keep_patch(f"{name}/changes.patch", commit, new)
+        return new
+
+    def commit_files(self, tree: Path, paths: list[str], message: str) -> str:
+        """Copy only these files into the own copy, and return the new commit."""
+        for path in paths:
+            (place := self.own / path).unlink(missing_ok=True)  # do not write through a link
+            place.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(tree / path, place)
+        git(self.own, "add", "-f", "--", *paths)  # also a file that git ignores
+        git(self.own, *IDENTITY, "commit", "-q", "-m", message)
+        return commit_of(self.own, "HEAD")
 
     # --- The checks. `docs/REPLAY.md` has the list ------------------------------------------
 
@@ -189,8 +201,12 @@ class Pilot:
         is_complete = report["complete"] and not codes and report["exit_code"] in (0, 1)
         need(is_complete, "incomplete", f"the exit code is {report['exit_code']} {codes}")
         found, key = subjects_in(report), ("case", self.plan.case)
-        need(found.keys() == {key}, "wrong_case", "the report is about something else")
-        self.check_subject(key, found[key])
+        # `--only` also selects a system with this name. Its check is in the complete proof.
+        possible = {key, ("system", self.plan.case)} & self.approved.keys()
+        need(key in found, "wrong_case", "the report is about something else")
+        need(found.keys() <= possible, "wrong_case", "the report has other subjects")
+        for each, subject in found.items():
+            self.check_subject(each, subject)
         return found[key]
 
     def check_subject(self, key: tuple[str, str], subject: Json) -> None:
@@ -297,11 +313,38 @@ class Pilot:
     def tla(self, tree: Path) -> list[str]:
         return ["--tla"] if read_systems(tree / self.plan.project) else []
 
+    def keep_patch(self, name: str, old: str, new: str) -> None:
+        """Keep the exact difference. This git command does not use the settings of the user."""
+        self.keep(name, git(self.own, "diff-tree", "-p", "--binary", old, new))
+
     def keep(self, name: str, content: str | bytes) -> None:
         file = self.records / name
         file.parent.mkdir(parents=True, exist_ok=True)
         data = content if isinstance(content, bytes) else content.encode(errors="surrogateescape")
         file.write_bytes(data)
+
+
+def files_in(tree: Path) -> dict[str, str]:
+    """Return each file of a copy with a hash. Only the folder `.git` of the copy is not there.
+
+    git itself does not list an ignored file, and an agent can hide other ones from it.
+    """
+
+    def refuse(error: OSError) -> None:
+        raise error
+
+    result = dict[str, str]()
+    for folder, folders, names in tree.walk(on_error=refuse):
+        if folder == tree and ".git" in folders:
+            folders.remove(".git")
+        for file in (folder / name for name in names):
+            mode = file.lstat().st_mode
+            if stat.S_ISREG(mode):
+                text = f"{NORMAL} {bool(mode & stat.S_IXUSR)} {digest_of(file)}"
+            else:
+                text = f"link to {file.readlink()}" if stat.S_ISLNK(mode) else f"other {mode}"
+            result[file.relative_to(tree).as_posix()] = text
+    return result
 
 
 def subjects_in(report: Json) -> Subjects:
@@ -356,20 +399,23 @@ def main(arguments: list[str] | None = None) -> int:
         refs = {name: commit_of(source, ref) for name, ref in names.items()}
     except (OSError, ValueError, GitError) as error:
         parser.error(str(error))
+    (records / "regressions").mkdir(parents=True)
+    start, result = time.monotonic(), dict[str, Any](refs)
     with tempfile.TemporaryDirectory(prefix="pilot-") as place:
         own = Path(place).resolve() / "own"
-        git(source, "init", "-q", str(own))
-        git(own, "fetch", "-q", str(source), "+refs/*:refs/source/*", *refs.values())
         pilot = Pilot(plan, given.command, source, names, refs, own, records)
-        (records / "regressions").mkdir(parents=True)
-        start, result = time.monotonic(), dict[str, Any](refs)
         try:
+            git(source, "init", "-q", str(own))
+            git(own, "fetch", "-q", str(source), "+refs/*:refs/source/*", *refs.values())
             commit = pilot.run()
-            pilot.keep("repair.patch", git(own, "diff", "--binary", refs["candidate"], commit))
+            pilot.keep_patch("repair.patch", refs["candidate"], commit)
             result |= {"status": "ready_for_review", "commit": commit}
-        except (Stop, GitError) as error:
-            stop = error if isinstance(error, Stop) else Stop("git_failed", str(error))
+        except Stop as stop:
             result |= {"status": "stopped", "reason": stop.reason, "detail": stop.detail}
+        except Exception as error:  # a person must be able to see each end in the records
+            pilot.keep("error.txt", traceback.format_exc())
+            detail = f"{type(error).__name__}: {error}"
+            result |= {"status": "stopped", "reason": "error", "detail": detail}
         result["seconds"] = round(time.monotonic() - start, 1)
         pilot.keep("result.json", text := as_text(result))
     print(text, end="")

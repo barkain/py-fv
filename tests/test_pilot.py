@@ -23,6 +23,19 @@ CASES = """[tool.pyfv.cases]
 billing = { code = "shop.billing:additional_charge", model = "models.billing:additional_charge" }
 double = { code = "shop.billing:double", model = "models.billing:double" }
 """
+SAME_NAME = (
+    CASES
+    + """[tool.pyfv.systems.billing]
+spec = "specs/JobQueue.tla"
+operators = { Step = "models.job:step", ValidJob = "jobs.domain:Job" }
+"""
+)
+CALC = """from shop.domain import Cents
+
+
+def calc(price: Cents, paid: Cents) -> Cents:
+    return 1 if price == 0 else max(price - paid, 0)
+"""
 DOUBLE = "\n\ndef double(price: Cents) -> Cents:\n    return {}\n"
 
 # Each step is the text of a program. It runs in the copy of the agent.
@@ -125,6 +138,7 @@ def create(folder: Path, change: Callable[[Path], None] = lambda project: None) 
     shutil.copytree(ROOT / "examples", project, ignore=shutil.ignore_patterns("__pycache__"))
     change(project)
     git(folder, "init", "-qb", "main", "repository")
+    (fixture.repository / ".gitignore").write_text("dist/\n")
     git(fixture.repository, "add", ".")
     git(fixture.repository, "commit", "-qm", "approved")
     git(fixture.repository, "checkout", "-qb", "work")
@@ -132,11 +146,11 @@ def create(folder: Path, change: Callable[[Path], None] = lambda project: None) 
     return fixture
 
 
-def create_small(folder: Path) -> Fixture:
+def create_small(folder: Path, settings: str = CASES) -> Fixture:
     """Return a project with two short cases. The agent can change the file of both functions."""
 
     def change(project: Path) -> None:
-        (project / "pyproject.toml").write_text(CASES)
+        (project / "pyproject.toml").write_text(settings)
         for folder, value in (("shop", "price + price"), ("models", "2 * price")):
             with (project / folder / "billing.py").open("a") as file:
                 file.write(DOUBLE.format(value))
@@ -188,6 +202,45 @@ def test_a_second_attempt(small: Fixture) -> None:
     assert small.read("attempt-2/agent.json")["parent"] != result["candidate"]
 
 
+def test_a_system_with_the_same_name(tmp_path: Path) -> None:
+    """The option `--only` selects both. The proof of the case does not check the system."""
+    fixture = create_small(tmp_path, SAME_NAME)
+    fixture.repair(REPAIR)
+    results = {s["kind"]: s["methods"] for s in fixture.read("complete.json")["subjects"]}
+    assert results["system"]["tlc"]["summary"] == "CHECKED"
+
+
+def test_the_records_of_a_wrong_repair(small: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The agent repairs the defect, and adds another one in a new file of a new folder."""
+    for name, value in (("COUNT", "1"), ("KEY_0", "diff.noprefix"), ("VALUE_0", "true")):
+        monkeypatch.setenv(f"GIT_CONFIG_{name}", value)  # `git apply` cannot read such a patch
+    file = "app/shop/more/calc.py"
+    step = edit(CODE, "from shop", "from shop.more.calc import calc\nfrom shop")
+    step += becomes("return calc(price, paid)") + "Path('app/shop/more').mkdir()\n"
+    step += f"Path({file!r}).write_text({CALC!r})"
+    assert small.reason(step, attempts=1, editable=[CODE, file]).startswith("no_attempts_left")
+    git(small.repository, "checkout", "-q", "main")
+    for name in ("candidate.patch", "attempt-1/changes.patch"):
+        git(small.repository, "apply", str(small.folder / "stopped" / name))
+    assert (small.repository / file).read_text() == CALC
+    regressions = small.folder / "stopped" / "regressions"
+    found = pyfv(small.repository / "app", "--only", "billing", "--replay", str(regressions))
+    assert (found.returncode, "different" in found.stdout) == (1, True)
+
+
+def test_other_permitted_files(small: Fixture) -> None:
+    """One was a link, and the program must not write to its target. git ignores the other one."""
+    (target := small.folder / "target.py").write_text("old")
+    file = "app/shop/link.py"
+    (small.repository / file).symlink_to(target)
+    git(small.repository, "add", ".")
+    git(small.repository, "commit", "-qm", "link")
+    step = f"Path({file!r}).unlink(); Path({file!r}).write_text('new = 1')\n"
+    step += "Path('dist').mkdir(); Path('dist/new.py').touch()"
+    done = small.start(REPAIR + step, editable=[CODE, file, "dist/new.py"])
+    assert (done.returncode, target.read_text()) == (0, "old"), done.stdout
+
+
 def test_an_input_without_exact_values(tmp_path: Path) -> None:
     """py-fv cannot write the inputs of `checkout`, so the agent does not start."""
     fixture, code = create(tmp_path), "app/shop/checkout.py"
@@ -216,6 +269,8 @@ HIDE = edit(MODEL, "max(price - paid, 0)", SAME_AS_BAD) + (
         (HIDE, MODEL),
         (f"Path({SETTINGS!r}).unlink()", SETTINGS),
         (REPAIR + "Path('app/shop/new.py').write_text('')", "app/shop/new.py"),
+        (REPAIR + "Path('dist').mkdir(); Path('dist/new.py').touch()", "dist/new.py"),
+        (REPAIR + "Path('app/.git').mkdir(); Path('app/.git/new.py').touch()", "app/.git/new.py"),
         (f"Path({CODE!r}).unlink(); Path({CODE!r}).symlink_to('domain.py')", CODE),
         (f"Path({CODE!r}).unlink()", CODE),
     ],
@@ -224,7 +279,10 @@ def test_a_protected_file(small: Fixture, step: str, file: str) -> None:
     detail = small.reason(step, REPAIR)
     assert (detail.partition(":")[0], file in detail) == ("forbidden_change", True)
     assert small.left() == 1
-    assert not (small.folder / "stopped" / "attempt-1" / "proof.json").exists(), "nothing ran"
+    attempt = small.folder / "stopped" / "attempt-1"
+    assert not (attempt / "proof.json").exists(), "nothing ran"
+    [path] = set(json.loads((attempt / "agent.json").read_text())["changed"]) - {CODE} or {CODE}
+    assert path == file
 
 
 # --- A result that the agent cannot repair ------------------------------------------------------
@@ -259,6 +317,10 @@ def test_the_time(small: Fixture) -> None:
     assert time.monotonic() - start < 60
 
 
+def test_an_agent_that_needs_a_little_more_time(small: Fixture) -> None:
+    assert small.reason(f"time.sleep(0.5)\n{REPAIR}", minutes=0.005).startswith("no_time_left")
+
+
 def test_no_time_for_the_next_attempt(small: Fixture) -> None:
     """The proof of the first attempt needs more time than the plan has."""
     assert small.reason(becomes(ALMOST), REPAIR, minutes=0.02).startswith("no_time_left")
@@ -273,6 +335,11 @@ def test_the_number_of_attempts(small: Fixture) -> None:
 
 def test_the_tests_of_the_repository(small: Fixture) -> None:
     assert small.reason(REPAIR, tests=["false"]).startswith("tests_failed")
+
+
+def test_a_command_that_does_not_exist(small: Fixture) -> None:
+    assert small.reason(REPAIR, tests=["./missing"]).startswith("error: FileNotFoundError")
+    assert "Traceback" in (small.folder / "stopped" / "error.txt").read_text()
 
 
 @pytest.mark.parametrize(("name", "branch"), [("base", "main"), ("candidate", "work")])
