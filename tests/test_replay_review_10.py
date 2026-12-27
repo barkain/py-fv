@@ -12,14 +12,21 @@ from typing import Any
 
 import pytest
 from projects import Json, outcomes, replayed, report_of, write_case
-from test_replay import CODE, MODEL
+from test_replay import CODE, HASH, MODEL, X_IS_1
 from test_replay_review import F, returns
 from test_replay_review_2 import write
 from test_replay_review_4 import WRONG, codes
 from test_replay_review_7 import KEEP, refused, subject_in
 from test_replay_review_9 import NO_HASH, NOT_THERE, RULES, write_cases
 
-from pyfv.versions import WRONG_FUNCTIONS
+from pyfv.config import Case
+from pyfv.inputs import Found, Input, Source, inputs_without_run
+from pyfv.proving import Report
+from pyfv.reports import Proof
+from pyfv.solve import Answer, Check, Status
+from pyfv.versions import WRONG_FUNCTIONS, versions_in
+from pyfv.witness import Witness, WitnessStatus
+from pyfv.worker import Identity
 
 CASES = {
     "f": "implementation:f reference:f",
@@ -29,7 +36,7 @@ CASES = {
     "same_rules": "other:f reference:f rules:r",
     "far": "other:f second:f",  # only another case connects it with `f`
 }
-FORBIDS_5 = RULES.replace("result == x", "result == x and x != 5")
+OTHER = "1" * 64
 type Change = Callable[[Json], object]
 
 
@@ -125,6 +132,23 @@ def test_a_correct_proof_without_a_hash(
         subject_in(report, name)["fingerprints"] = dict(NO_HASH)
         write(tmp_path / "keep", report, f"{name}.json")
     assert is_confirmed(project)
+
+
+def test_a_known_difference_without_a_hash() -> None:
+    """The first proof shows the version. So the failed goal of the second one is a known fact."""
+    answers = {"z3": Answer.REFUTED, "cvc5": Answer.REFUTED}
+    witness = Witness(WitnessStatus.CANDIDATE, None, (X_IS_1,))
+    goal = Check("the goal", "", Status.REFUTED, answers, {}, is_result=True, witness=witness)
+    failed = Report((goal,))
+    case, with_rules = Case("a:f", "b:f"), Case("a:f", "b:f", "rules:r")
+    first = Proof("f", case, failed, None, HASH, OTHER)
+    proofs = [first, Proof("g", with_rules, failed)]
+    versions = versions_in(case, first, [(Path("report.json"), proof) for proof in proofs])
+    runs = Input("report.json", "f", HASH, OTHER, case, (X_IS_1,), goal=goal.name)
+    reports = tuple(Source("report.json", OTHER, proof) for proof in proofs)
+    identity = Identity(HASH, OTHER)
+    [given] = inputs_without_run(Found((runs,), (), reports), versions, identity)
+    assert (given.case, given.problem, given.failed_fields(identity)) == ("g", None, [()])
 
 
 # --- 2: a file without a proof --------------------------------------------------------------------
