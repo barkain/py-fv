@@ -17,9 +17,16 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from pyfv.config import Case
-from pyfv.outcome import Data, OutcomeError, check_outcome, is_comparable
-from pyfv.proving import Translation
-from pyfv.reports import Proof, arguments_of, check_proofs, functions_in, proofs_in
+from pyfv.outcome import Data, OutcomeError, check_outcome, is_comparable, is_different
+from pyfv.proving import Translation, field_in, name_of_goal
+from pyfv.reports import (
+    Proof,
+    arguments_of,
+    check_proofs,
+    check_signature,
+    functions_in,
+    proofs_in,
+)
 from pyfv.schema import INPUT, check_form
 from pyfv.solve import Check, Status
 from pyfv.strict_json import FormError, parse, require
@@ -34,6 +41,15 @@ ONLY_SAVED = {"case", "specification", "arguments", "expected", "origin"}
 
 class InputError(ValueError):
     """A file does not have the correct form."""
+
+
+@dataclass(frozen=True, slots=True)
+class Reported:
+    """What a saved input says about one report: its goals failed for the same input."""
+
+    digest: str  # the hash of the file
+    program: str
+    fields: tuple[tuple[str, ...], ...]  # of the result, one for each goal
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,16 +71,22 @@ class Input:
     path: tuple[str, ...] = ()  # the field of the result that the goal compares
     expected: Data | None = None  # what the model did, for a saved input
     code: Data | None = None  # what the program did, if a saved input says it
-    reported: tuple[str | None, ...] = ()  # the programs of the reports that a saved input names
+    reported: tuple[Reported, ...] = ()  # the reports of a saved input
 
-    def is_difference_of(self, identity: Identity) -> bool:
-        """Return True if the file says that the present program had a difference for this input.
+    def failed_fields(self, identity: Identity) -> list[tuple[str, ...] | None]:
+        """Return each difference of the present program for this input, as the file says it.
 
-        A saved input names the program that ran. It also names the programs of its reports, and
-        their proofs failed for the same input. A failed goal about an argument is no difference.
+        A difference is in one field of the result. None says only that the results are different.
+        A saved input names the program that ran, and also the program of each report. A failed goal
+        about an argument is no difference.
         """
-        is_present = self.specification == identity.specification and self.problem is None
-        return is_present and any(map(identity.is_program, (self.program, *self.reported)))
+        if self.specification != identity.specification or self.problem is not None:
+            return []
+        found = [None if self.goal is None else self.path]
+        return [
+            *(found if identity.is_program(self.program) else []),
+            *(f for r in self.reported if identity.is_program(r.program) for f in r.fields),
+        ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +284,8 @@ def check_reports(
         if identity.is_program(report.proof.program) and not is_same_model:
             raise InputError(f"{report.file}: this program has another specification")
     check_results(everything)
+    check_origins(everything, found.reports)
+    check_goals(everything, identity, proof)
     proofs = [(r.file, r.proof) for r in found.reports if identity.is_program(r.proof.program)]
     differences = differences_in(found.others, identity)
     inputs = dict[tuple[Argument, ...], str]()
@@ -271,8 +295,24 @@ def check_reports(
         with suppress(WitnessError, KeyError):  # this function cannot have such arguments
             own = tuple(Argument(p.name, p.kind, values[p.name]) for p in parameters)
             inputs[check_arguments(own, parameters)] = file
+    # A report is about one version of all files. So one present hash says something about its other
+    # proofs with the same functions too.
+    of_file = dict[str, list[Proof]]()
+    for report in found.reports:
+        of_file.setdefault(report.file, []).append(report.proof)
+    with_other_rules = [
+        (file, each)
+        for file, present in of_file.items()
+        if any(identity.is_program(each.program) for each in present)
+        for each in present
+        if each.report.checks and each.functions.rules != case.rules
+        if (each.functions.code, each.functions.model) == (case.code, case.model)
+    ]
     try:
-        check_proofs(proofs, inputs, differences, proof)
+        check_proofs(proofs, inputs, differences, proof, with_other_rules)
+        for file, present in of_file.items():
+            if any(each.specification == identity.specification for each in present):
+                check_signature(file, present, case.model, parameters, identity.fields)
     except FormError as error:
         raise InputError(str(error)) from error
 
@@ -292,12 +332,49 @@ def check_results(inputs: Iterable[Input]) -> None:
                 raise InputError(f"{file} and {given.file} have different results for one input")
 
 
-def differences_in(inputs: Iterable[Input], identity: Identity) -> dict[tuple[Argument, ...], str]:
+def check_origins(inputs: Iterable[Input], reports: Iterable[Source]) -> None:
+    """Compare each saved input with the reports that it names, if they are here.
+
+    A person can renew an input for another model. Then only its arguments can be different.
+    """
+    proofs = dict[str, list[Source]]()
+    for report in reports:
+        proofs.setdefault(report.digest, []).append(report)
+
+    def is_from(given: Input, origin: Reported, proof: Proof) -> bool:
+        failed = {goal.path: goal for goal in inputs_of("", proof) if goal.problem is None}
+        if proof.program != origin.program or not failed.keys() >= {*origin.fields}:
+            return False
+        is_renewed = given.specification != proof.specification
+        return is_renewed or all(failed[f].arguments == given.arguments for f in origin.fields)
+
+    for given in inputs:
+        for origin in given.reported:
+            known = proofs.get(origin.digest, [])
+            if known and not any(is_from(given, origin, report.proof) for report in known):
+                reason = f"{known[0].file} does not have these failed goals for its input"
+                raise InputError(f"{given.file}: {reason}")
+
+
+def check_goals(inputs: Iterable[Input], identity: Identity, proof: Translation) -> None:
+    """If a saved input names a goal of the present program, then the program must have it."""
+    goals = {problem.path for problem in proof.problems if problem.is_result}
+    for given in inputs:
+        fields = given.failed_fields(identity) if given.reported else []
+        for path in (path for path in fields if path is not None and path not in goals):
+            goal = name_of_goal(".".join(["result", *path]))
+            raise InputError(f"{given.file}: this program does not have the goal {goal}")
+
+
+type Difference = tuple[tuple[Argument, ...], tuple[str, ...] | None]
+
+
+def differences_in(inputs: Iterable[Input], identity: Identity) -> dict[Difference, str]:
     """Return the file of each saved difference of the present program.
 
     These inputs do not run. So nobody else notices arguments that the present model cannot have.
     """
-    found = dict[tuple[Argument, ...], str]()
+    found = dict[Difference, str]()
     for given in inputs:
         if given.arguments is None or given.specification != identity.specification:
             continue
@@ -305,10 +382,17 @@ def differences_in(inputs: Iterable[Input], identity: Identity) -> dict[tuple[Ar
             check_arguments(given.arguments, identity.parameters or ())
         except WitnessError as error:
             raise InputError(f"{given.file}: {error}") from error
-        if given.expected is not None and given.is_difference_of(identity):
-            if given.code == given.expected:
+        if given.expected is None:  # `check_proofs` has all goals of a report
+            continue
+        ran = given.code if identity.is_program(given.program) else None
+        for path in given.failed_fields(identity):
+            try:
+                is_wrong = ran is None or is_different(given.expected, ran, path or ())
+            except OutcomeError as error:
+                raise InputError(f"{given.file}: {error}") from error
+            if not is_wrong:
                 raise InputError(f"{given.file}: both results are equal, so there is no difference")
-            found[given.arguments] = given.file
+            found[given.arguments, path] = given.file
     return found
 
 
@@ -340,10 +424,20 @@ def from_saved(file: str, data: dict[str, Any]) -> Input:
     expected, code = results.values()
     require(is_comparable(expected), "expected: the model must return a value")
     program, functions = data["origin"]["program"], functions_in(data["origin"]["references"])
-    reported = tuple(report["program"] for report in data["origin"].get("reports", ()))
+    reported = tuple(map(reported_in, data["origin"].get("reports", ())))
     origin = file, data["case"], data["specification"], program, functions
     results = {"expected": expected, "code": code, "reported": reported}
     return Input(*origin, arguments_in(data["arguments"]), **results)
+
+
+def reported_in(data: dict[str, Any]) -> Reported:
+    fields = list[tuple[str, ...]]()
+    for goal in data["goals"]:
+        path = field_in(goal)
+        if path is None:
+            raise InputError(f"origin.reports: the goal {goal} is not about the results")
+        fields.append(path)
+    return Reported(data["sha256"], data["program"], tuple(fields))
 
 
 def key_of(case: str, specification: str, arguments: Any) -> str:

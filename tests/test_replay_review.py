@@ -173,8 +173,7 @@ def test_a_field_that_does_not_exist(
     exit_code, message, report = replay(project, "report.json")
     assert exit_code == 2, report
     if not is_same_program:
-        assert outcomes(report) == ["different", "failed"]
-        assert replayed(report)["confirmation"] == "unavailable"
+        assert "the result of the model does not have this field" in message
 
 
 # --- 3: the meaning of a relative import -------------------------------------------------------
@@ -461,6 +460,7 @@ def test_a_saved_file_with_another_input(failed: Path, changes_only_result: bool
     price, paid = (int(argument["value"]) for argument in saved["arguments"])
     if not changes_only_result:
         saved["arguments"][0]["value"] = str(price + 1)
+        del saved["origin"]["reports"]  # they are about the first input
     saved["expected"] = returns(price + 5 - paid)
     text = json.dumps(saved)
     file.write_text(text)

@@ -271,7 +271,8 @@ FREE = {
 
 def identity_in(report: Json, name: str = "f") -> Identity:
     [subject] = [subject for subject in report["subjects"] if subject["name"] == name]
-    return Identity(**subject["fingerprints"])
+    parameters = (Parameter("x", "x", "positional_or_keyword", "int"),)
+    return Identity(**subject["fingerprints"], parameters=parameters)
 
 
 @pytest.mark.parametrize(("name", "step"), [("one", 1), ("all", 6), ("issue", 7)])

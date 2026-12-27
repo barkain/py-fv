@@ -20,13 +20,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
 
-from pyfv.annotations import is_record
+from pyfv.annotations import function_types, is_record
 from pyfv.cli import program
 from pyfv.config import Case, ProgramError, System, import_program, read_cases, read_systems
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.limits import limit_resources, run_limited
-from pyfv.proving import Translation, goals_for, parameters_of, translation_of
+from pyfv.proving import Translation, fields_of, goals_for, parameters_of, translation_of
 from pyfv.snapshot import (
     Snapshot,
     Tree,
@@ -79,6 +79,8 @@ class Identity:
     files: Digests = field(default_factory=dict)
     functions: Places = field(default_factory=dict)  # the code and the model
     problem: str | None = None  # why there is no hash of the specification
+    # The path of each value in the result of the model. None if py-fv cannot read its type.
+    fields: tuple[tuple[str, ...], ...] | None = None
 
     def is_program(self, digest: str | None) -> bool:
         """Return True if this is the hash of the present program. No hash is no equal hash."""
@@ -253,9 +255,16 @@ def identity_of(case: Case, translation: Translation, modules: set[str]) -> Iden
         is_complete = translation.untranslatable is None
         program = hash_of([case.code, *references, texts]) if is_complete else None
         functions = {name: place for name in (case.code, case.model) if (place := place_of(name))}
-        return Identity(specification, program, parameters, files, functions)
+        fields = result_fields(case.model)
+        return Identity(specification, program, parameters, files, functions, fields=fields)
     except Exception as error:
         return Identity(problem=f"py-fv cannot read {case.model}: {reason_for(error)}")
+
+
+def result_fields(reference: str) -> tuple[tuple[str, ...], ...] | None:
+    with suppress(Untranslatable, RecursionError), one_proof():
+        return tuple(fields_of(function_types(load(reference))["return"]))
+    return None
 
 
 def place_of(reference: str) -> tuple[str, str] | None:

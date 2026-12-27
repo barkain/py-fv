@@ -6,7 +6,7 @@ agree with the others any more. A person can change all parts together. `check_p
 only what contradicts the present program.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import Any
@@ -20,6 +20,7 @@ from pyfv.solve import Answer, Check, Status, combine
 from pyfv.strict_json import FormError, require
 from pyfv.witness import (
     Argument,
+    Parameter,
     Witness,
     WitnessError,
     WitnessStatus,
@@ -352,11 +353,40 @@ def is_possible(witness: Witness | None, answers: dict[str, Answer], is_inside_l
 # --- The present program ---------------------------------------------------------------------
 
 
+def check_signature(
+    file: str,
+    proofs: Sequence[Proof],
+    model: str,
+    parameters: Sequence[Parameter],
+    fields: Collection[tuple[str, ...]] | None,
+) -> None:
+    """Compare the proofs of one report with the signature of the present model.
+
+    A report is about one version of all files. And both functions of a proof have the same
+    parameters and the same type of result. So each proof with a known function has this signature,
+    also with other code, with other rules or without a hash.
+    """
+    known, others = {model}, [p for p in proofs if p.report.checks]
+    while found := [p for p in others if known & {p.functions.code, p.functions.model}]:
+        others = [p for p in others if p not in found]
+        known |= {name for p in found for name in (p.functions.code, p.functions.model)}
+        for name, check in ((p.name, check) for p in found for check in p.report.checks):
+            place = f"{file}: {name}: {check.name}"
+            is_known = not check.is_result or fields is None or check.path in fields
+            require(is_known, f"{place}: the result of the model does not have this field")
+            if check.witness and check.witness.status is WitnessStatus.CANDIDATE:
+                try:
+                    check_arguments(check.witness.arguments, parameters)
+                except WitnessError as error:
+                    raise FormError(f"{place}: {error}") from error
+
+
 def check_proofs(
     proofs: Sequence[tuple[str, Proof]],
     inputs: Mapping[tuple[Argument, ...], str],
-    differences: Mapping[tuple[Argument, ...], str],
+    differences: Mapping[tuple[tuple[Argument, ...], tuple[str, ...] | None], str],
     translation: Translation,
+    with_other_rules: Sequence[tuple[str, Proof]] = (),
 ) -> None:
     """Compare proofs of the present program with its goals. Raise a FormError for a contradiction.
 
@@ -365,18 +395,27 @@ def check_proofs(
     goal must break this goal. No input can break a proved goal, and no other proof can refute it.
 
     `differences` has the file of each input for which this program had another result than the
-    model. Then at least one goal must be false. This puts exact values into the goals. So nothing
-    here is a search.
+    model. Then at least one goal must be false. If the file names a field of the result, then the
+    goal of this field must be false. This puts exact values into the goals. So nothing here is a
+    search.
+
+    `with_other_rules` has the proofs of the present code and model with other rules. The goals of
+    the rules are the last ones, so all goals before them are the same.
     """
     problems, parameters = translation.problems, translation.parameters or ()
     goals = [(p.name, p.is_inside_loop, p.is_result, p.path) for p in problems]
     candidates = list[tuple[str, Question]]()
     proved, refuted = dict[int, str](), dict[int, str]()
-    for file, proof in proofs:
+    before_rules = max((n for n, p in enumerate(problems) if p.is_result), default=-1) + 1
+    complete = [(file, proof, proof.report.checks, goals) for file, proof in proofs]
+    partial = [
+        (file, proof, proof.report.checks[:before_rules], goals[:before_rules])
+        for file, proof in with_other_rules
+    ]
+    for file, proof, checks, expected in (*complete, *partial):
         place = f"{file}: {proof.name}"
-        checks = proof.report.checks
         found = [(c.name, c.is_inside_loop, c.is_result, c.path) for c in checks]
-        is_same = found == goals and proof.report.shared == translation.shared
+        is_same = found == expected and proof.report.shared == translation.shared
         reason = "its goals are not the goals of this program. Write a new report with this py-fv"
         require(is_same, f"{place}: {reason}")
         for number, check in enumerate(checks):
@@ -389,7 +428,14 @@ def check_proofs(
             if check.status in (Status.PROVED, Status.REFUTED):
                 (proved if check.status is Status.PROVED else refuted).setdefault(number, place)
     others = [(number, arguments) for number in proved for arguments in inputs]
-    claims = {given: [(n, given) for n in range(len(problems))] for given in differences}
+    claims = {
+        (given, path): [
+            (number, given)
+            for number, problem in enumerate(problems)
+            if path is None or (problem.is_result and problem.path == path)
+        ]
+        for given, path in differences
+    }
     asked = [*(question for _, question in candidates), *others, *chain(*claims.values())]
     answers = evaluate(problems, parameters, asked)
     for place, question in candidates:
@@ -405,7 +451,9 @@ def check_proofs(
     for number in proved.keys() & refuted.keys():
         reason = f"it is proved, but it is refuted in {refuted[number]}"
         raise FormError(f"{proved[number]}: {problems[number].name}: {reason}")
-    for given, questions in claims.items():
+    for claim, questions in claims.items():
         is_correct = not questions or any(answers[question] is not True for question in questions)
         reason = "this program has no difference for its input, because all goals are true"
-        require(is_correct, f"{differences[given]}: {reason}")
+        if claim[1] is not None:
+            reason = f"{problems[questions[0][0]].name}: the goal does not fail for its input"
+        require(is_correct, f"{differences[claim]}: {reason}")

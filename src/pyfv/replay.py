@@ -117,14 +117,17 @@ class Runs:
     problem: tuple[Outcome, str] | None = None
 
 
+type Difference = tuple[str, tuple[str, ...]]  # a file, and a field of the result
+
+
 @dataclass(frozen=True, slots=True)
 class Facts:
     """What the saved inputs say about the present hashes, also with another name of the case."""
 
     models: dict[frozenset[Argument], Input]  # the file says what the present model returned
     codes: dict[frozenset[Argument], Input]  # the file says what the present program did
-    # The present program had a difference, but this input does not run and has no own item.
-    differences: dict[frozenset[Argument], list[Input]] = field(default_factory=dict)
+    # A file says that a field was different, but this input does not run and has no own item.
+    differences: dict[frozenset[Argument], list[Difference]] = field(default_factory=dict)
 
 
 def replay(
@@ -164,9 +167,12 @@ def facts_in(inputs: Sequence[Input], others: Sequence[Input], identity: Identit
         codes={key(given): given for given in ran},
     )
     for given in others:
-        if given.is_difference_of(identity):
-            facts.differences.setdefault(key(given), []).append(given)
+        facts.differences.setdefault(key(given), []).extend(differences_of(given, identity))
     return facts
+
+
+def differences_of(given: Input, identity: Identity) -> list[Difference]:
+    return [(given.file, path or ()) for path in given.failed_fields(identity)]
 
 
 def prepare(given: Input, identity: Identity) -> tuple[Argument, ...] | Item:
@@ -229,10 +235,7 @@ def judge(
 ) -> Item:
     """Compare the outcomes of both functions."""
     model, code, key = runs.model, runs.code, frozenset(arguments)
-    before = [
-        *([given] if given.is_difference_of(identity) else []),
-        *facts.differences.get(key, ()),
-    ]
+    before = [*differences_of(given, identity), *facts.differences.get(key, ())]
 
     def item(outcome: Outcome, reason: str | None = None, *, confirms: bool = False) -> Item:
         return Item(given, outcome, reason, arguments, model, code, confirms)
@@ -248,7 +251,7 @@ def judge(
     try:
         check_classes(model, code)
         is_wrong = is_different(model, code, given.path)
-        is_equal_now = [known.file for known in before if not is_different(model, code, known.path)]
+        is_equal_now = [file for file, path in before if not is_different(model, code, path)]
     except OutcomeError as error:
         return item(Outcome.FAILED, f"no comparison is possible: {error}")
     if is_equal_now:

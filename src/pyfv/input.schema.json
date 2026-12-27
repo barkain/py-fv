@@ -77,15 +77,14 @@
                 "pattern": "^[0-9a-f]{64}$"
               },
               "program": {
-                "type": [
-                  "string",
-                  "null"
-                ],
+                "description": "`fingerprints.program` of the case in this report.",
+                "type": "string",
                 "pattern": "^[0-9a-f]{64}$"
               },
               "goals": {
-                "description": "The goals of this report that are not proved.",
+                "description": "The goals of this report that failed for exactly this input. Each one is about the results.",
                 "type": "array",
+                "minItems": 1,
                 "items": {
                   "type": "string"
                 }

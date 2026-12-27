@@ -4,6 +4,7 @@ A missing value never makes another statement of a file weaker.
 """
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,7 @@ from test_replay_review_3 import rejected
 from test_replay_review_4 import codes, reasons
 from test_replay_review_7 import HASHES, KEEP, record, refused, say_proved, subject_in, twins
 
-from pyfv.inputs import Input
+from pyfv.inputs import Input, Reported
 from pyfv.proving import Report
 from pyfv.replay import Runs, facts_in, judge
 from pyfv.reports import DID_NOT_RUN, Proof, check_hashes, proofs_in
@@ -129,13 +130,13 @@ def saved_for(project: Path, folder: str, name: str, **origin: Any) -> Path:
     return project.parent / write(project.parent / folder, data, f"{name}.json")
 
 
-def reports(*programs: str | None) -> list[Json]:
+def reports(*programs: str) -> list[Json]:
     goals = ["result equals the model"]
     return [{"sha256": HASH, "program": program, "goals": goals} for program in programs]
 
 
 @pytest.mark.parametrize("name", ["f", "g"])
-@pytest.mark.parametrize("place", ["program", "code", "reports", "only reports", "second report"])
+@pytest.mark.parametrize("place", ["program", "code"])
 def test_a_known_difference_that_python_does_not_show(
     helper: tuple[Path, str], place: str, name: str
 ) -> None:
@@ -144,9 +145,6 @@ def test_a_known_difference_that_python_does_not_show(
     origins: dict[str, Json] = {
         "program": {"program": present},
         "code": {"program": present, "code": returns(1)},
-        "reports": {"program": OTHER, "code": returns(1), "reports": reports(present)},
-        "only reports": {"reports": reports(present)},
-        "second report": {"program": OTHER, "reports": reports(None, OTHER, present)},
     }
     file = saved_for(project, "keep", name, **origins[place])
     found = report_of(project, *KEEP)
@@ -155,6 +153,22 @@ def test_a_known_difference_that_python_does_not_show(
     assert reasons(found) == (
         f"this program had a difference in keep/{file.name}, but Python does not show it"
     )
+
+
+@pytest.mark.parametrize("name", ["f", "g"])
+@pytest.mark.parametrize(
+    "origin", [{"program": OTHER, "code": returns(1)}, {}, {"program": OTHER, "is_second": True}]
+)
+def test_a_report_about_a_goal_that_does_not_fail(
+    helper: tuple[Path, str], origin: Json, name: str
+) -> None:
+    """The present program fails for x=0, but not in the goal that the file names."""
+    project, present = helper
+    programs = [OTHER, present] if "is_second" in origin else [present]
+    origin = {key: value for key, value in origin.items() if key != "is_second"}
+    file = saved_for(project, "keep", name, **origin, reports=reports(*programs))
+    reason = "result equals the model: the goal does not fail for its input"
+    assert refused(project, f"keep/{file.name}: {reason}")
 
 
 def test_a_known_difference_that_runs(helper: tuple[Path, str]) -> None:
@@ -181,7 +195,7 @@ def test_a_known_difference_in_the_folder_of_replay(
 @pytest.mark.parametrize("name", ["f", "g"])
 def test_a_difference_of_another_program(helper: tuple[Path, str], name: str) -> None:
     project, present = helper
-    saved_for(project, "keep", name, program=OTHER, reports=reports(OTHER, None))
+    saved_for(project, "keep", name, program=OTHER, reports=reports(OTHER, HASH))
     assert outcomes(report_of(project, *KEEP)) == ["equal"]
     file = saved_for(project, "keep", name, program=present, reports=reports(present))
     old = json.loads(file.read_text()) | {"specification": OTHER}
@@ -212,6 +226,9 @@ def test_a_report_about_a_program_without_a_difference(
     saved_for(project, "keep", name, program=OTHER, reports=reports(OTHER))
     assert outcomes(report_of(project, *KEEP)) == ["equal"]
     saved_for(project, "keep", name, program=OTHER, reports=reports(present))
+    reason = "result equals the model: the goal does not fail for its input"
+    assert refused(project, f"keep/{name}.json: {reason}")
+    saved_for(project, "keep", name, program=present)
     assert refused(project, f"keep/{name}.json: this program has no difference for its input")
 
 
@@ -235,6 +252,7 @@ def test_a_program_that_comes_back(twins: tuple[Path, Json], tmp_path: Path) -> 
 
 
 A, B = (Input("own", "f", HASH, HASH, CASE, (), goal=name, path=(name,)) for name in "ab")
+SAVED = Input("other", "g", HASH, OTHER, CASE, (), expected=record(1, 2))
 
 
 @pytest.mark.parametrize(
@@ -247,6 +265,12 @@ A, B = (Input("own", "f", HASH, HASH, CASE, (), goal=name, path=(name,)) for nam
         ([Input("other", "g", HASH, HASH, CASE, (), goal="b", path=("b",))], None),
         ([Input("other", "g", HASH, HASH, CASE, (), expected=record(1, 2))], None),
         ([Input("other", "g", HASH, HASH, CASE, (), goal="a", path=("a",))], ["contradiction"] * 2),
+        ([replace(SAVED, reported=(Reported(OTHER, HASH, (("b",),)),))], None),
+        ([replace(SAVED, reported=(Reported(OTHER, OTHER, (("a",),)),))], None),
+        (
+            [replace(SAVED, reported=(Reported(OTHER, HASH, (("b",), ("a",))),))],
+            ["contradiction"] * 2,
+        ),
     ],
 )
 def test_two_goals_with_the_same_input(others: list[Input], expected: list[str] | None) -> None:

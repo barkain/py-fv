@@ -253,6 +253,13 @@ def parameters_of(function: Function) -> tuple[Parameter, ...]:
     )
 
 
+def fields_of(tp: Any, path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
+    """Return the path of each value in a result of this type, as in `compare`."""
+    if not is_record(tp):
+        return [path]
+    return [f for name, part in field_types(tp).items() for f in fields_of(part, (*path, name))]
+
+
 def exact_type(tp: Any) -> tuple[str | None, tuple[tuple[str, int], ...]]:
     """Return the name of a type and its limits. The name is None without exact values."""
     base, *found = get_args(tp) if get_origin(tp) is Annotated else (tp,)
@@ -362,6 +369,12 @@ def compare(
 def name_of_goal(value: str) -> str:
     """Name the goal that compares one value. The complete result has the name `result`."""
     return f"{value} equals the model"
+
+
+def field_in(goal: str) -> tuple[str, ...] | None:
+    """Return the path that the name of a goal contains. It is None for a goal without a result."""
+    _, *path = goal.removesuffix(name_of_goal("")).split(".")
+    return tuple(path) if goal == name_of_goal(".".join(["result", *path])) else None
 
 
 find_generated()
