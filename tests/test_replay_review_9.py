@@ -13,16 +13,17 @@ import pytest
 from projects import Json, outcomes, replayed, report_of, write_case
 from shop.domain import Bill
 from test_replay import CODE, HASH, MODEL
-from test_replay_review import F
+from test_replay_review import F, returns
 from test_replay_review_2 import PAIR, RETURNS_PAIR, goals_of, write
 from test_replay_review_3 import rejected
-from test_replay_review_4 import WRONG, as_proved, codes
+from test_replay_review_4 import WRONG, as_proved, codes, reasons
 from test_replay_review_7 import HASHES, KEEP, refused, say_proved, subject_in, twins
 from test_replay_review_8 import helper, reports, saved_for
 
 from pyfv.config import Case
-from pyfv.inputs import Input, InputError, Reported, check_goals
-from pyfv.proving import Translation, field_in, fields_of, name_of_goal
+from pyfv.inputs import Input, InputError, Reported, check_goals, present_hashes
+from pyfv.proving import Report, Translation, field_in, fields_of, name_of_goal
+from pyfv.reports import Proof
 from pyfv.schema import INPUT, check_form
 from pyfv.solve import Problem
 from pyfv.strict_json import FormError
@@ -193,6 +194,129 @@ def test_other_rules_in_another_version(with_rules: tuple[Path, Json], tmp_path:
     write(tmp_path / "all", report_of(project, "--only", "g"), "old.json")
     (project / "implementation.py").write_text(CODE.format(WRONG))
     assert outcomes(report_of(project, *KEEP)) == ["different"]
+
+
+@pytest.fixture
+def saved_with_rules(with_rules: tuple[Path, Json], tmp_path: Path) -> tuple[Path, Json]:
+    """Return the project and the saved input of `g`. The folder `all` has the report of both."""
+    project, report = with_rules
+    write(tmp_path / "all", report)
+    assert outcomes(report_of(project, "--only", "g", *KEEP[2:])) == ["different"]
+    [file] = (tmp_path / "keep").iterdir()
+    data: Json = json.loads(file.read_text())
+    file.unlink()
+    assert data["specification"] != subject_in(report, "f")["fingerprints"]["specification"]
+    return project, data
+
+
+def test_a_saved_input_with_other_rules(
+    saved_with_rules: tuple[Path, Json], tmp_path: Path
+) -> None:
+    """The report shows that both hashes are about the same version. So `f` has the same results."""
+    project, data = saved_with_rules
+    write(tmp_path / "keep", data)
+    assert outcomes(report_of(project, *F, "--replay", "all")) == ["different"]
+    origin = data["origin"]
+    for change, reason in (
+        ({"expected": returns(9)}, "the model returns 0, but in keep/report.json it returns 9"),
+        ({"origin": origin | {"code": returns(9)}}, "the code returns 1, but"),
+    ):
+        write(tmp_path / "keep", data | change)
+        found = report_of(project, *KEEP)
+        assert (outcomes(found), replayed(found)["confirmation"]) == (["unstable"], "unstable")
+        assert reason in reasons(found)
+    write(tmp_path / "keep", data | {"expected": origin["code"]})
+    assert refused(project, "both results are equal, so there is no difference")
+
+
+@pytest.mark.parametrize("place", ["program", "reports"])
+def test_a_difference_with_other_rules(
+    saved_with_rules: tuple[Path, Json], tmp_path: Path, place: str
+) -> None:
+    """The saved input says that this code had a difference for x=5."""
+    project, data = saved_with_rules
+    present = data["origin"]["program"]
+    data["arguments"][0]["value"] = "5"
+    data |= {"expected": returns(5)}
+    data["origin"] = {
+        "references": data["origin"]["references"],
+        "program": present if place == "program" else OTHER,
+        "reports": reports(present if place == "reports" else OTHER),
+    }
+    write(tmp_path / "keep", data)
+    assert refused(project, "keep/report.json: ")
+    data["origin"] |= {"program": OTHER, "reports": reports(OTHER)}
+    write(tmp_path / "keep", data)
+    assert outcomes(report_of(project, *KEEP)) == ["different"]
+
+
+def test_two_saved_inputs_that_do_not_run(
+    saved_with_rules: tuple[Path, Json], tmp_path: Path
+) -> None:
+    """Both are about the present model and x=5, but they name different results."""
+    project, data = saved_with_rules
+    data["arguments"][0]["value"] = "5"
+    data["origin"] = {"references": data["origin"]["references"], "program": OTHER}
+    write(tmp_path / "keep", data | {"expected": returns(5)}, "g.json")
+    specification = subject_in(report_of(project, *F), "f")["fingerprints"]["specification"]
+    data |= {"case": "f", "specification": specification, "expected": returns(9)}
+    data["origin"]["references"]["rules"] = None
+    write(tmp_path / "keep", data, "f.json")
+    assert refused(project, "keep/f.json and keep/g.json have different results for one input")
+
+
+def test_a_false_proof_with_other_rules_in_its_own_report(
+    with_rules: tuple[Path, Json], tmp_path: Path
+) -> None:
+    """The other report shows what the hashes of `g` mean."""
+    project, report = with_rules
+    false = as_proved(report_of(project, "--only", "g"))
+    write(tmp_path / "all", report_of(project, *F), "f.json")
+    write(tmp_path / "all", false, "g.json")
+    assert outcomes(report_of(project, *KEEP)) == ["different"], "nobody knows these hashes"
+    write(tmp_path / "all", report, "f.json")
+    assert refused(project, "all/g.json: g: result equals the model")
+
+
+def test_another_signature_in_its_own_report(related: tuple[Path, Json], tmp_path: Path) -> None:
+    project, report = related
+    write(tmp_path / "all", report)
+    genuine = json.dumps(report_of(project, "--only", "other_rules"))
+    for goal_change, argument_change, reason in (
+        ({"display_values": {}}, {"type": "bool", "value": True}, "x has another type than int"),
+        (
+            {"name": "result.c equals the model", "result_path": ["c"]},
+            {},
+            "other.json: other_rules: result.c equals the model: the result of the model",
+        ),
+    ):
+        changed = json.loads(genuine)
+        [goal] = [goal for goal in goals_of(changed) if goal["is_result"]]
+        goal |= goal_change
+        goal["witness"]["arguments"][0] |= argument_change
+        write(tmp_path / "all", changed, "other.json")
+        assert refused(project, reason)
+
+
+def test_the_hashes_of_the_present_functions() -> None:
+    """One report can explain another one. A report about another version explains nothing."""
+
+    def proof(rules: str | None, *hashes: str | None, code: str = "implementation:f") -> Proof:
+        functions = Case(code, "reference:f", rules)
+        return Proof("f", functions, Report(()), None, *hashes)
+
+    case, identity = Case("implementation:f", "reference:f"), Identity(HASH, HASH)
+    files = [
+        [proof("rules:c", "c", "C"), proof("rules:b", "b", "B")],
+        [proof(None, HASH, HASH), proof("rules:b", "b", "B"), proof("rules:x", None, None)],
+        [proof(None, HASH, HASH), proof("rules:d", "d", "D", code="other:f")],
+        [proof(None, HASH, "older"), proof("rules:e", "e", "E")],
+        [proof(None, "older", "older"), proof("rules:g", "g", "G")],
+        [proof(None, None, None), proof("rules:h", "h", "H")],
+    ]
+    expected = {HASH, "b", "c", "d", "e"}, {HASH, "B", "C"}
+    assert present_hashes(files, case, identity) == expected
+    assert present_hashes(files, case, Identity()) == (set(), set())
 
 
 # --- 2: the goals in a saved input ---------------------------------------------------------------

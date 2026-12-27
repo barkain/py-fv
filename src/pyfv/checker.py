@@ -133,13 +133,13 @@ def check_replay(
     try:
         # The inputs in the folder do not run, but its files must not contradict the other ones.
         known = given | before
-        check_reports(known, name, cases, identity, answer.cases[name])
+        others = check_reports(known, name, cases, identity, answer.cases[name])
     except InputError as error:
         raise Stop(Issue("invalid_input", str(error), (subject,))) from error
     except (EvaluationError, OSError) as error:
         message = f"Cannot check the inputs of {name}: {error}"
         raise Stop(Issue("tool_error", message, (subject,))) from error
-    items = replay(tree, case, identity, given.inputs, known.others)
+    items = replay(tree, case, identity, given.inputs, others)
     problem = None
     if folder:
         try:
