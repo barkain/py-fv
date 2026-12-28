@@ -108,6 +108,10 @@ class TrialError(Exception):
     """A process gave no complete and correct answer."""
 
 
+class TimeOver(TrialError):
+    """There was no time for an answer. This is no fact about the function."""
+
+
 # --- The decision ----------------------------------------------------------------------------
 
 
@@ -254,7 +258,7 @@ def run_both(
             request = (uuid.uuid4().hex, tree, function, tuple(inputs), identity.files, seconds())
             answer = run_trial(Trial(*request, first=first, other=place), show=show)
         except TrialError as error:
-            raise TrialError(f"{name}: {error}") from error
+            raise type(error)(f"{name}: {error}") from error
         outcomes.append(answer.outcomes)
         if seen is not None:
             seen(name, inputs, answer)
@@ -369,11 +373,16 @@ def ask(asked: Trial | Question, *, show: bool, longest: int = LONGEST_ANSWER) -
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         request, answer = Path(directory, "ask"), Path(directory, "answer")
         request.write_bytes(pickle.dumps(asked))
-        command = command_for(asked.tree, "trial", str(request), str(answer))
-        folder, seconds = asked.tree.folder, asked.seconds
-        status, text = run_limited(command, folder, environment(), seconds, show=show)
+        # Without columns, Python uses one code object for equal functions in one line.
+        options = [o for o in asked.tree.options if not o.startswith("-Xno_debug_ranges")]
+        variables = environment()
+        variables.pop("PYTHONNODEBUGRANGES", None)
+        tree = replace(asked.tree, options=tuple(options))
+        command = command_for(tree, "trial", str(request), str(answer))
+        folder, seconds = tree.folder, asked.seconds
+        status, text = run_limited(command, folder, variables, seconds, show=show)
         if status is None:
-            raise TrialError(f"no answer after {seconds} seconds")
+            raise TimeOver(f"no answer after {seconds} seconds")
         if status != 0 or not answer.exists():
             lines = text.splitlines()
             reason = f": {lines[-1]}" if lines else ""

@@ -24,6 +24,7 @@ SPACES = (
 )
 EDGES = ("", "a", " ", " a ", "\ta\n", "\u3000a\u3000", "\0", "\U0001f600", "a" * LONGEST)
 SURROGATES = range(0xD800, 0xE000)  # parts of a character. Only a pair of them is a real text
+PARTS = 64  # the search changes at least such a part of a text, so a long one needs little memory
 STEP = 100  # the search for a smaller number becomes so many times more exact in each round
 
 # The smallest and the largest values of a plan. A process can return only 10 MiB of results.
@@ -222,14 +223,12 @@ def simpler(value: Exact, parameter: Parameter) -> list[Exact]:
         values = values_of(parameter)
         return [*values[: values.index(value)]]
     if isinstance(value, str):
-        sizes = {max(1, len(value) // part) for part in (1, 2, 4, len(value) or 1)}
-        cuts = [
-            value[:place] + value[place + size :]
-            for size in sizes
-            for place in range(0, len(value), size)
-        ]
-        plain = [f"{value[:n]}a{value[n + 1 :]}" for n, c in enumerate(value) if c != "a"]
-        return [*dict.fromkeys([*cuts, *plain])]
+        length = len(value)
+        sizes = [max(1, length // part) for part in (1, 2, 4, PARTS)]
+        parts = [(n, min(n + size, length)) for size in sizes for n in range(0, length, size)]
+        cuts = [value[:start] + value[end:] for start, end in parts]
+        plain = [value[:start] + "a" * (end - start) + value[end:] for start, end in parts]
+        return [text for text in dict.fromkeys([*cuts, *plain]) if text != value]
     [start, *_] = edges_of(parameter)
     assert type(start) is int
     distance, sign, size = abs(value - start), 1 if value > start else -1, 1

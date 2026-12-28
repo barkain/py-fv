@@ -301,9 +301,9 @@ def is_installed(path: Path, folders: Path) -> bool:
     return is_package or any(path.is_relative_to(folder) for folder in STANDARD)
 
 
-def is_own(path: Path) -> bool:
-    """Return True for a file that is not from Python, py-fv or an installed package."""
-    return path.is_file() and not is_trusted(str(path)) and not is_installed(path.resolve(), path)
+def is_library(file: str) -> bool:
+    """Return True for a file from Python, py-fv or an installed package."""
+    return is_trusted(file) or is_installed(Path(file).resolve(), Path(file))
 
 
 @cache

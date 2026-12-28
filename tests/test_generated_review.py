@@ -3,19 +3,27 @@
 import json
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
+from zipfile import ZipFile
 
 import pytest
-from projects import CASE
-from test_generated import COUNTER, NUMBER, TYPES, decision, row_with, run_case
+from projects import CASE, write_case
+from test_generated import COUNTER, NUMBER, TYPES, decision, row_with, run_case, tree_of
 
 from pyfv import replay, testing
 from pyfv.gate import Action
-from pyfv.generator import Plan
+from pyfv.generator import LONGEST, Plan, Row, smaller, weight
 from pyfv.inputs import Input
-from pyfv.testing import as_data
+from pyfv.replay import TrialError
+from pyfv.testing import as_data, run_tests
+from pyfv.witness import Argument, Parameter
 
 ONE = Plan(samples=1)
+FROM_CODE = """import types
+made = compile(text, "<made>", "exec").co_consts[0]
+twice = types.FunctionType(made, {})"""
 SHARED = "def twice(x):\n    return 2 * x\n\n\ncalc = None\n"
 
 
@@ -33,17 +41,68 @@ def test_a_shared_function_with_two_names(tmp_path: Path, name: str) -> None:
         assert found.findings[0].reason.startswith(f"both functions use {name} in shared.py")
 
 
-@pytest.mark.parametrize("has_columns", [False, True])
+@pytest.mark.parametrize("without_columns", ["", "variable", "option"])
 def test_two_functions_in_one_line(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_columns: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without_columns: str
 ) -> None:
-    """They have the same name and the same line, but they are different."""
-    if not has_columns:
+    """Only their columns are different. The user can tell Python to omit the columns."""
+    if without_columns == "variable":
         monkeypatch.setenv("PYTHONNODEBUGRANGES", "1")
-    (tmp_path / "tools.py").write_text("left, right = (lambda n: n + n), (lambda n: 2 * n)\n")
-    function = "import tools\n" + NUMBER + "return tools.{}(x)"
-    found = run_case(tmp_path, function.format("left"), function.format("right"), ONE)
+    options = ("-Xno_debug_ranges",) if without_columns == "option" else ()
+    tools = "left, right = (lambda n, d=1: n + d), (lambda n, d=2: n + d)\n"
+    (tmp_path / "tools.py").write_text(tools)
+    function = "import tools\n" + NUMBER + "return tools.{}"
+    project = write_case(tmp_path, function.format("left(x) + 1"), function.format("right(x)"))
+    found = run_tests(replace(tree_of(project), options=options), CASE, ONE)
     assert found.outcomes == ("TESTED",)
+
+
+def test_a_shared_function_in_a_zip_file(tmp_path: Path) -> None:
+    """The function has no file of its own. The archive and the module have two names."""
+    with ZipFile(tmp_path / "library.zip", "w") as archive:
+        archive.writestr("tools/__init__.py", "")
+        archive.writestr("tools/shared.py", SHARED)
+    function = "import sys\nsys.path.insert(0, {!r})\nfrom {} import twice\n"
+    function += NUMBER + "return twice(x)"
+    code = function.format("library.zip", "tools.shared")
+    model = function.format(str(tmp_path / "library.zip" / "tools"), "shared")
+    found = run_case(tmp_path, code, model, ONE)
+    assert found.outcomes == ("ERROR",)
+    assert found.findings[0].reason.startswith("both functions use twice in shared.py")
+
+
+@pytest.mark.parametrize("make", ["exec(text)", "twice = eval('lambda x: 2 * x')", FROM_CODE])
+def test_a_shared_function_from_a_text(tmp_path: Path, make: str) -> None:
+    (tmp_path / "shared.py").write_text(f"text = 'def twice(x): return 2 * x'\n{make}\n")
+    function = "import shared\n" + NUMBER + "return shared.twice(x)"
+    found = run_case(tmp_path, function, function, ONE)
+    assert found.outcomes == ("ERROR",)
+    assert decision(found).action is Action.HOLD
+
+
+def test_each_side_makes_its_own_function_from_a_text(tmp_path: Path) -> None:
+    """The texts are equal, but no function is shared."""
+    function = "exec('def twice(x): return 2 * x')\n" + NUMBER + "return twice(x)"
+    assert run_case(tmp_path, function, function, ONE).outcomes == ("TESTED",)
+
+
+def test_functions_that_a_library_makes_from_a_text(tmp_path: Path) -> None:
+    """Python makes `__init__` of a dataclass and `__new__` of a named tuple with `exec`.
+
+    py-fv already uses `urlsplit` itself, before the import of the project.
+    """
+    library = tmp_path / "site-packages" / "maker.py"
+    library.parent.mkdir()
+    library.write_text("def make(text):\n    names = {}\n    exec(text, names)\n    return names\n")
+    shared = "import sys\nfrom dataclasses import dataclass\nfrom typing import NamedTuple\n"
+    shared += f"sys.path.insert(0, {str(library.parent)!r})\nimport maker\n"
+    shared += "one = maker.make('def one(self): return 1')['one']\n\n\n"
+    shared += "@dataclass(frozen=True)\nclass Money:\n    amount: int\n    one = one\n\n\n"
+    shared += "class Pair(NamedTuple):\n    amount: int\n"
+    (tmp_path / "shared.py").write_text(shared)
+    function = "from urllib.parse import urlsplit\nfrom shared import Money, Pair\n" + NUMBER
+    function += "return Money(x).amount + Pair(1).amount + Money(x).one() + len(urlsplit('a').path)"
+    assert run_case(tmp_path, function, function, ONE).outcomes == ("TESTED",)
 
 
 def test_a_copy_of_a_shared_function(tmp_path: Path) -> None:
@@ -145,6 +204,28 @@ def test_a_model_error_only_for_a_smaller_input(tmp_path: Path, is_saved: bool) 
     assert results["MISMATCH"].arguments == row_with(x=3)
     assert results["MODEL_ERROR"].arguments == row_with(x=2)
     assert decision(found).action is Action.INVESTIGATE
+
+
+def test_a_process_that_stops_just_before_the_end_of_the_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The failure of the process is known, and then the time is over."""
+    now, passed, run = time.monotonic, [0], replay.run_both
+
+    def run_until_the_end(*arguments: Any) -> Any:
+        try:
+            return run(*arguments)
+        except TrialError:
+            passed[0] = testing.SEARCH_SECONDS
+            raise
+
+    monkeypatch.setattr(time, "monotonic", lambda: now() + passed[0])
+    monkeypatch.setattr(testing, "run_both", run_until_the_end)
+    code = "import os\n" + NUMBER + "return x + (x >= 3) if x != 2 else os._exit(1)"
+    found = run_case(tmp_path, code, NUMBER + "return x", Plan(samples=4))
+    assert passed != [0]
+    assert found.outcomes == ("MISMATCH", "ERROR")
+    assert decision(found).action is Action.HOLD
 
 
 def test_a_model_error_before_the_code_needs_too_much_time(
@@ -262,6 +343,18 @@ def test_a_very_long_result(tmp_path: Path, result: str, value: str, outcome: st
     finally:
         sys.set_int_max_str_digits(before)
     assert found.outcomes == (outcome,)
+
+
+def test_a_very_long_text_becomes_simpler() -> None:
+    """A copy of a `Literal` can have each length. The simpler texts must not fill the memory."""
+    parameters, length, rounds = [Parameter("x", "", "positional_or_keyword", "str")], 50_000, 0
+    [parameter] = parameters
+    row: Row = (Argument(parameter.name, parameter.kind, "b" * length),)
+    while found := [r for r in smaller(row, parameters) if len(str(r[0].value)) > LONGEST]:
+        assert len(found) < 1_000
+        row, rounds = min(found, key=lambda r: weight(r, parameters)), rounds + 1
+    assert row[0].value == "a" * (LONGEST + 1)
+    assert rounds < 25
 
 
 def test_a_very_large_domain(tmp_path: Path) -> None:

@@ -18,7 +18,7 @@ from pyfv.generator import VERSION, GeneratorError, Plan, Row, Sample, generate,
 from pyfv.inputs import Input
 from pyfv.limits import SECONDS
 from pyfv.outcome import RAISED, RETURNED, Data, is_comparable, is_different, shown
-from pyfv.replay import CODE, MODEL, Answer, Outcome, TrialError, ask, run_both, run_twice
+from pyfv.replay import CODE, MODEL, Answer, Outcome, TimeOver, TrialError, ask, run_both, run_twice
 from pyfv.reporting import versions
 from pyfv.snapshot import Tree
 from pyfv.strict_json import read_as
@@ -220,7 +220,7 @@ def clock(seconds: int) -> Callable[[], int]:
 
     def left() -> int:
         if (rest := end - time.monotonic()) <= 0:
-            raise TrialError(f"the time of {seconds} seconds is over")
+            raise TimeOver(f"the time of {seconds} seconds is over")
         return ceil(rest)
 
     return left
@@ -229,7 +229,7 @@ def clock(seconds: int) -> Callable[[], int]:
 def is_over(left: Callable[[], int]) -> bool:
     try:
         left()
-    except TrialError:
+    except TimeOver:
         return True
     return False
 
@@ -309,9 +309,10 @@ def search(subject: Subject, different: Sequence[Finding]) -> Finding:
         try:
             if rows:
                 subject.run_once(rows, left)
+        except TimeOver:  # the end of the search says nothing about the functions
+            break
         except TrialError as problem:
-            if not is_over(left):  # the end of the search says nothing about the functions
-                subject.fail(str(problem))
+            subject.fail(str(problem))
             break
         found = best_of([finding for row in rows for finding in subject.check(row)])
     return best

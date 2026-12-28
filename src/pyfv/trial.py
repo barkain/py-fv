@@ -5,6 +5,7 @@ its time, and it decides what each outcome means.
 """
 
 import errno
+import gc
 import inspect
 import os
 import pickle
@@ -13,21 +14,23 @@ import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 from pathlib import Path
-from types import CodeType
+from types import CodeType, FunctionType
 from typing import Any
 
 from pyfv.config import ProgramError, import_modules
 from pyfv.domain import Question, domain_of
-from pyfv.isolation import Untranslatable, one_proof
+from pyfv.isolation import Untranslatable, all_code, one_proof
 from pyfv.limits import limit_resources
 from pyfv.outcome import Data, raised, returned
-from pyfv.snapshot import Tree, enter, is_own
-from pyfv.source import Module, class_node, function_node, load, read
+from pyfv.snapshot import Tree, enter, is_library
+from pyfv.source import Module, class_node, function_node, load
 from pyfv.witness import Argument, as_call
 from pyfv.worker import Digests, digest_of, finish, reject_copies
 
 LIMIT_ERRORS = (errno.EFBIG, errno.ENOMEM)
+IMPORTER = "<frozen importlib."  # Python has this module inside, so it has no file
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +69,7 @@ def main(request: str, answer: str) -> None:
 
 
 def run(trial: Trial) -> dict[str, Any]:
+    made = note_makers()
     if trial.first:
         import_modules(trial.tree.project, [*trial.first])
     with watch() as at_import:
@@ -75,7 +79,7 @@ def run(trial: Trial) -> dict[str, Any]:
         outcomes = outcomes_of(trial)
     if any(is_function(code, trial.other) for code in (*at_import, *at_call)):
         raise Untranslatable("it uses the other function of the case, so this shows nothing")
-    return {"outcomes": outcomes, "used": functions_in(at_call)}
+    return {"outcomes": outcomes, "used": functions_in(at_call, made)}
 
 
 @contextmanager
@@ -113,29 +117,57 @@ def is_function(code: CodeType, place: tuple[str, str] | None) -> bool:
     return bool(place and code.co_qualname == place[1] and is_same_file(code.co_filename, place[0]))
 
 
-def functions_in(started: list[CodeType]) -> dict[str, str]:
+def note_makers() -> list[tuple[CodeType, str]]:
+    """Return a list that gets all code that `exec` or `eval` runs, and the file that calls them.
+
+    Code from a text has no file. Then the file that makes it shows whose it is. For example, a
+    library makes the methods of a dataclass, but the project makes the functions of its own text.
+    """
+    # The project did not run yet. So all present functions are from Python, py-fv or a library.
+    functions = [found for found in gc.get_objects() if type(found) is FunctionType]
+    made = [(function.__code__, __file__) for function in functions]
+
+    def note(event: str, arguments: tuple[Any, ...]) -> None:
+        if event == "exec":
+            with suppress(ValueError):  # code in C called it, so nobody knows the file
+                made.append((arguments[0], sys._getframe(1).f_code.co_filename))
+
+    sys.addaudithook(note)
+    return made
+
+
+def functions_in(started: list[CodeType], made: list[tuple[CodeType, str]]) -> dict[str, str]:
     """Return the identity of each function of the project, with a text for a person.
 
-    The identity is the file on the disk and the number of the function in it. So a function stays
-    the same with another name of its module, and two functions in one line are different.
+    The identity is the file on the disk and the exact place in it. So a function stays the same
+    with another name of its module, and two functions in one line are different.
     """
-    names = {code.co_filename for code in started}
-    files = {name: os.stat(name) for name in names if is_own(Path(name))}
+    has_file = {name: Path(name).is_file() for name in {code.co_filename for code in started}}
+    origins = {
+        id(code): maker
+        for content, maker in made
+        if not has_file.get(content.co_filename, True) and not maker.startswith(IMPORTER)
+        for code in all_code(content)
+    }
     found = {}
     for code in started:
-        file = files.get(code.co_filename)
-        if file and code.co_flags & inspect.CO_OPTIMIZED:  # not the body of a module or a class
-            shown = f"{code.co_qualname} in {Path(code.co_filename).name}"
-            found[f"{file.st_dev}:{file.st_ino}:{place_of(code)}"] = shown
+        origin = origins.get(id(code), code.co_filename)
+        is_function = code.co_flags & inspect.CO_OPTIMIZED  # not the body of a module or a class
+        if is_function and not is_library(origin):
+            place = sha256(repr((code.co_qualname, *code.co_positions())).encode()).hexdigest()
+            shown = f"{code.co_qualname} in {Path(origin).name}"
+            found[f"{identity_of(origin)}:{place}"] = shown
     return found
 
 
-def place_of(code: CodeType) -> str:
-    # An import hook can change the code, and a template is not Python. Then use the name.
-    with suppress(SyntaxError, ValueError):
-        if (number := read(Path(code.co_filename).read_bytes()).code.get(code)) is not None:
-            return str(number)
-    return f"{code.co_qualname}:{code.co_firstlineno}"
+def identity_of(name: str) -> str:
+    """Return the same text for two names of one file, also of a file in a ZIP file."""
+    path = Path(name)
+    for folder in (path, *path.parents):
+        with suppress(OSError, ValueError):
+            status = folder.stat()
+            return f"{status.st_dev}:{status.st_ino}:{path.relative_to(folder)}"
+    return name
 
 
 def is_same_file(first: str, second: str) -> bool:
