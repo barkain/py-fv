@@ -255,6 +255,8 @@ uv run pyfv examples --only billing --replay report.json --save regressions
 
 The [replay guide](docs/REPLAY.md) explains the results. A replay is never a proof.
 
+The [pilot](pilot/README.md) shows how a program can use the proof and the replay to control a coding agent.
+
 A program can read the same results as JSON with `--format json`. The [report guide](docs/REPORT.md) describes the format.
 
 ## Why you can trust a result
@@ -302,5 +304,5 @@ uv run ruff check .
 Run the type checker:
 
 ```bash
-uv run mypy src tests examples/shop examples/models examples/jobs
+uv run mypy src tests pilot examples/shop examples/models examples/jobs
 ```

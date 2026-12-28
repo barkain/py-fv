@@ -34,7 +34,7 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-n auto"
-pythonpath = ["examples"]
+pythonpath = ["examples", "pilot"]
 
 [tool.ruff]
 line-length = 100
@@ -47,7 +47,7 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.mypy]
 strict = true
-mypy_path = "src:examples"
+mypy_path = "src:examples:pilot"
 
 [[tool.mypy.overrides]]
 module = ["z3.*", "cvc5.*", "jsonschema.*"]

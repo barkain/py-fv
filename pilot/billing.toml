@@ -1,0 +1,6 @@
+# What the agent can do in the pilot. The agent must not be able to change this file.
+project = "examples"
+case = "billing"
+editable = ["examples/shop/billing.py"]
+attempts = 3
+minutes = 15
