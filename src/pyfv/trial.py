@@ -14,6 +14,7 @@ import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
+from functools import cache
 from hashlib import sha256
 from pathlib import Path
 from types import CodeType, FunctionType
@@ -24,13 +25,12 @@ from pyfv.domain import Question, domain_of
 from pyfv.isolation import Untranslatable, all_code, one_proof
 from pyfv.limits import limit_resources
 from pyfv.outcome import Data, raised, returned
-from pyfv.snapshot import Tree, enter, is_library
+from pyfv.snapshot import FROZEN, Tree, enter, is_library
 from pyfv.source import Module, class_node, function_node, load
 from pyfv.witness import Argument, as_call
 from pyfv.worker import Digests, digest_of, finish, reject_copies
 
 LIMIT_ERRORS = (errno.EFBIG, errno.ENOMEM)
-IMPORTER = "<frozen importlib."  # Python has this module inside, so it has no file
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +79,7 @@ def run(trial: Trial) -> dict[str, Any]:
         outcomes = outcomes_of(trial)
     if any(is_function(code, trial.other) for code in (*at_import, *at_call)):
         raise Untranslatable("it uses the other function of the case, so this shows nothing")
-    return {"outcomes": outcomes, "used": functions_in(at_call, made)}
+    return {"outcomes": outcomes, "used": functions_in(at_call, origins_of(made))}
 
 
 @contextmanager
@@ -117,47 +117,60 @@ def is_function(code: CodeType, place: tuple[str, str] | None) -> bool:
     return bool(place and code.co_qualname == place[1] and is_same_file(code.co_filename, place[0]))
 
 
-def note_makers() -> list[tuple[CodeType, str]]:
-    """Return a list that gets all code that `exec` or `eval` runs, and the file that calls them.
-
-    Code from a text has no file. Then the file that makes it shows whose it is. For example, a
-    library makes the methods of a dataclass, but the project makes the functions of its own text.
-    """
+def note_makers() -> list[tuple[CodeType, CodeType]]:
+    """Return a list that gets all code that `exec` or `eval` runs, and the code that calls them."""
     # The project did not run yet. So all present functions are from Python, py-fv or a library.
     functions = [found for found in gc.get_objects() if type(found) is FunctionType]
-    made = [(function.__code__, __file__) for function in functions]
+    made = [(function.__code__, note_makers.__code__) for function in functions]
 
     def note(event: str, arguments: tuple[Any, ...]) -> None:
         if event == "exec":
-            with suppress(ValueError):  # code in C called it, so nobody knows the file
-                made.append((arguments[0], sys._getframe(1).f_code.co_filename))
+            with suppress(ValueError):  # a function in C called it, so nobody knows the caller
+                made.append((arguments[0], sys._getframe(1).f_code))
 
     sys.addaudithook(note)
     return made
 
 
-def functions_in(started: list[CodeType], made: list[tuple[CodeType, str]]) -> dict[str, str]:
+def origins_of(made: list[tuple[CodeType, CodeType]]) -> dict[int, str]:
+    """Return the file that shows whose code it is, for each code that comes from a text.
+
+    Such code has no file of its own, so use the file of its maker. For example, a library makes the
+    methods of a dataclass, but the project makes the functions of its own text. A maker can also
+    come from a text. But it always ran before the code that it makes, so one round is enough.
+    """
+    origins = dict[int, str]()
+    for content, maker in made:
+        name = maker.co_filename
+        if not name.startswith(FROZEN):  # an import only runs the code of somebody else
+            origin = name if is_in_file(name) else origins.get(id(maker), name)
+            for code in all_code(content):
+                origins.setdefault(id(code), origin)
+    return origins
+
+
+def functions_in(started: list[CodeType], origins: dict[int, str]) -> dict[str, str]:
     """Return the identity of each function of the project, with a text for a person.
 
     The identity is the file on the disk and the exact place in it. So a function stays the same
     with another name of its module, and two functions in one line are different.
     """
-    has_file = {name: Path(name).is_file() for name in {code.co_filename for code in started}}
-    origins = {
-        id(code): maker
-        for content, maker in made
-        if not has_file.get(content.co_filename, True) and not maker.startswith(IMPORTER)
-        for code in all_code(content)
-    }
     found = {}
     for code in started:
-        origin = origins.get(id(code), code.co_filename)
+        name = code.co_filename
+        origin = name if is_in_file(name) else origins.get(id(code), name)
         is_function = code.co_flags & inspect.CO_OPTIMIZED  # not the body of a module or a class
         if is_function and not is_library(origin):
             place = sha256(repr((code.co_qualname, *code.co_positions())).encode()).hexdigest()
             shown = f"{code.co_qualname} in {Path(origin).name}"
             found[f"{identity_of(origin)}:{place}"] = shown
     return found
+
+
+@cache
+def is_in_file(name: str) -> bool:
+    """Return True for a file, and also for a file in an archive."""
+    return os.path.isfile(name) or any(os.path.isfile(path) for path in Path(name).parents)
 
 
 def identity_of(name: str) -> str:

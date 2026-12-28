@@ -9,7 +9,7 @@ from typing import Any
 from zipfile import ZipFile
 
 import pytest
-from projects import CASE, write_case
+from projects import CASE, failed_report, pyfv, write_case
 from test_generated import COUNTER, NUMBER, TYPES, decision, row_with, run_case, tree_of
 
 from pyfv import replay, testing
@@ -21,9 +21,24 @@ from pyfv.testing import as_data, run_tests
 from pyfv.witness import Argument, Parameter
 
 ONE = Plan(samples=1)
+# Some ways to make a function from a text.
+IN_TEXT = "exec(text)"
+IN_LAMBDA = "twice = eval('lambda x: 2 * x')"
 FROM_CODE = """import types
 made = compile(text, "<made>", "exec").co_consts[0]
-twice = types.FunctionType(made, {})"""
+twice = types.FunctionType(made, globals())"""
+TWO_TIMES = """import code
+made = compile(text, "<made>", "exec")
+exec(made)
+code.InteractiveInterpreter().runcode(made)"""
+WITH_LOADER = """import importlib.abc, importlib.util
+class Loader(importlib.abc.InspectLoader):
+    def get_source(self, name): return text
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader("made", Loader()))
+module.__loader__.exec_module(module)
+twice = module.twice"""
+WITH_RUNPY = """import runpy
+twice = lambda x: runpy.run_path(file)["twice"](x)"""
 SHARED = "def twice(x):\n    return 2 * x\n\n\ncalc = None\n"
 
 
@@ -45,7 +60,7 @@ def test_a_shared_function_with_two_names(tmp_path: Path, name: str) -> None:
 def test_two_functions_in_one_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without_columns: str
 ) -> None:
-    """Only their columns are different. The user can tell Python to omit the columns."""
+    """Only their columns are different. If the user omits the columns, nobody can say more."""
     if without_columns == "variable":
         monkeypatch.setenv("PYTHONNODEBUGRANGES", "1")
     options = ("-Xno_debug_ranges",) if without_columns == "option" else ()
@@ -54,24 +69,49 @@ def test_two_functions_in_one_line(
     function = "import tools\n" + NUMBER + "return tools.{}"
     project = write_case(tmp_path, function.format("left(x) + 1"), function.format("right(x)"))
     found = run_tests(replace(tree_of(project), options=options), CASE, ONE)
-    assert found.outcomes == ("TESTED",)
+    assert found.outcomes == (("ERROR",) if without_columns else ("TESTED",))
 
 
-def test_a_shared_function_in_a_zip_file(tmp_path: Path) -> None:
-    """The function has no file of its own. The archive and the module have two names."""
+def test_a_run_uses_the_settings_of_the_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The code can read each setting. So another setting can hide a difference."""
+    monkeypatch.setenv("PYTHONNODEBUGRANGES", "1")
+    model = NUMBER + "return x"
+    project = write_case(tmp_path, NUMBER + "return x + 1", model)
+    failed_report(project, "--only", "f")
+    replay_of = ("--only", "f", "--replay")
+    assert pyfv(project, *replay_of, "report.json", "--save", "saved").returncode == 1
+    columns = "next(sys._getframe().f_code.co_positions())[2]"
+    code = "import sys\n" + NUMBER + f"return x + ({columns} is None)"
+    assert run_case(project, code, model, ONE).outcomes == ("MISMATCH",)
+    assert pyfv(project, *replay_of, "saved").returncode == 1
+
+
+@pytest.mark.parametrize("way", ["another name", "runpy"])
+def test_a_shared_function_in_a_zip_file(tmp_path: Path, way: str) -> None:
+    """It has no file of its own, and each side loads it in another way.
+
+    `runpy` is usually a part of Python itself. With this option, it is a file of a library.
+    """
     with ZipFile(tmp_path / "library.zip", "w") as archive:
         archive.writestr("tools/__init__.py", "")
         archive.writestr("tools/shared.py", SHARED)
-    function = "import sys\nsys.path.insert(0, {!r})\nfrom {} import twice\n"
-    function += NUMBER + "return twice(x)"
-    code = function.format("library.zip", "tools.shared")
-    model = function.format(str(tmp_path / "library.zip" / "tools"), "shared")
-    found = run_case(tmp_path, code, model, ONE)
+    first = "import sys\nsys.path.insert(0, 'library.zip')\n"
+    load = "import runpy\ntwice = runpy.run_module('tools.shared')['twice']\n"
+    if way == "another name":
+        load = f"sys.path.insert(0, '{tmp_path}/library.zip/tools')\nfrom shared import twice\n"
+    function = NUMBER + "return twice(x)"
+    code = first + "from tools.shared import twice\n" + function
+    tree = tree_of(write_case(tmp_path, code, first + load + function))
+    found = run_tests(replace(tree, options=("-Xfrozen_modules=off",)), CASE, ONE)
     assert found.outcomes == ("ERROR",)
     assert found.findings[0].reason.startswith("both functions use twice in shared.py")
 
 
-@pytest.mark.parametrize("make", ["exec(text)", "twice = eval('lambda x: 2 * x')", FROM_CODE])
+@pytest.mark.parametrize(
+    "make", [IN_TEXT, f"exec({IN_TEXT!r})", IN_LAMBDA, FROM_CODE, TWO_TIMES, WITH_LOADER]
+)
 def test_a_shared_function_from_a_text(tmp_path: Path, make: str) -> None:
     (tmp_path / "shared.py").write_text(f"text = 'def twice(x): return 2 * x'\n{make}\n")
     function = "import shared\n" + NUMBER + "return shared.twice(x)"
@@ -80,10 +120,15 @@ def test_a_shared_function_from_a_text(tmp_path: Path, make: str) -> None:
     assert decision(found).action is Action.HOLD
 
 
-def test_each_side_makes_its_own_function_from_a_text(tmp_path: Path) -> None:
-    """The texts are equal, but no function is shared."""
-    function = "exec('def twice(x): return 2 * x')\n" + NUMBER + "return twice(x)"
-    assert run_case(tmp_path, function, function, ONE).outcomes == ("TESTED",)
+@pytest.mark.parametrize("make", [IN_TEXT, f"exec({IN_TEXT!r})", IN_LAMBDA, WITH_RUNPY])
+def test_each_side_makes_its_own_function_from_a_text(tmp_path: Path, make: str) -> None:
+    """The texts are equal, but both sides share only functions of Python."""
+    for name in ("code", "model"):
+        (tmp_path / f"{name}.txt").write_text("def twice(x): return 2 * x")
+    function = "file = '{}.txt'\ntext = open(file).read()\n" + make + "\n\n\n"
+    function += NUMBER + "return twice(x)"
+    found = run_case(tmp_path, function.format("code"), function.format("model"), ONE)
+    assert found.outcomes == ("TESTED",)
 
 
 def test_functions_that_a_library_makes_from_a_text(tmp_path: Path) -> None:

@@ -373,14 +373,9 @@ def ask(asked: Trial | Question, *, show: bool, longest: int = LONGEST_ANSWER) -
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         request, answer = Path(directory, "ask"), Path(directory, "answer")
         request.write_bytes(pickle.dumps(asked))
-        # Without columns, Python uses one code object for equal functions in one line.
-        options = [o for o in asked.tree.options if not o.startswith("-Xno_debug_ranges")]
-        variables = environment()
-        variables.pop("PYTHONNODEBUGRANGES", None)
-        tree = replace(asked.tree, options=tuple(options))
-        command = command_for(tree, "trial", str(request), str(answer))
-        folder, seconds = tree.folder, asked.seconds
-        status, text = run_limited(command, folder, variables, seconds, show=show)
+        command = command_for(asked.tree, "trial", str(request), str(answer))
+        folder, seconds = asked.tree.folder, asked.seconds
+        status, text = run_limited(command, folder, environment(), seconds, show=show)
         if status is None:
             raise TimeOver(f"no answer after {seconds} seconds")
         if status != 0 or not answer.exists():
