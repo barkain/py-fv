@@ -222,15 +222,20 @@ def find(node: ast.expr, module: Module) -> Any:
     match node:
         case ast.Name(id=name) if name in module.names or name in module.source.definitions:
             return member(module, name, module)
-        case ast.Name(id=name) if name in KNOWN["builtins"]:
-            if vars(builtins).get(name) is not KNOWN["builtins"][name]:
+        case ast.Name(id=name) if name in (known := builtin_names()):
+            if vars(builtins).get(name) is not known[name]:
                 raise Untranslatable(f"the program replaces the function {name} of Python")
-            return KNOWN["builtins"][name]
+            return known[name]
         case ast.Attribute(value=value, attr=name):
             owner = find(value, module)
             if isinstance(owner, Module):
                 return member(owner, name, module)
     raise reject(node, module, "this name is not supported")
+
+
+def builtin_names() -> dict[str, object]:
+    proof = PROOF.get()
+    return KNOWN["builtins"] | (proof.names if proof else {})
 
 
 def member(module: Module, name: str, user: Module) -> Any:

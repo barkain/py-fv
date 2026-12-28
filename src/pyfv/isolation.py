@@ -73,6 +73,8 @@ class Proof:
     modules: set[str] = field(default_factory=set)  # each module whose text py-fv has read
     compiled: list[CodeType] = field(default_factory=list)  # code that py-fv makes itself
     makes_class: bool = False  # `dataclass` compiles the methods of a new class
+    # More names of Python that `source.find` permits. A real proof never has one.
+    names: dict[str, object] = field(default_factory=dict)
     # z3 cannot use one state in two threads, so no two proofs share a state.
     state: z3.Context = field(default_factory=lambda: new_state())
 

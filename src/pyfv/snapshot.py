@@ -29,6 +29,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from pyfv.isolation import is_trusted
 from pyfv.source import Module, package_of
 
 
@@ -298,6 +299,11 @@ def installed_file(module: str) -> Path | None:
 def is_installed(path: Path, folders: Path) -> bool:
     is_package = not {"site-packages", "dist-packages"}.isdisjoint(folders.parts)
     return is_package or any(path.is_relative_to(folder) for folder in STANDARD)
+
+
+def is_own(path: Path) -> bool:
+    """Return True for a file that is not from Python, py-fv or an installed package."""
+    return path.is_file() and not is_trusted(str(path)) and not is_installed(path.resolve(), path)
 
 
 @cache

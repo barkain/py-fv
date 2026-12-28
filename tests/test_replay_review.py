@@ -343,7 +343,7 @@ def test_no_place_for_the_monitor() -> None:
     for number in free:
         sys.monitoring.use_tool_id(number, "test")
     try:
-        with pytest.raises(Untranslatable, match="all places"), watch(("a.py", "f")):
+        with pytest.raises(Untranslatable, match="all places"), watch():
             pass
     finally:
         for number in free:
