@@ -22,6 +22,7 @@ from pyfv.replay import CODE, MODEL, Answer, Outcome, TimeOver, TrialError, ask,
 from pyfv.reporting import versions
 from pyfv.snapshot import Tree
 from pyfv.strict_json import read_as
+from pyfv.trial import UNKNOWN
 from pyfv.witness import (
     MOST_DIGITS,
     TOO_BIG,
@@ -123,6 +124,10 @@ class Subject:
 
     def problems(self) -> list[Finding]:
         """Return the reasons why the runs show nothing."""
+        for name, used in self.used.items():
+            if UNKNOWN in used:
+                reason = f"{name} uses {used[UNKNOWN]}, and nobody knows if both functions use it"
+                return [*self.failures, Finding(ERROR, reason)]
         used = self.used[MODEL]
         shared = {used[place] for place in used.keys() & self.used[CODE].keys()}
         if not shared:

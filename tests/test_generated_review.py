@@ -6,7 +6,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from zipfile import ZipFile
+from zipfile import PyZipFile
 
 import pytest
 from projects import CASE, failed_report, pyfv, write_case
@@ -21,24 +21,36 @@ from pyfv.testing import as_data, run_tests
 from pyfv.witness import Argument, Parameter
 
 ONE = Plan(samples=1)
-# Some ways to make a function from a text.
-IN_TEXT = "exec(text)"
-IN_LAMBDA = "twice = eval('lambda x: 2 * x')"
-FROM_CODE = """import types
-made = compile(text, "<made>", "exec").co_consts[0]
-twice = types.FunctionType(made, globals())"""
-TWO_TIMES = """import code
-made = compile(text, "<made>", "exec")
-exec(made)
-code.InteractiveInterpreter().runcode(made)"""
-WITH_LOADER = """import importlib.abc, importlib.util
+# Some ways to load the function `twice` of `tools/shared.py`, but not with a normal import. Without
+# columns, optimization or a folder, the function looks different.
+TEXT = "text = open('tools/shared.py').read()\n"
+WAYS = {
+    "text": TEXT + "exec(text)",
+    "text in a text": TEXT + "exec('exec(text)')",
+    "other name": TEXT + "exec(compile(text, __file__, 'exec'))",
+    "optimized": """import os
+name = os.path.abspath("tools/shared.py")
+exec(compile(open(name).read(), name, "exec", optimize=1))""",
+    "other folder": """import contextlib, runpy
+with contextlib.chdir("tools"):
+    twice = runpy.run_path("shared.py")["twice"]""",
+    "part of the code": TEXT
+    + """import types
+code = compile(text, "<made>", "exec").co_consts[0]
+twice = types.FunctionType(code, globals())""",
+    "loader": TEXT
+    + """import importlib.abc, importlib.util
 class Loader(importlib.abc.InspectLoader):
     def get_source(self, name): return text
 module = importlib.util.module_from_spec(importlib.util.spec_from_loader("made", Loader()))
 module.__loader__.exec_module(module)
-twice = module.twice"""
-WITH_RUNPY = """import runpy
-twice = lambda x: runpy.run_path(file)["twice"](x)"""
+twice = module.twice""",
+    "library": TEXT
+    + """import code
+made = compile(text, "<made>", "exec")
+exec(made)
+code.InteractiveInterpreter().runcode(made)""",
+}
 SHARED = "def twice(x):\n    return 2 * x\n\n\ncalc = None\n"
 
 
@@ -88,45 +100,46 @@ def test_a_run_uses_the_settings_of_the_user(
     assert pyfv(project, *replay_of, "saved").returncode == 1
 
 
-@pytest.mark.parametrize("way", ["another name", "runpy"])
-def test_a_shared_function_in_a_zip_file(tmp_path: Path, way: str) -> None:
-    """It has no file of its own, and each side loads it in another way.
-
-    `runpy` is usually a part of Python itself. With this option, it is a file of a library.
-    """
-    with ZipFile(tmp_path / "library.zip", "w") as archive:
-        archive.writestr("tools/__init__.py", "")
-        archive.writestr("tools/shared.py", SHARED)
-    first = "import sys\nsys.path.insert(0, 'library.zip')\n"
-    load = "import runpy\ntwice = runpy.run_module('tools.shared')['twice']\n"
-    if way == "another name":
-        load = f"sys.path.insert(0, '{tmp_path}/library.zip/tools')\nfrom shared import twice\n"
-    function = NUMBER + "return twice(x)"
-    code = first + "from tools.shared import twice\n" + function
-    tree = tree_of(write_case(tmp_path, code, first + load + function))
-    found = run_tests(replace(tree, options=("-Xfrozen_modules=off",)), CASE, ONE)
-    assert found.outcomes == ("ERROR",)
-    assert found.findings[0].reason.startswith("both functions use twice in shared.py")
-
-
-@pytest.mark.parametrize(
-    "make", [IN_TEXT, f"exec({IN_TEXT!r})", IN_LAMBDA, FROM_CODE, TWO_TIMES, WITH_LOADER]
-)
-def test_a_shared_function_from_a_text(tmp_path: Path, make: str) -> None:
-    (tmp_path / "shared.py").write_text(f"text = 'def twice(x): return 2 * x'\n{make}\n")
-    function = "import shared\n" + NUMBER + "return shared.twice(x)"
-    found = run_case(tmp_path, function, function, ONE)
-    assert found.outcomes == ("ERROR",)
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("is_equal", [False, True])
+def test_a_shared_function_without_a_normal_import(
+    tmp_path: Path, way: str, is_equal: bool
+) -> None:
+    """Both sides use the same function, but only one side imports it."""
+    (tmp_path / "tools").mkdir()
+    shared = "def twice(x):\n    assert isinstance(x, int)\n    return 2 * x\n"
+    for folder in (tmp_path / "tools", tmp_path):  # a relative name can lead to the wrong file
+        (folder / "shared.py").write_text(shared)
+    code = "from tools.shared import twice\n" + NUMBER + "return twice(x)"
+    model = f"{WAYS[way]}\n\n\n" + NUMBER + "return twice(x)" + (" + 1" if not is_equal else "")
+    found = run_case(tmp_path, code, model, ONE)
+    assert found.outcomes == (("ERROR",) if is_equal else ("ERROR", "MISMATCH"))
+    assert found.findings[0].reason.startswith("the model uses twice in ")
     assert decision(found).action is Action.HOLD
 
 
-@pytest.mark.parametrize("make", [IN_TEXT, f"exec({IN_TEXT!r})", IN_LAMBDA, WITH_RUNPY])
-def test_each_side_makes_its_own_function_from_a_text(tmp_path: Path, make: str) -> None:
-    """The texts are equal, but both sides share only functions of Python."""
+@pytest.mark.parametrize("is_bytecode", [False, True])
+def test_a_shared_function_in_a_zip_file(tmp_path: Path, is_bytecode: bool) -> None:
+    """It has no file of its own. Bytecode has the name of a file that does not exist any more."""
+    source = tmp_path / "shared.py"
+    source.write_text(SHARED)
+    with PyZipFile(str(tmp_path / "library.zip"), "w") as archive:
+        archive.writepy(str(source)) if is_bytecode else archive.write(source, source.name)
+    source.unlink()
+    function = "import sys\nsys.path.insert(0, 'library.zip')\nfrom shared import twice\n"
+    function += NUMBER + "return twice(x)"
+    found = run_case(tmp_path, function, function, ONE)
+    assert found.outcomes == ("ERROR",)
+    assert "nobody knows" in found.findings[0].reason
+    assert decision(found).action is Action.HOLD
+
+
+def test_each_side_runs_its_own_file(tmp_path: Path) -> None:
+    """Both sides share only functions of Python."""
     for name in ("code", "model"):
         (tmp_path / f"{name}.txt").write_text("def twice(x): return 2 * x")
-    function = "file = '{}.txt'\ntext = open(file).read()\n" + make + "\n\n\n"
-    function += NUMBER + "return twice(x)"
+    function = "import os, runpy\nfile = os.path.abspath('{}.txt')\n" + NUMBER
+    function += "return runpy.run_path(file)['twice'](x)"
     found = run_case(tmp_path, function.format("code"), function.format("model"), ONE)
     assert found.outcomes == ("TESTED",)
 
@@ -170,7 +183,7 @@ def test_a_shared_function_from_a_template(tmp_path: Path) -> None:
     function = "import shared\n" + NUMBER + "return shared.twice(x)"
     found = run_case(tmp_path, function, function, ONE)
     assert found.outcomes == ("ERROR",)
-    assert found.findings[0].reason.startswith("both functions use twice in page.html")
+    assert found.findings[0].reason.startswith("the model uses twice in page.html")
 
 
 @pytest.mark.parametrize("condition", ["shared.calc", "not shared.calc"])
