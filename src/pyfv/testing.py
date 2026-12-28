@@ -18,7 +18,7 @@ from pyfv.generator import VERSION, GeneratorError, Plan, Row, Sample, generate,
 from pyfv.inputs import Input
 from pyfv.limits import SECONDS
 from pyfv.outcome import RAISED, RETURNED, Data, is_comparable, is_different, shown
-from pyfv.replay import Calls, Outcome, Runs, TrialError, ask, run_both, run_twice
+from pyfv.replay import CODE, MODEL, Answer, Outcome, TrialError, ask, run_both, run_twice
 from pyfv.reporting import versions
 from pyfv.snapshot import Tree
 from pyfv.strict_json import read_as
@@ -75,22 +75,96 @@ class RunError(Exception):
     """The run cannot start or continue."""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class Subject:
-    """One case, and the functions that each side used in all its runs."""
+    """One case, and everything that its functions did.
+
+    An answer counts from the moment when it arrives, and all conclusions use the complete record.
+    So a later run, another input or a failure cannot hide it.
+    """
 
     tree: Tree
     case: Case
-    identity: Identity
     domain: Domain
-    calls: Calls = field(default_factory=Calls)
+    saved: dict[Row, list[Input]]
+    # For the model and for the code: the different outcomes of each input, and all functions of the
+    # project that ran.
+    outcomes: dict[str, dict[Row, list[Data]]] = field(
+        default_factory=lambda: {MODEL: {}, CODE: {}}
+    )
+    used: dict[str, dict[str, str]] = field(default_factory=lambda: {MODEL: {}, CODE: {}})
+    failures: list[Finding] = field(default_factory=list)  # runs without an answer
 
-    def run_twice(self, rows: Sequence[Row], seconds: Callable[[], int]) -> list[Runs]:
-        return run_twice(self.tree, self.case, self.identity, rows, seconds, self.calls)
+    @property
+    def identity(self) -> Identity:
+        return Identity(files=self.domain.files, functions=self.domain.functions)
 
-    def run_once(self, rows: Sequence[Row], seconds: Callable[[], int]) -> list[Runs]:
-        ran = run_both(self.tree, self.case, self.identity, rows, seconds, self.calls)
-        return [Runs(model, code) for model, code in ran]
+    def add(self, name: str, rows: Sequence[Row], answer: Answer) -> None:
+        self.used[name] |= answer.used
+        for row, outcome in zip(rows, answer.outcomes, strict=True):
+            known = self.outcomes[name].setdefault(row, [])
+            if outcome not in known:
+                known.append(outcome)
+
+    def run_twice(self, rows: Sequence[Row], seconds: Callable[[], int]) -> bool:
+        """Return True if all answers arrived."""
+        runs = run_twice(self.tree, self.case, self.identity, rows, seconds, self.add)
+        problems = (ran.problem for ran in runs if ran.problem)
+        reason = next((text for outcome, text in problems if outcome is Outcome.FAILED), None)
+        if reason is not None:
+            self.fail(reason, rows)
+        return reason is None
+
+    def run_once(self, rows: Sequence[Row], seconds: Callable[[], int]) -> None:
+        run_both(self.tree, self.case, self.identity, rows, seconds, self.add)
+
+    def fail(self, reason: str, rows: Sequence[Row] = ()) -> None:
+        self.failures.append(Finding(ERROR, reason, rows[0] if len(rows) == 1 else None))
+
+    def problems(self) -> list[Finding]:
+        """Return the reasons why the runs show nothing."""
+        used = self.used[MODEL]
+        shared = {used[place] for place in used.keys() & self.used[CODE].keys()}
+        if not shared:
+            return self.failures
+        reason = f"both functions use {', '.join(sorted(shared))}, so nothing compares it"
+        return [*self.failures, Finding(ERROR, reason)]
+
+    def findings(self) -> list[Finding]:
+        """Return everything that is wrong. A function that is not stable comes first."""
+        rows = self.outcomes[MODEL] | self.outcomes[CODE]
+        found = [*self.problems(), *(finding for row in rows for finding in self.check(row))]
+        return sorted(found, key=lambda finding: not finding.is_unstable)
+
+    def check(self, row: Row) -> list[Finding]:
+        models, codes = (self.outcomes[name].get(row, []) for name in (MODEL, CODE))
+        model, code = next(iter(models), None), next(iter(codes), None)
+        found = []
+        for name, outcomes in ((MODEL, models), (CODE, codes)):
+            if len(outcomes) > 1:  # at least one of them is not the correct one
+                reason = f"{name} {shown(outcomes[0])}, and then it {shown(outcomes[1])}"
+                found.append(Finding(MISMATCH, reason, row, model, code, is_unstable=True))
+        for outcome in models:
+            if problem := self.problem_with_model(row, outcome):
+                found.append(Finding(MODEL_ERROR, problem, row, outcome, code))
+        if not found and model and code and is_different(model, code):
+            reason = f"the model {shown(model)}, and the code {shown(code)}"
+            found.append(Finding(MISMATCH, reason, row, model, code))
+        return found
+
+    def problem_with_model(self, row: Row, model: Data) -> str | None:
+        """Return the reason why nothing can agree with the model.
+
+        The code has the same type for its result. So an equal result is also correct for its type.
+        """
+        if not is_comparable(model):
+            return f"nothing to compare with: the model {shown(model)}"
+        if problem := problem_of_value(value_of(model[RETURNED]), self.domain.result):
+            return f"the model {shown(model)}, but {problem}"
+        for given in self.saved.get(row, ()):
+            if given.expected is not None and is_different(model, given.expected):
+                return f"the model {shown(model)}, but in {given.file} it {shown(given.expected)}"
+        return None
 
 
 def run_tests(
@@ -107,31 +181,37 @@ def run_tests(
     try:
         left = clock(plan.seconds)
         domain = read_domain(tree, case, left())
-        identity = Identity(files=domain.files, functions=domain.functions)
-        subject = Subject(tree, case, identity, domain)
         sample = generate(domain.parameters, plan)
         known = regressions_in(saved, specification, domain.parameters)
-        rows = [*dict.fromkeys([*known, *sample.rows])]
-        runs = subject.run_twice(rows, left)
-        for outcome, reason in (ran.problem for ran in runs if ran.problem):
-            if outcome is Outcome.FAILED:  # nobody knows what the functions do
-                raise RunError(reason)
-        left()  # the last process can have a little more time than the case
     except (RunError, TrialError, GeneratorError) as error:
         return GeneratedRun(plan, (Finding(ERROR, str(error)),))
 
-    pairs = zip(rows, runs, strict=True)
-    failed = [found for row, ran in pairs if (found := check(row, ran, domain, known.get(row, ())))]
-    failed.sort(key=lambda finding: not finding.is_unstable)  # it makes each other one uncertain
+    subject = Subject(tree, case, domain, known)
+    subject.run_twice([*dict.fromkeys([*known, *sample.rows])], left)
+    if is_over(left):  # the last process can have a little more time than the case
+        subject.fail(f"the time of {plan.seconds} seconds is over")
+    is_complete = not subject.problems()
+    difference = confirm(subject) if is_complete else None
+    found = [*([difference] if difference else []), *subject.findings()]
     fact = "none"
-    if different := [finding for finding in failed if finding.outcome == MISMATCH]:
-        confirmed, others, fact = confirm(subject, different)
-        failed = [confirmed, *failed, *others]
-    findings = {finding.outcome: finding for finding in reversed(failed)}  # the first one of each
+    if any(finding.outcome == MISMATCH for finding in found):
+        fact = "confirmed" if difference else "unavailable"
+    if any(finding.is_unstable for finding in found):
+        fact = "unstable"
+    if not is_complete:
+        return GeneratedRun(plan, first_of_each(found), replay=fact)
     if len(sample.rows) < plan.samples and not sample.has_all:
         reason = f"only {len(sample.rows)} of {plan.samples} different inputs after max_attempts"
-        findings[EXHAUSTED] = Finding(EXHAUSTED, reason)
-    return GeneratedRun(plan, tuple(findings.values()), sample, len(saved), fact)
+        found.append(Finding(EXHAUSTED, reason))
+    return GeneratedRun(plan, first_of_each(found), sample, len(saved), fact)
+
+
+def first_of_each(findings: Sequence[Finding]) -> tuple[Finding, ...]:
+    """Keep one example for each kind of problem."""
+    kinds = dict[tuple[str, bool], Finding]()
+    for finding in findings:
+        kinds.setdefault((finding.outcome, finding.is_unstable), finding)
+    return tuple(kinds.values())
 
 
 def clock(seconds: int) -> Callable[[], int]:
@@ -182,39 +262,6 @@ def regressions_in(
     return found
 
 
-# --- One input -------------------------------------------------------------------------------
-
-
-def check(row: Row, runs: Runs, domain: Domain, saved: Sequence[Input] = ()) -> Finding | None:
-    model, code = runs.model, runs.code
-    if runs.problem or model is None or code is None:
-        outcome, reason = runs.problem or (Outcome.FAILED, "a function did not run")
-        if outcome is Outcome.UNSTABLE:  # at least one of its results is not the correct one
-            return Finding(MISMATCH, reason, row, model, code, is_unstable=True)
-        return Finding(ERROR, reason, row)
-    if problem := problem_with_model(model, domain.result):
-        return Finding(MODEL_ERROR, problem, row, model, code)
-    for given in saved:
-        if given.expected is not None and is_different(model, given.expected):
-            reason = f"the model {shown(model)}, but in {given.file} it {shown(given.expected)}"
-            return Finding(MODEL_ERROR, reason, row, model, code)
-    if is_different(model, code):
-        reason = f"the model {shown(model)}, and the code {shown(code)}"
-        return Finding(MISMATCH, reason, row, model, code)
-    return None
-
-
-def problem_with_model(model: Data, result: Parameter) -> str | None:
-    """Return the reason why nothing can agree with the model.
-
-    The code has the same type for its result. So an equal result is also correct for its type.
-    """
-    if not is_comparable(model):
-        return f"nothing to compare with: the model {shown(model)}"
-    problem = problem_of_value(value_of(model[RETURNED]), result)
-    return problem and f"the model {shown(model)}, but {problem}"
-
-
 def value_of(data: Data) -> Exact | None:
     value: Exact | None = data.get("value")
     if type(value) is not str or data["type"] != "int":
@@ -227,55 +274,47 @@ def value_of(data: Data) -> Exact | None:
 # --- After a failure -------------------------------------------------------------------------
 
 
-def confirm(subject: Subject, different: Sequence[Finding]) -> tuple[Finding, list[Finding], str]:
-    """Look for a smaller input, and run it again alone.
-
-    Return the difference, everything else that these runs showed, and the replay fact.
-    """
+def confirm(subject: Subject) -> Finding | None:
+    """Return the simplest input that shows the same difference again, alone in new processes."""
+    found = subject.findings()
+    different = [finding for finding in found if finding.outcome == MISMATCH]
+    if not different or any(finding.is_unstable for finding in different):
+        return None
+    small = search(subject, different)
+    is_complete = subject.run_twice([row_in(small)], lambda: SECONDS)
+    if not is_complete or any(finding.is_unstable for finding in subject.findings()):
+        return None
     first = different[0]
-    if first.is_unstable:
-        return first, [], "unstable"
-    small, others = search(subject, different)
-    [runs] = subject.run_twice([row_in(small)], lambda: SECONDS)
-    if runs == Runs(small.model, small.code):  # exactly the same results, also in both runs
-        original = None if small is first else first.arguments
-        return replace(small, original=original), others, "confirmed"
-    if runs.problem and runs.problem[0] is Outcome.FAILED:
-        return first, [*others, Finding(ERROR, runs.problem[1], small.arguments)], "unavailable"
-    return first, others, "unstable"
+    return replace(small, original=None if small is first else first.arguments)
 
 
-def search(subject: Subject, different: Sequence[Finding]) -> tuple[Finding, list[Finding]]:
+def search(subject: Subject, different: Sequence[Finding]) -> Finding:
     """Return the simplest input that shows the same kind of failure as the first one.
 
-    Each round tries many simpler inputs in one process for each function. A problem with the model
-    or with a process stays important, also if another input is simpler. So return these too.
+    Each round tries many simpler inputs in one process for each function.
     """
 
     def weight_of(finding: Finding) -> int:
         return weight(row_in(finding), subject.domain.parameters)
 
     def best_of(found: Sequence[Finding]) -> Finding | None:
-        same = [f for f in found if f.outcome == MISMATCH and kind_of(f) == kind]
+        same = [f for f in found if f.outcome == MISMATCH and error_of(f) == error]
         return min(same, key=weight_of, default=None)
 
-    kind, left = kind_of(different[0]), clock(SEARCH_SECONDS)
-    best, others = different[0], list[Finding]()
-    found = best_of(different)
+    error, left = error_of(different[0]), clock(SEARCH_SECONDS)
+    best, found = different[0], best_of(different)
     while found:
         best = found
         rows = smaller(row_in(best), subject.domain.parameters)
         try:
-            runs = subject.run_once(rows, left) if rows else []
-        except TrialError as error:
+            if rows:
+                subject.run_once(rows, left)
+        except TrialError as problem:
             if not is_over(left):  # the end of the search says nothing about the functions
-                others.append(Finding(ERROR, str(error)))
+                subject.fail(str(problem))
             break
-        pairs = zip(rows, runs, strict=True)
-        seen = [f for row, ran in pairs if (f := check(row, ran, subject.domain))]
-        others += [finding for finding in seen if finding.outcome != MISMATCH]
-        found = best_of(seen)
-    return best, others
+        found = best_of([finding for row in rows for finding in subject.check(row)])
+    return best
 
 
 def row_in(finding: Finding) -> Row:
@@ -283,9 +322,9 @@ def row_in(finding: Finding) -> Row:
     return finding.arguments
 
 
-def kind_of(finding: Finding) -> tuple[bool, str | None]:
+def error_of(finding: Finding) -> str | None:
     """Return which error the code raises, if it raises one. Another error is another defect."""
-    return finding.is_unstable, (finding.code or {}).get(RAISED)
+    return (finding.code or {}).get(RAISED)
 
 
 # --- Data ------------------------------------------------------------------------------------

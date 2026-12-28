@@ -25,9 +25,9 @@ For example, a test does not find an error that exists only for `x == 7777`, if 
 | `str` | The empty text, `a`, one space, `a` between spaces of several kinds, a zero character, an emoji, and a text with 20 characters | 0 to 20 characters. One third are ASCII, one third are spaces, and one third can be any Unicode character. |
 
 - **Spaces** are all characters that `str.strip` removes, and also U+200B and U+FEFF.
-- **Never generated:** a text with more than 20 characters, and surrogates (U+D800 to U+DFFF), because they are only parts of a character.
+- **Never generated:** a random text with more than 20 characters, and surrogates (U+D800 to U+DFFF), because they are only parts of a character.
 - **Edges come first.** Each edge runs, and the other parameters then have their simplest value. These inputs count for the target.
-- **Two equal values.** One of four values is near an earlier value of the same input, because many functions compare two of their parameters.
+- **Two equal values.** One of four values is near an earlier value of the same input, because many functions compare two of their parameters. So a `str` can also be a copy of a longer `Literal`.
 - **A small domain runs completely.** This happens if the number of possible inputs is at most two times the target. The result is still `TESTED`.
 - **The model decides.** The code must have the same parameters and types. If not, nothing runs.
 
@@ -50,7 +50,7 @@ The plan has these values:
 4. Both run again in new processes, with the inputs in the opposite order. So py-fv often notices a function that depends on an earlier call.
 5. py-fv compares the results with their exact types. `True` and `1` are different.
 6. After a difference, py-fv looks for a simpler input with the same kind of failure, for at most 10 seconds. Then it runs this input again alone, two times in new processes. If the results are not exactly the same again, the function is not stable. Then py-fv keeps the original input.
-7. Each run counts, also during this search. If the model raises an error for a simpler input, the result is `MISMATCH` and `MODEL_ERROR`. If a process stops, the result is `MISMATCH` and `ERROR`. Only the end of the 10 seconds has no meaning.
+7. py-fv keeps each answer of each process, also from this search. All answers for one input must be equal. If the model raises an error for a simpler input, the result is `MISMATCH` and `MODEL_ERROR`. If a process stops, the result is `MISMATCH` and `ERROR`. Only the end of the 10 seconds has no meaning.
 
 A case without a difference needs five processes. For the billing example with 1000 inputs, this takes about 1.2 seconds.
 
@@ -73,6 +73,6 @@ If the proof says `PROVED` and the test says `MISMATCH`, then one of them is wro
 - **Types.** The parameters and the result can be only `int`, `bool`, `str` and `Literal`. A dataclass, a list, `None` or `float` gives `ERROR`.
 - **Rules.** A case with `rules` gives `ERROR`, because a test does not check them yet.
 - **The function itself.** The code and the model must be plain functions at the top level of a module. They cannot have decorators, default values, `*args`, `**kwargs` or type parameters, and they cannot be generators. They cannot call a local name, for example a nested function or a function from an `import` in their body. Each line must be able to run, so there can be no line after a `return`. Functions that they call do not have these limits.
-- **Independent functions.** If a function of your project runs for the model and also for the code, the result is `ERROR`. Nothing would compare this function. This rule is for all runs of a case together. It includes the methods of a shared class, such as `__post_init__`. A shared class without its own methods is permitted. py-fv does not notice what both sides share during the import, such as a constant. It also does not look at installed packages or at other programs that a function starts.
+- **Independent functions.** If a function of your project runs for the model and also for the code, the result is `ERROR`. This includes a generator or a thread that started during the import. Nothing would compare this function. This rule is for all runs of a case together. It includes the methods of a shared class, such as `__post_init__`. A shared class without its own methods is permitted. py-fv does not notice what both sides share during the import, such as a constant. It also does not look at installed packages or at other programs that a function starts.
 - **The same limits as a replay.** Each process has [limits](REPLAY.md#how-it-works) for its memory and its output. A process is not a sandbox.
 - **Side effects.** Each function runs at least two times for each input. Nothing stops it from writing a file or using the network.

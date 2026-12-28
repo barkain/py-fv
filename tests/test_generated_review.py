@@ -7,13 +7,12 @@ from pathlib import Path
 
 import pytest
 from projects import CASE
-from test_generated import NUMBER, TYPES, decision, row_with, run_case
+from test_generated import COUNTER, NUMBER, TYPES, decision, row_with, run_case
 
 from pyfv import replay, testing
 from pyfv.gate import Action
 from pyfv.generator import Plan
 from pyfv.inputs import Input
-from pyfv.replay import Calls, TrialError
 from pyfv.testing import as_data
 
 ONE = Plan(samples=1)
@@ -34,12 +33,40 @@ def test_a_shared_function_with_two_names(tmp_path: Path, name: str) -> None:
         assert found.findings[0].reason.startswith(f"both functions use {name} in shared.py")
 
 
-def test_two_functions_in_one_line(tmp_path: Path) -> None:
+@pytest.mark.parametrize("has_columns", [False, True])
+def test_two_functions_in_one_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_columns: bool
+) -> None:
     """They have the same name and the same line, but they are different."""
+    if not has_columns:
+        monkeypatch.setenv("PYTHONNODEBUGRANGES", "1")
     (tmp_path / "tools.py").write_text("left, right = (lambda n: n + n), (lambda n: 2 * n)\n")
     function = "import tools\n" + NUMBER + "return tools.{}(x)"
     found = run_case(tmp_path, function.format("left"), function.format("right"), ONE)
     assert found.outcomes == ("TESTED",)
+
+
+def test_a_copy_of_a_shared_function(tmp_path: Path) -> None:
+    """The model uses both files, and the code only one of them. Their functions are equal."""
+    for name in ("one", "two"):
+        (tmp_path / f"{name}.py").write_text(SHARED)
+    model = "import one, two\n" + NUMBER + "return one.twice(x) + two.twice(x)"
+    code = "import two\n" + NUMBER + "return two.twice(x) + two.twice(x)"
+    found = run_case(tmp_path, code, model, ONE)
+    assert found.outcomes == ("ERROR",)
+    assert found.findings[0].reason.startswith("both functions use twice in two.py")
+
+
+def test_a_shared_function_from_a_template(tmp_path: Path) -> None:
+    """The file of this function exists, but it is not Python."""
+    (tmp_path / "page.html").write_text("<p>{{ twice }}</p>")
+    source = "import pathlib\nfile = str(pathlib.Path(__file__).with_name('page.html'))\n"
+    source += "exec(compile('def twice(x): return 2 * x', file, 'exec'))\n"
+    (tmp_path / "shared.py").write_text(source)
+    function = "import shared\n" + NUMBER + "return shared.twice(x)"
+    found = run_case(tmp_path, function, function, ONE)
+    assert found.outcomes == ("ERROR",)
+    assert found.findings[0].reason.startswith("both functions use twice in page.html")
 
 
 @pytest.mark.parametrize("condition", ["shared.calc", "not shared.calc"])
@@ -52,16 +79,32 @@ def test_a_shared_function_only_in_one_run(tmp_path: Path, condition: str) -> No
     assert (found.outcomes, found.sample) == (("ERROR",), None)
 
 
-def test_each_side_uses_the_function_in_another_run() -> None:
-    known, nothing = {"1:2:3": "g in a.py"}, dict[str, str]()
-    for first, second in (
-        ((known, nothing), (nothing, known)),
-        ((nothing, known), (known, nothing)),
-    ):
-        calls = Calls()
-        calls.add(*first)
-        with pytest.raises(TrialError, match="both functions use g in a.py"):
-            calls.add(*second)
+def test_each_side_uses_the_function_in_another_run(tmp_path: Path) -> None:
+    """The model alone uses it, and the code only after the import of the model."""
+    (tmp_path / "shared.py").write_text(SHARED)
+    function = "import shared, sys\n" + NUMBER + "return shared.twice(x) if {} else x + x"
+    code = function.format("'reference' in sys.modules")
+    model = function.format("'implementation' not in sys.modules")
+    assert run_case(tmp_path, code, model, ONE).outcomes == ("ERROR",)
+
+
+@pytest.mark.parametrize("loop", ["\n        ", " "])
+@pytest.mark.parametrize("is_thread", [False, True])
+def test_a_shared_function_that_started_during_the_import(
+    tmp_path: Path, is_thread: bool, loop: str
+) -> None:
+    """It never starts again, but it calculates each result."""
+    generator = f"def calc():\n    x = yield\n    while True:{loop}x = yield 2 * x\n"
+    generator += "\nworker = calc()\nnext(worker)\nask = worker.send\n"
+    thread = "import queue, threading\nq, r = queue.Queue(), queue.Queue()\ndef calc():\n"
+    thread += f"    while True:{loop}r.put(2 * q.get())\n"
+    thread += "threading.Thread(target=calc, daemon=True).start()\nask = lambda x: 0\n"
+    (tmp_path / "shared.py").write_text(thread if is_thread else generator)
+    answer = "shared.q.put(x)\n    return shared.r.get()" if is_thread else "return shared.ask(x)"
+    function = "import shared\n" + NUMBER + answer
+    found = run_case(tmp_path, function, function, ONE)
+    assert found.outcomes == ("ERROR",)
+    assert found.findings[0].reason.startswith("both functions use calc in shared.py")
 
 
 @pytest.mark.parametrize("is_saved", [False, True])
@@ -72,7 +115,9 @@ def test_a_shared_function_only_for_a_smaller_input(tmp_path: Path, is_saved: bo
     model = head + "return twice(x) if x == 3 else x"
     saved = [Input("a", "f", None, None, CASE, row_with(x=3))] if is_saved else []
     found = run_case(tmp_path, code, model, Plan(samples=4), saved=saved)
-    assert found.outcomes == (("ERROR",) if is_saved else ("ERROR", "MISMATCH"))
+    assert {*found.outcomes} == {"ERROR", "MISMATCH"}
+    assert (found.sample is None) == is_saved  # then the run itself was not complete
+    assert found.replay == ("unavailable" if is_saved else "confirmed")
     assert decision(found).action is Action.HOLD
 
 
@@ -83,7 +128,7 @@ def test_a_shared_function_that_also_runs_during_the_import(tmp_path: Path) -> N
     code = head + "return twice(x) if x == 2 else x + (x >= 3)"
     model = head + "return twice(x) if x == 2 else x"
     found = run_case(tmp_path, code, model, Plan(samples=4))
-    assert found.outcomes == ("ERROR", "MISMATCH")
+    assert {*found.outcomes} == {"ERROR", "MISMATCH"}
 
 
 # --- Each run is evidence --------------------------------------------------------------------
@@ -102,10 +147,52 @@ def test_a_model_error_only_for_a_smaller_input(tmp_path: Path, is_saved: bool) 
     assert decision(found).action is Action.INVESTIGATE
 
 
+def test_a_model_error_before_the_code_needs_too_much_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The answer of the model arrives, and then the search ends."""
+    monkeypatch.setattr(testing, "SEARCH_SECONDS", 2)
+    code = NUMBER + "while x == 2: pass\n    return x + (x >= 3)"
+    model = NUMBER + "return x if x != 2 else 1 // 0"
+    found = run_case(tmp_path, code, model, Plan(samples=4))
+    assert (found.outcomes, found.replay) == (("MISMATCH", "MODEL_ERROR"), "confirmed")
+    assert decision(found).action is Action.INVESTIGATE
+
+
+def test_a_model_error_in_a_run_that_is_not_complete(tmp_path: Path) -> None:
+    code = "import os\n" + NUMBER + "return x if x != 1 else os._exit(1)"
+    model = NUMBER + "return x if x != 1 else 1 // 0"
+    found = run_case(tmp_path, code, model, Plan(samples=4))
+    assert (found.outcomes, found.sample) == (("ERROR", "MODEL_ERROR"), None)
+
+
+def test_a_model_error_only_alone(tmp_path: Path) -> None:
+    model = "known = []\n\n\n" + NUMBER + "known.append(x)\n"
+    model += "    return x if known != [3] else 1 // 0"
+    found = run_case(tmp_path, NUMBER + "return x + (x >= 3)", model, Plan(samples=4))
+    unstable, difference, error = found.findings
+    assert (found.outcomes, found.replay) == (("MISMATCH", "MODEL_ERROR"), "unstable")
+    assert unstable.reason == "the model returns 3, and then it raises ZeroDivisionError"
+    assert difference.arguments == row_with(x=408)
+    assert (error.arguments, error.model) == (
+        row_with(x=3),
+        {"raised": "builtins.ZeroDivisionError"},
+    )
+
+
+def test_an_input_that_was_equal_before_the_search(tmp_path: Path) -> None:
+    """For -1, the model first agrees with the code. In the search, it does not."""
+    model = COUNTER + NUMBER + "n = next_one()\n    return x + (x < -1 or (x == -1 and n < 2))"
+    found = run_case(tmp_path, NUMBER + "return x", model, Plan(samples=5))
+    assert (found.outcomes, found.replay) == (("MISMATCH",), "unstable")
+    assert found.findings[0].arguments == row_with(x=-1)
+    assert decision(found).action is Action.INVESTIGATE
+
+
 def test_a_smaller_input_that_stops_the_process(tmp_path: Path) -> None:
     code = "import os\n" + NUMBER + "return x + (x >= 3) if x != 2 else os._exit(1)"
     found = run_case(tmp_path, code, NUMBER + "return x", Plan(samples=4))
-    assert found.outcomes == ("ERROR", "MISMATCH")
+    assert {*found.outcomes} == {"ERROR", "MISMATCH"}
     assert decision(found).action is Action.HOLD
 
 
@@ -113,7 +200,8 @@ def test_an_input_that_stops_the_process_only_alone(tmp_path: Path) -> None:
     code = "import os\n\nknown = []\n\n\n" + NUMBER + "known.append(x)\n"
     code += "    return x + (x >= 3) if known != [3] else os._exit(1)"
     found = run_case(tmp_path, code, NUMBER + "return x", Plan(samples=4))
-    assert (found.outcomes, found.replay) == (("ERROR", "MISMATCH"), "unavailable")
+    assert {*found.outcomes} == {"ERROR", "MISMATCH"}
+    assert found.replay == "unavailable"
     results = {finding.outcome: finding for finding in found.findings}
     assert results["ERROR"].arguments == row_with(x=3)
     assert results["MISMATCH"].arguments != row_with(x=3)

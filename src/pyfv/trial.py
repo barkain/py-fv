@@ -13,7 +13,6 @@ import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
-from hashlib import sha256
 from pathlib import Path
 from types import CodeType
 from typing import Any
@@ -24,7 +23,7 @@ from pyfv.isolation import Untranslatable, one_proof
 from pyfv.limits import limit_resources
 from pyfv.outcome import Data, raised, returned
 from pyfv.snapshot import Tree, enter, is_own
-from pyfv.source import Module, class_node, function_node, load
+from pyfv.source import Module, class_node, function_node, load, read
 from pyfv.witness import Argument, as_call
 from pyfv.worker import Digests, digest_of, finish, reject_copies
 
@@ -81,22 +80,27 @@ def run(trial: Trial) -> dict[str, Any]:
 
 @contextmanager
 def watch() -> Iterator[list[CodeType]]:
-    """Collect each function that starts, also through another name or in another thread.
+    """Collect all code that runs, also through another name or in another thread.
 
     The model and the code must be independent. py-fv cannot read each code, so look at what runs.
+    The start of a function is not enough. A generator or a thread can start during an import, and
+    calculate the results later.
     """
     monitoring, started = sys.monitoring, list[CodeType]()
+    known = set[int]()  # equal functions of two files are not the same object
     tool = next((number for number in range(6) if not monitoring.get_tool(number)), None)
     if tool is None:
         raise Untranslatable("other tools use all places of sys.monitoring")
 
     def start(code: CodeType, *_: object) -> object:
-        started.append(code)
-        return monitoring.DISABLE  # one report for each function is enough
+        if id(code) not in known:
+            known.add(id(code))
+            started.append(code)
+        return monitoring.DISABLE  # one report for each place is enough
 
     monitoring.use_tool_id(tool, "pyfv")
-    monitoring.register_callback(tool, monitoring.events.PY_START, start)
-    monitoring.set_events(tool, monitoring.events.PY_START)
+    monitoring.register_callback(tool, monitoring.events.INSTRUCTION, start)
+    monitoring.set_events(tool, monitoring.events.INSTRUCTION)
     monitoring.restart_events()  # an earlier block can have the same function
     try:
         yield started
@@ -112,8 +116,8 @@ def is_function(code: CodeType, place: tuple[str, str] | None) -> bool:
 def functions_in(started: list[CodeType]) -> dict[str, str]:
     """Return the identity of each function of the project, with a text for a person.
 
-    The identity is the file on the disk and the exact place in it. So a function stays the same
-    with another name of its module, and two functions in one line are different.
+    The identity is the file on the disk and the number of the function in it. So a function stays
+    the same with another name of its module, and two functions in one line are different.
     """
     names = {code.co_filename for code in started}
     files = {name: os.stat(name) for name in names if is_own(Path(name))}
@@ -121,10 +125,17 @@ def functions_in(started: list[CodeType]) -> dict[str, str]:
     for code in started:
         file = files.get(code.co_filename)
         if file and code.co_flags & inspect.CO_OPTIMIZED:  # not the body of a module or a class
-            place = sha256(repr([*code.co_positions()]).encode()).hexdigest()
             shown = f"{code.co_qualname} in {Path(code.co_filename).name}"
-            found[f"{file.st_dev}:{file.st_ino}:{place}"] = shown
+            found[f"{file.st_dev}:{file.st_ino}:{place_of(code)}"] = shown
     return found
+
+
+def place_of(code: CodeType) -> str:
+    # An import hook can change the code, and a template is not Python. Then use the name.
+    with suppress(SyntaxError, ValueError):
+        if (number := read(Path(code.co_filename).read_bytes()).code.get(code)) is not None:
+            return str(number)
+    return f"{code.co_qualname}:{code.co_firstlineno}"
 
 
 def is_same_file(first: str, second: str) -> bool:

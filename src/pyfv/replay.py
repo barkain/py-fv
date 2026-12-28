@@ -39,6 +39,7 @@ from pyfv.witness import Argument, WitnessError, arguments_as_data, check_argume
 from pyfv.worker import Identity, command_for
 
 LONGEST_ANSWER = 1_000_000  # bytes
+MODEL, CODE = "the model", "the code"
 
 
 class Outcome(StrEnum):
@@ -190,22 +191,8 @@ def prepare(given: Input, identity: Identity) -> tuple[Argument, ...] | Item:
         return Item(given, Outcome.FAILED, f"the arguments are not valid: {error}")
 
 
-class Calls:
-    """The functions of the project that each side used, in all runs of one case.
-
-    Nothing compares a function that both sides use, because an error in it changes both results.
-    """
-
-    def __init__(self) -> None:
-        self.model: dict[str, str] = {}
-        self.code: dict[str, str] = {}
-
-    def add(self, model: dict[str, str], code: dict[str, str]) -> None:
-        self.model |= model
-        self.code |= code
-        if shared := self.model.keys() & self.code.keys():
-            names = ", ".join(sorted({self.model[place] for place in shared}))
-            raise TrialError(f"both functions use {names}, so nothing compares it")
+# Gets each answer when it arrives: the name of the function, the inputs and the answer.
+type Seen = Callable[[str, Sequence[tuple[Argument, ...]], Answer], None]
 
 
 def run_twice(
@@ -214,7 +201,7 @@ def run_twice(
     identity: Identity,
     inputs: Sequence[tuple[Argument, ...]],
     seconds: Callable[[], int],
-    calls: Calls | None = None,
+    seen: Seen | None = None,
 ) -> list[Runs]:
     """Run the model and the code in new processes, two times each. Return one item for each input.
 
@@ -225,16 +212,15 @@ def run_twice(
     """
     modules = tuple(reference.partition(":")[0] for reference in case.references)
     try:
-        first = run_both(tree, case, identity, inputs, seconds, calls, show=True)
-        second = run_both(tree, case, identity, inputs[::-1], seconds, calls, first=modules)
+        first = run_both(tree, case, identity, inputs, seconds, seen, show=True)
+        second = run_both(tree, case, identity, inputs[::-1], seconds, seen, first=modules)
     except TrialError as error:
         return [Runs(problem=(Outcome.FAILED, str(error)))] * len(inputs)
     return [compare_runs(*pair) for pair in zip(first, second[::-1], strict=True)]
 
 
 def compare_runs(first: tuple[Data, Data], second: tuple[Data, Data]) -> Runs:
-    names = "the model", "the code"
-    both = [*zip(names, first, second, strict=True)]
+    both = [*zip((MODEL, CODE), first, second, strict=True)]
     try:
         for _, before, after in both:
             check_classes(before, after)
@@ -254,17 +240,14 @@ def run_both(
     identity: Identity,
     inputs: Sequence[tuple[Argument, ...]],
     seconds: Callable[[], int],
-    calls: Calls | None = None,
+    seen: Seen | None = None,
     *,
     first: tuple[str, ...] = (),
     show: bool = False,
 ) -> list[tuple[Data, Data]]:
-    """Return what the model and the code did for each input.
-
-    With `calls`, both must also be independent of each other.
-    """
-    functions = {"the model": (case.model, case.code), "the code": (case.code, case.model)}
-    outcomes, used = [], []
+    """Return what the model and the code did for each input."""
+    functions = {MODEL: (case.model, case.code), CODE: (case.code, case.model)}
+    outcomes = []
     for name, (function, other) in functions.items():
         place = identity.functions.get(other)
         try:
@@ -273,9 +256,8 @@ def run_both(
         except TrialError as error:
             raise TrialError(f"{name}: {error}") from error
         outcomes.append(answer.outcomes)
-        used.append(answer.used)
-    if calls is not None:
-        calls.add(*used)
+        if seen is not None:
+            seen(name, inputs, answer)
     return [*zip(*outcomes, strict=True)]
 
 

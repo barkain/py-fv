@@ -57,7 +57,7 @@ class Source:
     """The content of a file."""
 
     tree: ast.Module
-    code: frozenset[CodeType]  # all the code that Python makes from the file
+    code: dict[CodeType, int]  # all the code that Python makes from the file, with a number
     definitions: dict[str, ast.stmt]  # only names with exactly one definition
 
 
@@ -67,7 +67,7 @@ def read(content: bytes) -> Source:
         warnings.simplefilter("ignore")
         compiled = compile(content, "source", "exec", dont_inherit=True)
         tree = ast.parse(content)
-    codes = frozenset(all_code(compiled))
+    codes = {code: number for number, code in enumerate(all_code(compiled))}
     changes = Counter(name for name in changed_names(compiled, "NAME"))
     by_function = {name for code in codes for name in changed_names(code, "GLOBAL")}
     if any(isinstance(n, ast.ImportFrom) and n.names[0].name == "*" for n in ast.walk(tree)):
