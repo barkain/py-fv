@@ -8,7 +8,7 @@ registration of a case has no protected plan. `docs/TESTS.md` explains the input
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from math import ceil
 from typing import Any
 
@@ -18,14 +18,23 @@ from pyfv.generator import VERSION, GeneratorError, Plan, Row, Sample, generate,
 from pyfv.inputs import Input
 from pyfv.limits import SECONDS
 from pyfv.outcome import RAISED, RETURNED, Data, is_comparable, is_different, shown
-from pyfv.replay import Outcome, Runs, TrialError, ask, run_both, run_twice
+from pyfv.replay import Calls, Outcome, Runs, TrialError, ask, run_both, run_twice
 from pyfv.reporting import versions
 from pyfv.snapshot import Tree
 from pyfv.strict_json import read_as
-from pyfv.witness import Exact, Parameter, WitnessError, arguments_as_data, check_arguments
+from pyfv.witness import (
+    MOST_DIGITS,
+    TOO_BIG,
+    Exact,
+    Parameter,
+    WitnessError,
+    arguments_as_data,
+    check_arguments,
+)
 from pyfv.witness import problem_with as problem_of_value
 from pyfv.worker import Identity
 
+MOST_IN_JSON = 2**53  # many programs cannot read a larger number exactly
 SEARCH_SECONDS = 10  # for a smaller input, after the case has already failed
 
 # The outcomes of the method `test` in `gate`.
@@ -66,6 +75,24 @@ class RunError(Exception):
     """The run cannot start or continue."""
 
 
+@dataclass(frozen=True, slots=True)
+class Subject:
+    """One case, and the functions that each side used in all its runs."""
+
+    tree: Tree
+    case: Case
+    identity: Identity
+    domain: Domain
+    calls: Calls = field(default_factory=Calls)
+
+    def run_twice(self, rows: Sequence[Row], seconds: Callable[[], int]) -> list[Runs]:
+        return run_twice(self.tree, self.case, self.identity, rows, seconds, self.calls)
+
+    def run_once(self, rows: Sequence[Row], seconds: Callable[[], int]) -> list[Runs]:
+        ran = run_both(self.tree, self.case, self.identity, rows, seconds, self.calls)
+        return [Runs(model, code) for model, code in ran]
+
+
 def run_tests(
     tree: Tree,
     case: Case,
@@ -81,23 +108,26 @@ def run_tests(
         left = clock(plan.seconds)
         domain = read_domain(tree, case, left())
         identity = Identity(files=domain.files, functions=domain.functions)
+        subject = Subject(tree, case, identity, domain)
         sample = generate(domain.parameters, plan)
         known = regressions_in(saved, specification, domain.parameters)
         rows = [*dict.fromkeys([*known, *sample.rows])]
-        runs = run_twice(tree, case, identity, rows, left, permits_shared=False)
+        runs = subject.run_twice(rows, left)
         for outcome, reason in (ran.problem for ran in runs if ran.problem):
             if outcome is Outcome.FAILED:  # nobody knows what the functions do
                 raise RunError(reason)
+        left()  # the last process can have a little more time than the case
     except (RunError, TrialError, GeneratorError) as error:
         return GeneratedRun(plan, (Finding(ERROR, str(error)),))
 
     pairs = zip(rows, runs, strict=True)
     failed = [found for row, ran in pairs if (found := check(row, ran, domain, known.get(row, ())))]
     failed.sort(key=lambda finding: not finding.is_unstable)  # it makes each other one uncertain
-    findings = {finding.outcome: finding for finding in reversed(failed)}
     fact = "none"
-    if MISMATCH in findings:
-        findings[MISMATCH], fact = confirm(tree, case, identity, domain, failed)
+    if different := [finding for finding in failed if finding.outcome == MISMATCH]:
+        confirmed, others, fact = confirm(subject, different)
+        failed = [confirmed, *failed, *others]
+    findings = {finding.outcome: finding for finding in reversed(failed)}  # the first one of each
     if len(sample.rows) < plan.samples and not sample.has_all:
         reason = f"only {len(sample.rows)} of {plan.samples} different inputs after max_attempts"
         findings[EXHAUSTED] = Finding(EXHAUSTED, reason)
@@ -114,6 +144,14 @@ def clock(seconds: int) -> Callable[[], int]:
         return ceil(rest)
 
     return left
+
+
+def is_over(left: Callable[[], int]) -> bool:
+    try:
+        left()
+    except TrialError:
+        return True
+    return False
 
 
 def read_domain(tree: Tree, case: Case, seconds: int) -> Domain:
@@ -179,55 +217,65 @@ def problem_with_model(model: Data, result: Parameter) -> str | None:
 
 def value_of(data: Data) -> Exact | None:
     value: Exact | None = data.get("value")
-    return int(value) if value is not None and data["type"] == "int" else value
+    if type(value) is not str or data["type"] != "int":
+        return value
+    if len(value.removeprefix("-")) > MOST_DIGITS:  # Python cannot always read such a number
+        return -TOO_BIG if value.startswith("-") else TOO_BIG  # and each limit is nearer to zero
+    return int(value)
 
 
 # --- After a failure -------------------------------------------------------------------------
 
 
-def confirm(
-    tree: Tree, case: Case, identity: Identity, domain: Domain, failed: Sequence[Finding]
-) -> tuple[Finding, str]:
-    """Look for a smaller input, and run it again alone. Return the finding and the replay fact."""
-    [first, *_] = different = [finding for finding in failed if finding.outcome == MISMATCH]
+def confirm(subject: Subject, different: Sequence[Finding]) -> tuple[Finding, list[Finding], str]:
+    """Look for a smaller input, and run it again alone.
+
+    Return the difference, everything else that these runs showed, and the replay fact.
+    """
+    first = different[0]
     if first.is_unstable:
-        return first, "unstable"
-    small = search(tree, case, identity, domain, different)
-    for found in [first] if small is first else [small, first]:
-        [runs] = run_twice(tree, case, identity, [row_in(found)], lambda: SECONDS)
-        if runs == Runs(found.model, found.code):  # exactly the same results, also in both runs
-            original = None if found.arguments == first.arguments else first.arguments
-            return replace(found, original=original), "confirmed"
-    return first, "unstable"
+        return first, [], "unstable"
+    small, others = search(subject, different)
+    [runs] = subject.run_twice([row_in(small)], lambda: SECONDS)
+    if runs == Runs(small.model, small.code):  # exactly the same results, also in both runs
+        original = None if small is first else first.arguments
+        return replace(small, original=original), others, "confirmed"
+    if runs.problem and runs.problem[0] is Outcome.FAILED:
+        return first, [*others, Finding(ERROR, runs.problem[1], small.arguments)], "unavailable"
+    return first, others, "unstable"
 
 
-def search(
-    tree: Tree, case: Case, identity: Identity, domain: Domain, different: Sequence[Finding]
-) -> Finding:
+def search(subject: Subject, different: Sequence[Finding]) -> tuple[Finding, list[Finding]]:
     """Return the simplest input that shows the same kind of failure as the first one.
 
-    Each round tries many simpler inputs in one process for each function.
+    Each round tries many simpler inputs in one process for each function. A problem with the model
+    or with a process stays important, also if another input is simpler. So return these too.
     """
 
     def weight_of(finding: Finding) -> int:
-        return weight(row_in(finding), domain.parameters)
+        return weight(row_in(finding), subject.domain.parameters)
 
-    def best_of(found: Sequence[Finding | None]) -> Finding | None:
-        same = [f for f in found if f and f.outcome == MISMATCH and kind_of(f) == kind]
+    def best_of(found: Sequence[Finding]) -> Finding | None:
+        same = [f for f in found if f.outcome == MISMATCH and kind_of(f) == kind]
         return min(same, key=weight_of, default=None)
 
     kind, left = kind_of(different[0]), clock(SEARCH_SECONDS)
-    best = different[0]
+    best, others = different[0], list[Finding]()
     found = best_of(different)
     while found:
         best = found
-        rows = smaller(row_in(best), domain.parameters)
+        rows = smaller(row_in(best), subject.domain.parameters)
         try:
-            ran = run_both(tree, case, identity, rows, left).outcomes if rows else []
-        except TrialError:  # for example, one of these inputs never ends
+            runs = subject.run_once(rows, left) if rows else []
+        except TrialError as error:
+            if not is_over(left):  # the end of the search says nothing about the functions
+                others.append(Finding(ERROR, str(error)))
             break
-        found = best_of([check(r, Runs(*both), domain) for r, both in zip(rows, ran, strict=True)])
-    return best
+        pairs = zip(rows, runs, strict=True)
+        seen = [f for row, ran in pairs if (f := check(row, ran, subject.domain))]
+        others += [finding for finding in seen if finding.outcome != MISMATCH]
+        found = best_of(seen)
+    return best, others
 
 
 def row_in(finding: Finding) -> Row:
@@ -246,6 +294,7 @@ def kind_of(finding: Finding) -> tuple[bool, str | None]:
 def as_data(tested: GeneratedRun) -> dict[str, Any]:
     """Return a form for JSON. The seed alone is not enough to run a failure again."""
     sample = tested.sample
+    size = sample.size if sample else None
 
     def arguments(row: Row | None) -> list[dict[str, Any]] | None:
         return None if row is None else arguments_as_data(row)
@@ -259,7 +308,7 @@ def as_data(tested: GeneratedRun) -> dict[str, Any]:
         "sample": sample
         and {
             "unique": len(sample.rows),
-            "domain_size": sample.size,
+            "domain_size": size if size is not None and size <= MOST_IN_JSON else None,
             "edges": sample.edges,
             "attempts": sample.attempts,
             "rejected": sample.rejected,

@@ -10,6 +10,7 @@ from typing import Any, Literal, get_args, get_origin
 
 from pyfv.config import Case, import_modules
 from pyfv.isolation import Untranslatable, one_proof
+from pyfv.outcome import is_text
 from pyfv.proving import exact_type, parameters, require_equal_signatures
 from pyfv.snapshot import Tree
 from pyfv.source import load
@@ -54,6 +55,8 @@ def exact_parameter(name: str, tp: Any, kind: Any) -> Parameter:
     if tp is str:
         return Parameter(shown, "", way, "str")
     if get_origin(tp) is Literal:
+        if not all(map(is_text, get_args(tp))):  # a report could not contain it
+            raise Untranslatable(f"the type of {shown} contains a part of a character")
         return Parameter(shown, "", way, "str", choices=get_args(tp))
     found, limits = exact_type(tp)
     if found is None:

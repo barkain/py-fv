@@ -469,7 +469,7 @@ def test_a_process_that_stops_after_its_answer(
 ) -> None:
     program = (
         "import json, pickle, sys\ntrial = pickle.load(open(sys.argv[1], 'rb'))\n"
-        f"answer = {{'trial': trial.number, 'outcomes': [{ONE}], 'used': []}}\n"
+        f"answer = {{'trial': trial.number, 'outcomes': [{ONE}], 'used': {{}}}}\n"
         "json.dump(answer, open(sys.argv[2], 'w'))\n"
         f"sys.exit({status})\n"
     )
@@ -959,16 +959,16 @@ def test_an_answer_that_is_not_valid(tmp_path: Path) -> None:
         except ValueError as error:  # `run_trial` does the same
             raise TrialError(str(error)) from error
 
-    correct = {"trial": "1", "outcomes": [ONE], "used": [[1, 2, 3, "g", "a.py"]]}
-    assert read_one(json.dumps(correct)) == Answer([ONE], frozenset({(1, 2, 3, "g", "a.py")}))
+    correct = {"trial": "1", "outcomes": [ONE], "used": {"1:2:3": "g in a.py"}}
+    assert read_one(json.dumps(correct)) == Answer([ONE], {"1:2:3": "g in a.py"})
     outcomes = f'"outcomes": [{json.dumps(ONE)}]'
     for text in (
         "",
         '{"trial": "1", "outcomes": [{"returned"',
         json.dumps([]),
         json.dumps(correct | {"trial": "2"}),
-        f'{{"trial": "1", "used": [], {outcomes}, {outcomes}}}',
-        json.dumps({"outcomes": [ONE], "used": []}),
+        f'{{"trial": "1", "used": {{}}, {outcomes}, {outcomes}}}',
+        json.dumps({"outcomes": [ONE], "used": {}}),
         json.dumps({"trial": "1"}),
         json.dumps({"trial": "1", "outcomes": [ONE]}),
         json.dumps(correct | {"verdict": "PROVED"}),
@@ -976,7 +976,7 @@ def test_an_answer_that_is_not_valid(tmp_path: Path) -> None:
         json.dumps(correct | {"outcomes": []}),
         json.dumps(correct | {"outcomes": [ONE, ONE]}),
         json.dumps(correct | {"outcomes": ONE}),
-        json.dumps(correct | {"used": [["g"]]}),
+        json.dumps(correct | {"used": {"g": 1}}),
         json.dumps({"trial": "1", "failure": "no memory"}),
         json.dumps(correct | {"more": "x" * 2_000_000}),
         "[" * 100_000,

@@ -428,15 +428,17 @@ def test_a_run_without_a_conclusion(tmp_path: Path, code: str, model: str, reaso
 
 
 def test_types_that_both_sides_use(tmp_path: Path) -> None:
-    """Shared types and their `assert` are permitted. So a model can use the types of the code."""
-    shared = (
-        "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Price:\n"
-        "    cents: int\n\n    def __post_init__(self) -> None:\n        assert self.cents >= 0\n"
-    )
-    function = NUMBER + "import shared\n    return shared.Price(abs(x)).cents\n"  # not at the top
+    """Shared types and constants are permitted, but no shared function."""
+    head = "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Price:\n"
+    shared = head + "    cents: int\n"
+    check = "\n    def __post_init__(self) -> None:\n        assert self.cents >= 0\n"
     (tmp_path / "project").mkdir()
-    (tmp_path / "project/shared.py").write_text(shared)
-    assert run_case(tmp_path / "project", function, function).outcomes == ("TESTED",)
+    (tmp_path / "project/tools.py").write_text("ONE = 1\n")
+    function = "from shared import Price\n" + NUMBER
+    function += "import tools\n    return Price(abs(x) + tools.ONE).cents\n"  # not at the top
+    for text, outcome in ((shared, "TESTED"), (shared + check, "ERROR")):
+        (tmp_path / "project/shared.py").write_text(text)
+        assert run_case(tmp_path / "project", function, function).outcomes == (outcome,)
     # But the function itself can have only values that every process can compare exactly.
     function = "from shared import Price\ndef f(x: Price) -> int:\n    return x.cents\n"
     found = run_case(tmp_path / "project", function, function)

@@ -190,14 +190,31 @@ def prepare(given: Input, identity: Identity) -> tuple[Argument, ...] | Item:
         return Item(given, Outcome.FAILED, f"the arguments are not valid: {error}")
 
 
+class Calls:
+    """The functions of the project that each side used, in all runs of one case.
+
+    Nothing compares a function that both sides use, because an error in it changes both results.
+    """
+
+    def __init__(self) -> None:
+        self.model: dict[str, str] = {}
+        self.code: dict[str, str] = {}
+
+    def add(self, model: dict[str, str], code: dict[str, str]) -> None:
+        self.model |= model
+        self.code |= code
+        if shared := self.model.keys() & self.code.keys():
+            names = ", ".join(sorted({self.model[place] for place in shared}))
+            raise TrialError(f"both functions use {names}, so nothing compares it")
+
+
 def run_twice(
     tree: Tree,
     case: Case,
     identity: Identity,
     inputs: Sequence[tuple[Argument, ...]],
     seconds: Callable[[], int],
-    *,
-    permits_shared: bool = True,
+    calls: Calls | None = None,
 ) -> list[Runs]:
     """Run the model and the code in new processes, two times each. Return one item for each input.
 
@@ -208,17 +225,11 @@ def run_twice(
     """
     modules = tuple(reference.partition(":")[0] for reference in case.references)
     try:
-        first = run_both(tree, case, identity, inputs, seconds, show=True)
-        second = run_both(tree, case, identity, inputs[::-1], seconds, first=modules)
+        first = run_both(tree, case, identity, inputs, seconds, calls, show=True)
+        second = run_both(tree, case, identity, inputs[::-1], seconds, calls, first=modules)
     except TrialError as error:
         return [Runs(problem=(Outcome.FAILED, str(error)))] * len(inputs)
-    model, code = first.used  # the second run can only have more values from an import
-    if (shared := model & code) and not permits_shared:
-        names = sorted({f"{name} in {file}" for *_, name, file in shared})
-        reason = f"both functions use {', '.join(names)}, so nothing compares it"
-        return [Runs(problem=(Outcome.FAILED, reason))] * len(inputs)
-    pairs = zip(first.outcomes, second.outcomes[::-1], strict=True)
-    return [compare_runs(*pair) for pair in pairs]
+    return [compare_runs(*pair) for pair in zip(first, second[::-1], strict=True)]
 
 
 def compare_runs(first: tuple[Data, Data], second: tuple[Data, Data]) -> Runs:
@@ -237,29 +248,21 @@ def compare_runs(first: tuple[Data, Data], second: tuple[Data, Data]) -> Runs:
     return Runs(*first, next(iter(problems), None))
 
 
-# Each function of the project that started: the identity of its file, its line, its name, and the
-# name of the file for a person.
-type Used = frozenset[tuple[int, int, int, str, str]]
-
-
-@dataclass(frozen=True, slots=True)
-class Ran:
-    """What both functions did, one time for each input."""
-
-    outcomes: list[tuple[Data, Data]]  # of the model and the code
-    used: tuple[Used, Used]
-
-
 def run_both(
     tree: Tree,
     case: Case,
     identity: Identity,
     inputs: Sequence[tuple[Argument, ...]],
     seconds: Callable[[], int],
+    calls: Calls | None = None,
     *,
     first: tuple[str, ...] = (),
     show: bool = False,
-) -> Ran:
+) -> list[tuple[Data, Data]]:
+    """Return what the model and the code did for each input.
+
+    With `calls`, both must also be independent of each other.
+    """
     functions = {"the model": (case.model, case.code), "the code": (case.code, case.model)}
     outcomes, used = [], []
     for name, (function, other) in functions.items():
@@ -271,8 +274,9 @@ def run_both(
             raise TrialError(f"{name}: {error}") from error
         outcomes.append(answer.outcomes)
         used.append(answer.used)
-    model, code = used
-    return Ran([*zip(*outcomes, strict=True)], (model, code))
+    if calls is not None:
+        calls.add(*used)
+    return [*zip(*outcomes, strict=True)]
 
 
 def judge(
@@ -367,7 +371,7 @@ def save_differences(
 @dataclass(frozen=True, slots=True)
 class Answer:
     outcomes: list[Data]  # in the order of the inputs
-    used: Used
+    used: dict[str, str]  # each function of the project that started, and a text for a person
 
 
 def run_trial(trial: Trial, *, show: bool) -> Answer:
@@ -416,5 +420,5 @@ def read_trial(content: dict[str, Any], number: int) -> Answer:
     outcomes, used = content["outcomes"], content["used"]
     if type(outcomes) is not list or len(outcomes) != number:
         raise TrialError("it does not have exactly one outcome for each input")
-    functions = read_as(tuple[tuple[int, int, int, str, str], ...], used, "used")
-    return Answer([check_outcome(outcome) for outcome in outcomes], frozenset(functions))
+    functions = read_as(dict[str, str], used, "used")
+    return Answer([check_outcome(outcome) for outcome in outcomes], functions)

@@ -13,6 +13,7 @@ import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 from pathlib import Path
 from types import CodeType
 from typing import Any
@@ -28,8 +29,6 @@ from pyfv.witness import Argument, as_call
 from pyfv.worker import Digests, digest_of, finish, reject_copies
 
 LIMIT_ERRORS = (errno.EFBIG, errno.ENOMEM)
-# Python 3.14 calls `__annotate__` when it makes a class.
-PARTS_OF_TYPES = ("__post_init__", "__annotate__")
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,20 +109,22 @@ def is_function(code: CodeType, place: tuple[str, str] | None) -> bool:
     return bool(place and code.co_qualname == place[1] and is_same_file(code.co_filename, place[0]))
 
 
-def functions_in(started: list[CodeType]) -> list[list[Any]]:
-    """Return the file, the line and the name of each function of the project.
+def functions_in(started: list[CodeType]) -> dict[str, str]:
+    """Return the identity of each function of the project, with a text for a person.
 
-    A part of a type does not count, because both sides can use the same type.
+    The identity is the file on the disk and the exact place in it. So a function stays the same
+    with another name of its module, and two functions in one line are different.
     """
     names = {code.co_filename for code in started}
     files = {name: os.stat(name) for name in names if is_own(Path(name))}
-    return [
-        [file.st_dev, file.st_ino, code.co_firstlineno, code.co_qualname, Path(name).name]
-        for code in started
-        if (file := files.get(name := code.co_filename))
-        and code.co_flags & inspect.CO_OPTIMIZED  # not the body of a module or a class
-        and code.co_name not in PARTS_OF_TYPES
-    ]
+    found = {}
+    for code in started:
+        file = files.get(code.co_filename)
+        if file and code.co_flags & inspect.CO_OPTIMIZED:  # not the body of a module or a class
+            place = sha256(repr([*code.co_positions()]).encode()).hexdigest()
+            shown = f"{code.co_qualname} in {Path(code.co_filename).name}"
+            found[f"{file.st_dev}:{file.st_ino}:{place}"] = shown
+    return found
 
 
 def is_same_file(first: str, second: str) -> bool:

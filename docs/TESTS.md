@@ -10,7 +10,7 @@ A generated test does not use the translation to the solvers. So it can check co
 | --- | --- | --- |
 | Result | `PROVED` | `TESTED` |
 | Inputs | All of them | Only the ones that ran |
-| Python | A small part | All of it, if the parameters and the result have a known type |
+| Python | A small part | Almost all of it, with a few [limits](#limits) for the function itself |
 | Runs your functions | No | Yes, so use it only for functions without side effects |
 
 For example, a test does not find an error that exists only for `x == 7777`, if this number is not one of its inputs.
@@ -49,7 +49,8 @@ The plan has these values:
 3. The model and the code run in different processes with the same inputs.
 4. Both run again in new processes, with the inputs in the opposite order. So py-fv often notices a function that depends on an earlier call.
 5. py-fv compares the results with their exact types. `True` and `1` are different.
-6. After a difference, py-fv looks for a simpler input with the same kind of failure, for at most 10 seconds. Then it runs this input again alone, two times in new processes. If the difference does not appear again, py-fv uses the original input.
+6. After a difference, py-fv looks for a simpler input with the same kind of failure, for at most 10 seconds. Then it runs this input again alone, two times in new processes. If the results are not exactly the same again, the function is not stable. Then py-fv keeps the original input.
+7. Each run counts, also during this search. If the model raises an error for a simpler input, the result is `MISMATCH` and `MODEL_ERROR`. If a process stops, the result is `MISMATCH` and `ERROR`. Only the end of the 10 seconds has no meaning.
 
 A case without a difference needs five processes. For the billing example with 1000 inputs, this takes about 1.2 seconds.
 
@@ -63,7 +64,7 @@ A run can have several results, but `TESTED` is always alone. The rules in [GATE
 | `MISMATCH` | The results are different, or the code raises an error. The result contains the exact input. If a function does not always do the same, the replay fact is `unstable`. |
 | `MODEL_ERROR` | The model raises an error, also if the code raises the same one. Or its result does not agree with its own type or with a saved input. A person must look at the model. |
 | `EXHAUSTED` | There were not enough different inputs after `max_attempts`. |
-| `ERROR` | The run is not complete, so nothing is known. For example, the time was over, a process stopped, no input is possible, or a saved input belongs to another version of the model. |
+| `ERROR` | A run is not complete, or it shows nothing. For example, the time was over, a process stopped, no input is possible, both functions use the same function, or a saved input belongs to another version of the model. |
 
 If the proof says `PROVED` and the test says `MISMATCH`, then one of them is wrong. The action is then `investigate`, and never `repair`.
 
@@ -71,6 +72,7 @@ If the proof says `PROVED` and the test says `MISMATCH`, then one of them is wro
 
 - **Types.** The parameters and the result can be only `int`, `bool`, `str` and `Literal`. A dataclass, a list, `None` or `float` gives `ERROR`.
 - **Rules.** A case with `rules` gives `ERROR`, because a test does not check them yet.
-- **Independent functions.** If a function of your project runs in the process of the model and also in the process of the code, the result is `ERROR`. Nothing would compare this function. Shared types and their `__post_init__` are permitted. py-fv does not notice what both sides share during the import, such as a constant. It also does not look at installed packages or at other programs that a function starts.
-- **The same limits as a replay.** Each process has [limits](REPLAY.md#how-it-works) for its memory and its output. A process is not a sandbox. py-fv must find the text of both functions, so a function with a decorator does not run.
+- **The function itself.** The code and the model must be plain functions at the top level of a module. They cannot have decorators, default values, `*args`, `**kwargs` or type parameters, and they cannot be generators. They cannot call a local name, for example a nested function or a function from an `import` in their body. Each line must be able to run, so there can be no line after a `return`. Functions that they call do not have these limits.
+- **Independent functions.** If a function of your project runs for the model and also for the code, the result is `ERROR`. Nothing would compare this function. This rule is for all runs of a case together. It includes the methods of a shared class, such as `__post_init__`. A shared class without its own methods is permitted. py-fv does not notice what both sides share during the import, such as a constant. It also does not look at installed packages or at other programs that a function starts.
+- **The same limits as a replay.** Each process has [limits](REPLAY.md#how-it-works) for its memory and its output. A process is not a sandbox.
 - **Side effects.** Each function runs at least two times for each input. Nothing stops it from writing a file or using the network.

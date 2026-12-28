@@ -70,7 +70,7 @@ def read_type(node: ast.expr, module: Module) -> Any:
             if found is tuple and len(parts) == 2 and texts[-1:] == [...]:
                 return GenericAlias(tuple, (read_type(parts[0], module), ...))
             is_text = len(texts) == len(parts) and all(type(text) is str for text in texts)
-            if found is Literal and is_text:
+            if found is Literal and is_text and texts:  # `Literal[()]` has no value at all
                 return Literal[*texts]
             if found is Annotated and len(parts) > 1:
                 limits = [read_limit(p, module) for p in parts[1:]]
