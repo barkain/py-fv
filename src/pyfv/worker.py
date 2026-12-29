@@ -6,7 +6,6 @@ verdict never imports the project. It starts a new process for each version, alw
 state, and it accepts only a complete answer. The answer contains the goals as text.
 """
 
-import ast
 import hashlib
 import json
 import os
@@ -33,6 +32,7 @@ from pyfv.config import (
     read_cases,
     read_systems,
 )
+from pyfv.dependencies import imported_with, is_from_library, uses_outside
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.limits import limit_resources, run_limited
@@ -45,10 +45,9 @@ from pyfv.snapshot import (
     fingerprint,
     installed_copies,
     installed_file,
-    is_library,
     take,
 )
-from pyfv.source import Module, function_node, imports, load, package_of
+from pyfv.source import Module, function_node, load, package_of
 from pyfv.strict_json import decode, encode, read_as
 from pyfv.tla import Operators, operators_of
 from pyfv.translate import fresh, rules_of
@@ -70,14 +69,12 @@ class Specification:
     code: str | None = None  # the file of the production function
     files_of_code: Snapshot = field(default_factory=dict)  # also its types and helpers
     installed: tuple[str, ...] = ()  # models and rules that are not files of the repository
-    # A text about each file that a model without a proof reads, and that is not in `files`. Only
-    # its complete run knows them. Until then, this is None.
-    unknown: tuple[str, ...] | None = ()
+    outside: tuple[str, ...] = ()  # what a model without a proof uses, and what is not in `files`
 
 
 type Described = dict[str, Specification]
 
-LONGEST_IMPORT = 60  # seconds, for all modules of a project with generated tests
+LONGEST_IMPORT = 300  # seconds, for all modules of a project together
 type Digests = dict[str, tuple[str, str]]  # module -> its file and the hash of its text
 type Places = dict[str, tuple[str, str]]  # reference -> the file and the name of the function
 
@@ -159,7 +156,7 @@ def run(
                     stdout=streams,
                     stderr=streams,
                 ) as process:
-                    status = wait_for(process, seconds_for_import(tree), imported_file(request))
+                    status = wait_for(process, imported_file(request))
             text = output.read_text(errors="replace")
         # Each one alone is not enough. The program can stop with `os._exit(0)` before the answer,
         # and it can fail after the answer.
@@ -182,35 +179,22 @@ def run(
     return found
 
 
-def seconds_for_import(tree: Tree) -> int | None:
-    """Return the time for the import, if one of the two versions has a case with generated tests.
-
-    This process imports all modules together, and the time of one case can be very short.
-    """
-    plans = list[int]()
-    for version in filter(None, (tree, tree.new)):
-        with suppress(ProgramError):  # another part of the check reports it
-            cases = read_cases(version.project).values()
-            plans += [case.testing.seconds for case in cases if case.testing]
-    return max(LONGEST_IMPORT, *plans) if plans else None
-
-
 def imported_file(request: Path) -> Path:
     """Return the file that shows the end of the import."""
     return request.with_name("imported")
 
 
-def wait_for(process: subprocess.Popen[bytes], limit: int | None, imported: Path) -> int:
+def wait_for(process: subprocess.Popen[bytes], imported: Path) -> int:
     """Return the exit code. The limit is only for the import, because a proof can need more time.
 
     The process cannot measure its own time, because the project can change each timer in it.
     """
     try:
-        return process.wait(limit)
+        return process.wait(LONGEST_IMPORT)
     except subprocess.TimeoutExpired:
         if imported.exists():
             return process.wait()
-        reason = f"the import of the project needs more than {limit} seconds"
+        reason = f"the import of the project needs more than {LONGEST_IMPORT} seconds"
         raise ProgramError(reason) from None
     finally:
         process.kill()
@@ -331,30 +315,6 @@ def identity_for_tests(case: Case) -> Identity:
         return Identity(problem=f"py-fv cannot read {case.model}: {reason_for(error)}")
 
 
-def imported_with(reference: str) -> set[str]:
-    """Return the module of a function, and all loaded modules that it imports.
-
-    An `import` in a function counts too. Python also runs each package of a module. This cannot
-    find each dynamic import, so a generated test also looks at the files that it opens.
-    """
-    found, left = set[str](), [reference.partition(":")[0]]
-    while left:
-        name = left.pop()
-        if name in found or name not in sys.modules:
-            continue
-        found.add(name)
-        left.append(name.rpartition(".")[0])
-        if not is_from_library(name):
-            module = Module(name)
-            left += imports(ast.walk(module.source.tree), package_of(module))
-    return found
-
-
-def is_from_library(module: str) -> bool:
-    path = Module(module).path
-    return path is None or is_library(str(path))
-
-
 def result_fields(reference: str) -> tuple[tuple[str, ...], ...] | None:
     with suppress(Untranslatable, RecursionError), one_proof():
         return tuple(fields_of(function_types(load(reference))["return"]))
@@ -437,6 +397,7 @@ def description_of(
     tree: Tree, references: list[str], code: str | None, *, is_only_tested: bool
 ) -> Specification:
     problem, modules, modules_of_code = None, set[str](), set[str]()
+    used_outside: tuple[str, ...] = ()
     try:
         with one_proof() as proof:
             modules = proof.modules
@@ -446,20 +407,21 @@ def description_of(
         problem = str(error)
     if is_only_tested and problem is None:
         modules = set().union(*map(imported_with, references))
+        used_outside = uses_outside(tree, modules)
     if code and not is_only_tested:  # its problem is a part of the verdict
         with suppress(Untranslatable), one_proof() as proof:
             modules_of_code = proof.modules
             problem_of(code)
     file = file_of(tree, module_of(code)) if code else None
     places = {reference: file_of(tree, module_of(reference)) for reference in references}
-    outside = {name: file for name, file in places.items() if not file or file.is_installed}
+    installed = {name: file for name, file in places.items() if not file or file.is_installed}
     return Specification(
         take(tree, modules),
         problem=problem,
         code=file.path if file else None,
         files_of_code=files_of_code(tree, modules_of_code),
-        installed=tuple(f"{name} in {file and file.path}" for name, file in outside.items()),
-        unknown=None if is_only_tested else (),
+        installed=tuple(f"{name} in {file and file.path}" for name, file in installed.items()),
+        outside=used_outside,
     )
 
 

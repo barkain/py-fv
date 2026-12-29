@@ -15,10 +15,9 @@ import os
 import re
 import sys
 import sysconfig
-import tempfile
 import tomllib
-from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Iterable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib import metadata
@@ -116,26 +115,6 @@ class Tree:
         if os.path.isabs(path) and (place := self.twin(Path(path))):
             return text.removesuffix(path) + str(place)
         return PATH.sub(lambda found: str(self.twin(Path(found[0])) or found[0]), text)
-
-
-@contextmanager
-def with_same_place(copy: Tree) -> Iterator[Tree]:
-    """Give a copy the same path from the current folder, if this folder is not in the repository.
-
-    A program can open `project/file` from a folder outside. In a copy, this must be the old file.
-    """
-    new = copy.new
-    if new is None or copy.folder != new.folder:
-        yield copy
-        return
-    root, folder = new.root.resolve(), new.folder.resolve()
-    common = os.path.commonpath([root, folder])
-    with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
-        top = Path(directory).resolve()
-        (place := top / folder.relative_to(common)).mkdir(parents=True, exist_ok=True)
-        (link := top / root.relative_to(common)).parent.mkdir(parents=True, exist_ok=True)
-        link.symlink_to(copy.root, target_is_directory=True)
-        yield replace(copy, folder=place)
 
 
 def path_in(root: Path, path: Path) -> Path | None:
@@ -266,8 +245,7 @@ def file_of(tree: Tree, name: str) -> File | None:
         digest = fingerprint(path.read_bytes(), is_python=False)
         return File(str(path), digest, package, is_installed=True)
     is_own = path.is_relative_to(tree.root)
-    is_python = path.suffix == ".py"
-    digest = fingerprint(path.read_bytes(), is_python=is_python) if is_own else MISSING
+    digest = fingerprint(path.read_bytes(), is_python=True) if is_own else MISSING
     return File(shown(tree, path), digest, package)
 
 
@@ -324,11 +302,18 @@ def is_installed(path: Path, folders: Path) -> bool:
     return is_package or any(path.is_relative_to(folder) for folder in STANDARD)
 
 
-def is_library(file: str) -> bool:
-    """Return True for a file from Python, py-fv or an installed package."""
-    if file.startswith(FROZEN):
+def is_library(file: str, tree: Tree | None = None) -> bool:
+    """Return True for a file from Python, py-fv or an installed package.
+
+    With a tree, a file in git is never a library. A link can give it the path of a package.
+    """
+    if file.startswith(FROZEN) or is_trusted(file):
         return True
-    return is_trusted(file) or is_installed(Path(file).resolve(), Path(file))
+    real = Path(file).resolve()
+    is_inside = tree and real.is_relative_to(tree.root)
+    if tree and is_inside and real.relative_to(tree.root).as_posix() in tree.tracked:
+        return False
+    return is_installed(real, Path(file))
 
 
 @cache

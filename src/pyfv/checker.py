@@ -10,11 +10,11 @@ import os
 import signal
 import sys
 from collections.abc import Callable
-from dataclasses import replace
+from contextlib import suppress
 from pathlib import Path
 from subprocess import SubprocessError
 
-from pyfv.base import BaseError, ModelChanges, Rerun, compare_with_base, in_repository
+from pyfv.base import BaseError, compare_with_base, in_repository
 from pyfv.config import PROVE, TEST, Case, ProgramError, System, read_cases, read_systems
 from pyfv.evaluation import EvaluationError
 from pyfv.git import GitError
@@ -35,9 +35,9 @@ from pyfv.reporting import (
     printable,
 )
 from pyfv.snapshot import Tree
-from pyfv.testing import NOT_TESTED, GeneratedRun, changes_of_model, reads, run_tests
+from pyfv.testing import NOT_TESTED, run_tests
 from pyfv.tla import Operators, ToolsError, check_system
-from pyfv.worker import Answer, Described, Identity, run
+from pyfv.worker import Answer, Identity, run
 
 EXIT_CODES = (
     "Exit codes: 0 = each required proof and test succeeds, 1 = one of them fails, 2 = the check "
@@ -80,9 +80,7 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
         try:
             if isinstance(answer.described, str):
                 raise BaseError(answer.described)
-            tested = {s.name: s.tested for s in found.subjects if s.tested}
-            described = with_opened_files(tree, answer.described, tested)
-            commit, items = compare_with_base(tree, options.base, described, rerun_with(tested))
+            commit, items = compare_with_base(tree, options.base, answer.described)
         except (BaseError, GitError, ProgramError, RuntimeError) as error:
             message = f"Cannot compare with {options.base}: {error}"
             raise Stop(Issue("base_unavailable", message)) from error
@@ -224,40 +222,21 @@ def test_one_case(subject: Subject, case: Case, tree: Tree, identity: Identity) 
         reason = "the generated tests need Linux or macOS"
         return [Issue("tool_error", f"Cannot test {name}: {reason}", (subject,))]
     try:
-        subject.tested = run_tests(tree, case, case.testing, files=identity.files)
+        tested = run_tests(with_files_in_git(tree), case, case.testing, files=identity.files)
+        subject.tested = tested
     except OSError as error:
         return [Issue("tool_error", f"Cannot test {name}: {error}", (subject,))]
-    if subject.tested.summary == NOT_TESTED:
+    if tested.summary == NOT_TESTED:
         message = f"The generated tests of {name} are not complete"
         return [Issue("not_tested", message, (subject,))]
     return []
 
 
-def rerun_with(tested: dict[str, GeneratedRun]) -> Rerun:
-    """Return the function that runs the model of the base version with the inputs of this run."""
-
-    def rerun(name: str, old: Case, base: Tree, known: set[str]) -> ModelChanges:
-        model = tested[name].model
-        assert model is not None
-        return changes_of_model(base, old, model, tested[name].plan.seconds, known)
-
-    return rerun
-
-
-def with_opened_files(
-    tree: Tree, described: Described, tested: dict[str, GeneratedRun]
-) -> Described:
-    """Add the files that the comparison does not contain, for each model without a proof.
-
-    For a proof, py-fv reads the complete model. So nobody needs to know what it opens.
-    """
-    found = dict(described)
-    for name, run_of_case in tested.items():
-        own, model = described[f"case {name}"], run_of_case.model
-        if own.unknown is None and model is not None:
-            known = {file.path for file in own.files.values()}
-            found[f"case {name}"] = replace(own, unknown=reads(tree, model.opened, known))
-    return found
+def with_files_in_git(tree: Tree) -> Tree:
+    """Let the test find a file of the project that has the path of an installed package."""
+    with suppress(GitError, OSError):  # a test does not need a repository
+        return tree if tree.tracked else in_repository(tree)
+    return tree
 
 
 def check_one_system(

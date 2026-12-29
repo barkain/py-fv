@@ -7,34 +7,20 @@ results.
 
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from math import ceil
-from pathlib import Path
 
-from pyfv.base import ModelChanges
 from pyfv.config import Case
 from pyfv.domain import Domain, Question
 from pyfv.generator import GeneratorError, Plan, Row, Sample, generate, smaller, weight
 from pyfv.inputs import Input
 from pyfv.limits import SECONDS
 from pyfv.outcome import RAISED, RETURNED, Data, is_comparable, is_different, shown
-from pyfv.replay import (
-    CODE,
-    MODEL,
-    Answer,
-    Outcome,
-    TimeOver,
-    TrialError,
-    ask,
-    run_both,
-    run_trial,
-    run_twice,
-)
-from pyfv.snapshot import Tree, with_same_place
-from pyfv.snapshot import shown as shown_path
+from pyfv.replay import CODE, MODEL, Answer, Outcome, TimeOver, TrialError, ask, run_both, run_twice
+from pyfv.snapshot import Tree
 from pyfv.strict_json import read_as
-from pyfv.trial import UNKNOWN, Trial, merged
+from pyfv.trial import UNKNOWN
 from pyfv.witness import (
     MOST_DIGITS,
     TOO_BIG,
@@ -67,20 +53,6 @@ class Finding:
     is_unstable: bool = False  # a function did not always do the same
 
 
-OTHER_WAY = (
-    "The model reads files without a normal `import` at the top of a module, "
-    "so nothing compares them:"
-)
-
-
-@dataclass(frozen=True, slots=True)
-class ModelRun:
-    """What the model did for each input that ran, also for a simpler input after a failure."""
-
-    outcomes: Mapping[Row, Data]
-    opened: Mapping[str, bool]  # each path in the repository, and False if only an import read it
-
-
 @dataclass(frozen=True, slots=True)
 class GeneratedRun:
     plan: Plan
@@ -88,7 +60,6 @@ class GeneratedRun:
     sample: Sample | None = None  # None if the functions did not run with all inputs
     regressions: int = 0  # the saved inputs that ran
     replay: str = "none"  # the fact for `gate`
-    model: ModelRun | None = None  # None if the functions did not run with all inputs
 
     @property
     def outcomes(self) -> tuple[str, ...]:
@@ -131,7 +102,6 @@ class Subject:
     )
     used: dict[str, dict[str, str]] = field(default_factory=lambda: {MODEL: {}, CODE: {}})
     failures: list[Finding] = field(default_factory=list)  # runs without an answer
-    opened: dict[str, bool] = field(default_factory=dict)  # by the model
 
     @property
     def identity(self) -> Identity:
@@ -139,8 +109,6 @@ class Subject:
 
     def add(self, name: str, rows: Sequence[Row], answer: Answer) -> None:
         self.used[name] |= answer.used
-        if name == MODEL:
-            self.opened = merged(self.opened, answer.opened)
         for row, outcome in zip(rows, answer.outcomes, strict=True):
             known = self.outcomes[name].setdefault(row, [])
             if outcome not in known:
@@ -249,9 +217,7 @@ def run_tests(
     if len(sample.rows) < plan.samples and not sample.has_all:
         reason = f"only {len(sample.rows)} of {plan.samples} different inputs after max_attempts"
         found.append(Finding(EXHAUSTED, reason))
-    outcomes = {row: outcomes[0] for row, outcomes in subject.outcomes[MODEL].items()}
-    model = ModelRun(outcomes, subject.opened)
-    return GeneratedRun(plan, first_of_each(found), sample, len(saved), fact, model)
+    return GeneratedRun(plan, first_of_each(found), sample, len(saved), fact)
 
 
 def first_of_each(findings: Sequence[Finding]) -> tuple[Finding, ...]:
@@ -282,10 +248,10 @@ def is_over(left: Callable[[], int]) -> bool:
     return False
 
 
-def read_domain(tree: Tree, case: Case, seconds: int, *, show: bool = True) -> Domain:
+def read_domain(tree: Tree, case: Case, seconds: int) -> Domain:
     if case.rules is not None:  # a test without them would look like a check of the rules
         raise RunError("the generated tests cannot check the rules of a case yet")
-    content = ask(Question(uuid.uuid4().hex, tree, case, seconds), show=show)
+    content = ask(Question(uuid.uuid4().hex, tree, case, seconds), show=True)
     try:
         found: Domain = read_as(Domain, content.get("domain"))
     except ValueError as error:
@@ -325,52 +291,6 @@ def value_of(data: Data) -> Exact | None:
     if len(value.removeprefix("-")) > MOST_DIGITS:  # Python cannot always read such a number
         return -TOO_BIG if value.startswith("-") else TOO_BIG  # and each limit is nearer to zero
     return int(value)
-
-
-# --- The model of the base version -----------------------------------------------------------
-
-
-def changes_of_model(
-    base: Tree, old: Case, run: ModelRun, seconds: int, known: set[str]
-) -> ModelChanges:
-    """Run the old model in the same way as the new one, with all inputs that ran.
-
-    The text of both is equal. This finds a change that has no other sign, for example the size of a
-    file. `known` are the files that the comparison of the text contains.
-    """
-    rows, opened, former = [*run.outcomes], dict[str, bool](), dict[Row, Data]()
-    modules = tuple(reference.partition(":")[0] for reference in old.functions.references)
-    try:
-        with with_same_place(base) as tree:
-            left = clock(seconds)
-            domain = read_domain(tree, old.functions, left(), show=False)
-            other = domain.functions.get(old.code)
-            for given, first in ((rows, ()), (rows[::-1], modules)):  # as in `run_twice`
-                request = uuid.uuid4().hex, tree, old.model, tuple(given), domain.files, left()
-                answer = run_trial(Trial(*request, first=first, other=other), show=False)
-                opened = merged(opened, answer.opened)
-                results = zip(given, answer.outcomes, strict=True)
-                former |= {r: found for r, found in results if is_different(run.outcomes[r], found)}
-    except (RunError, TrialError, OSError) as error:
-        reason = f"The model of the base version does not run with the same inputs: {error}"
-        return ModelChanges(unknown=(reason,))
-    if former:
-        row = next(row for row in rows if row in former)
-        values = ", ".join(f"{argument.name}={argument.value!r}" for argument in row)
-        change = f"the old model {shown(former[row])}, and it now {shown(run.outcomes[row])}"
-        return ModelChanges((f"For {values}, {change}",))
-    return ModelChanges(unknown=reads(base, opened, known))
-
-
-def reads(tree: Tree, opened: Mapping[str, bool], known: set[str]) -> tuple[str, ...]:
-    """Return the files that the comparison of the text does not contain, with a text for a person.
-
-    Nothing compares their content. A file can be a link, a pipe or a folder, and a path can lead to
-    another place in each version. So a person must look at them.
-    """
-    names = {shown_path(tree, Path(path)): is_data for path, is_data in opened.items()}
-    others = sorted(name for name, is_data in names.items() if is_data or name not in known)
-    return (OTHER_WAY, *others) if others else ()
 
 
 # --- After a failure -------------------------------------------------------------------------

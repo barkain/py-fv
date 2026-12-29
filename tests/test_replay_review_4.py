@@ -362,7 +362,7 @@ def test_an_answer_becomes_exactly_its_objects(answer: tuple[Path, Json]) -> Non
     """Change each part alone. The reader rejects the answer, or it loses nothing."""
     file = {"path": "a.py", "digest": "0", "package": "", "is_installed": False}
     described: Json = {"files": {"a": file}, "problem": None, "code": None}
-    described |= {"files_of_code": {}, "installed": ["a"], "unknown": None}
+    described |= {"files_of_code": {}, "installed": ["a"], "outside": ["a"]}
     genuine = answer[1] | {"described": {"case f": described}}
     assert decode(encode(asdict(read_as(Answer, genuine)))) == genuine
     results = []

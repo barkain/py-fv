@@ -12,7 +12,6 @@ imports neither of them.
 import os
 import shutil
 import tempfile
-from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
@@ -104,19 +103,6 @@ class Comparison:
         return lines
 
 
-@dataclass(frozen=True, slots=True)
-class ModelChanges:
-    """What a run of the old and the new model shows. It is only for a model without a proof."""
-
-    changes: tuple[str, ...] = ()
-    unknown: tuple[str, ...] = ()  # the reasons why the comparison is not complete
-
-
-# Runs the model of the base version. It gets the name and the old registration of the case, the
-# base version, and the files that py-fv compared.
-type Rerun = Callable[[str, Case, Tree, set[str]], ModelChanges]
-
-
 class BaseError(Exception):
     """The base version cannot be read."""
 
@@ -130,9 +116,7 @@ def in_repository(tree: Tree) -> Tree:
     return replace(tree, root=root, tracked=files(root, "ls-files"))
 
 
-def compare_with_base(
-    tree: Tree, ref: str, after: Described, rerun: Rerun
-) -> tuple[str, list[Comparison]]:
+def compare_with_base(tree: Tree, ref: str, after: Described) -> tuple[str, list[Comparison]]:
     """Return the base commit, and one comparison for each case in either version.
 
     `after` describes the checked version. The worker did this after the proofs.
@@ -155,9 +139,7 @@ def compare_with_base(
         except ProgramError as error:  # a pull request must be able to correct this
             before = str(error)
         comparisons = [
-            compare_case(
-                name, old[0].get(name), case, before, after[f"case {name}"], base, tree, rerun
-            )
+            compare_case(name, old[0].get(name), case, before, after[f"case {name}"], base, tree)
             for name, case in new[0].items()
         ]
         comparisons += [
@@ -296,29 +278,16 @@ def compare_case(
     after: Specification,
     base: Tree,
     tree: Tree,
-    rerun: Rerun,
 ) -> Comparison:
     """Compare the model, and also what the case requires. A person must always see both."""
     found = compare_model(name, old, new, before, after, base, tree)
-    summary, unknown = found.summary, unknown_files(after)
-    changes = tuple(changed_requirement(old, new)) if old else ()
-    # The old model runs only if its text is equal, so nobody can start other code with this.
-    if old and PROVE not in new.require and summary is Summary.MODEL_UNCHANGED and not unknown:
-        seen = rerun(name, old, base, {file.path for file in after.files.values()})
-        unknown, changes = seen.unknown, (*seen.changes, *changes)
-    if unknown and summary is not Summary.MODEL_DEPENDS_ON_THE_CODE:
+    changes = changed_requirement(old, new) if old else []
+    summary = found.summary
+    if after.outside and summary is not Summary.MODEL_DEPENDS_ON_THE_CODE:
         summary = Summary.MODEL_NOT_COMPARED
     elif changes and summary is Summary.MODEL_UNCHANGED:
         summary = Summary.MODEL_CHANGED
-    return replace(found, summary=summary, details=(*found.details, *unknown, *changes))
-
-
-def unknown_files(after: Specification) -> tuple[str, ...]:
-    """Describe the files of a model without a proof that the comparison does not contain."""
-    if after.unknown is None:
-        text = "The generated tests did not run, so py-fv does not know which files the model "
-        return (text + "opens. Compare it without `--only`.",)
-    return after.unknown
+    return replace(found, summary=summary, details=(*found.details, *after.outside, *changes))
 
 
 def compare_model(
@@ -331,7 +300,7 @@ def compare_model(
     tree: Tree,
 ) -> Comparison:
     # Compare the paths too, because one file can have two module names.
-    if after.code in {file.path for file in after.files.values()} | {*(after.unknown or ())}:
+    if after.code in {file.path for file in after.files.values()}:
         details = (f"the model uses {after.code}, so the model is not independent",)
         return Comparison(name, Summary.MODEL_DEPENDS_ON_THE_CODE, details)
     readable(after)

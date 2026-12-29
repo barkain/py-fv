@@ -184,11 +184,9 @@
       {
         "kind": "case",
         "name": "coupon",
-        "summary": "MODEL NOT COMPARED",
-        "needs_approval": true,
-        "details": [
-          "The generated tests did not run, so py-fv does not know which files the model opens. Compare it without `--only`."
-        ],
+        "summary": "MODEL UNCHANGED",
+        "needs_approval": false,
+        "details": [],
         "omitted_details": 0,
         "old_model": null
       },

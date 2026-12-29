@@ -358,9 +358,6 @@ def save_differences(
 class Answer:
     outcomes: list[Data]  # in the order of the inputs
     used: dict[str, str]  # each function of the project that started, and a text for a person
-    # Each path in the repository that the process opened, and False if only an import read it. If
-    # the process also imported other modules, this has only the files that the calls opened.
-    opened: dict[str, bool] = field(default_factory=dict)
 
 
 def run_trial(trial: Trial, *, show: bool) -> Answer:
@@ -378,8 +375,7 @@ def ask(asked: Trial | Question, *, show: bool, longest: int = LONGEST_ANSWER) -
         request.write_bytes(pickle.dumps(asked))
         command = command_for(asked.tree, "trial", str(request), str(answer))
         folder, seconds = asked.tree.folder, asked.seconds
-        variables = asked.tree.environment(environment())
-        status, text = run_limited(command, folder, variables, seconds, show=show)
+        status, text = run_limited(command, folder, environment(), seconds, show=show)
         if status is None:
             raise TimeOver(f"no answer after {seconds} seconds")
         if status != 0 or not answer.exists():
@@ -405,11 +401,10 @@ def read_answer(file: Path, number: str, longest: int = LONGEST_ANSWER) -> dict[
 
 
 def read_trial(content: dict[str, Any], number: int) -> Answer:
-    if content.keys() != {"outcomes", "used", "opened"}:
+    if content.keys() != {"outcomes", "used"}:
         raise TrialError("its answer is not complete")
     outcomes, used = content["outcomes"], content["used"]
     if type(outcomes) is not list or len(outcomes) != number:
         raise TrialError("it does not have exactly one outcome for each input")
     functions = read_as(dict[str, str], used, "used")
-    opened = read_as(dict[str, bool], content["opened"], "opened")
-    return Answer([check_outcome(outcome) for outcome in outcomes], functions, opened)
+    return Answer([check_outcome(outcome) for outcome in outcomes], functions)
