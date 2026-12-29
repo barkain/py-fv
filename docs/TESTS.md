@@ -20,7 +20,7 @@ samples = 5000
 | `["test"]` | The case needs generated tests. py-fv does not translate the functions. |
 | `["prove", "test"]` | The case needs both. Each method has its own result, and one never replaces the other one. |
 
-> **Warning:** `require = ["test"]` permits `pyfv` to run the code and the model of this case. So use it only for functions without side effects.
+> **Warning:** `require = ["test"]` permits `pyfv` to run the code and the model of this case. So use it only for functions without side effects. With `--base`, py-fv also runs the model of the base version, but only if its text is equal to the present one.
 
 A generated test does not use the translation to the solvers. So it can check code that the proof does not support, for example `text.strip(" ")`. But it is never a proof:
 
@@ -91,15 +91,15 @@ If the proof says `PROVED` and the test says `MISMATCH`, then one of them is wro
 The option [`--base`](CI.md#what-py-fv-compares) compares the registration and the model with the base version:
 
 - **The registration.** Each change of `require` or of the plan needs an approval. The message also says what the new version does not require any more.
-- **The model.** A proof reads the text of the model, but a test cannot know which part of a file is important. So py-fv compares each file of the repository that the import of the model loads. This includes the `__init__.py` of each package, and an `import` in a function.
-- **The files that the model opens.** During the test, py-fv notes each file of the repository that the process of the model opens. For example, this can be a data file, a SQLite file, or a module from `importlib.import_module` with a text. The model of the base version also runs. If one version opens another file, or finds another content or no file, the message is `MODEL CHANGED`.
-- **The results of the model.** The model of the base version runs with the same inputs. If one result is different, the message is `MODEL CHANGED`, with an example. So py-fv does not need to know the reason. For example, the reason can be the size of a file or the content of a folder.
+- **The model.** A proof reads the text of the model, but a test cannot know which part of a file is important. So py-fv compares each file of the repository that the import of the model loads. This includes the `__init__.py` of each package.
+- **Other files.** During the test, py-fv notes each path in the repository that the model opens, also without success. If the model does this without a normal `import` at the top of a module, the message is `MODEL NOT COMPARED`. For example, this happens for a data file, a SQLite file, a missing file, `importlib.import_module` with a text, or an `import` in a function that loads a new module. py-fv does not compare the content of such a file, so a person must always look at it. Put the data into a Python file, and import it at the top of the module.
+- **The results of the model.** If nothing else is different, py-fv runs the model of the base version in the same way, with all inputs that ran. If one result is different, the message is `MODEL CHANGED`, with an example. So py-fv also finds a change that has no other sign, such as the size of a file or the content of a folder.
 
-The message is `MODEL NOT COMPARED` in these cases:
+The message is also `MODEL NOT COMPARED` in these cases:
 
-- The model opens a file that is not in git. Nobody can see a change of this file in a pull request.
-- The model of the base version does not run with the same inputs. It has the same limit of time as the case. If the text of the model is different too, the message stays `MODEL CHANGED`, and it contains the reason.
+- The model of the base version does not run. It has the same limit of time as the case.
 - `--only` leaves the case out. Then its tests do not run, and nobody knows which files the model opens. Compare without `--only`.
+- The model gives a warning during the test. Python then opens the source file to show the line.
 
 If the model opens the file of the code, or if it imports a package whose `__init__.py` imports the code, the message is `MODEL DEPENDS ON THE CODE`. The types of a test are simple, so the model often needs no import from the package of the code.
 
@@ -117,6 +117,6 @@ py-fv does not run the new code with the old model for a case without a proof.
   - The code and the model run `exec` with the code object of an imported module.
 - **The same limits as a replay.** Each process has [limits](REPLAY.md#how-it-works) for its memory and its output. A process is not a sandbox.
 - **Saved inputs.** The command does not run [saved inputs](REPLAY.md#saved-inputs) as a part of the tests yet, and `--save` does not save the input of a failed test. But the same plan gives the same inputs again.
-- **A change without a sign.** The comparison sees only the inputs that ran. It does not notice a change if both of these conditions are true. First, no result of these inputs changes. Second, the model does not open a file for them, or it uses the file in another way: for example, it reads only the size of the file, it opens the file from an open folder (`dir_fd`), or a library in C or another process reads the content.
-- **The environment.** The comparison with the base version does not contain environment variables and installed packages. [CI.md](CI.md#shared-code-in-a-monorepo) lists the files that need a review.
+- **A change without a sign.** py-fv does not notice a change if both of these conditions are true. First, no result changes for the inputs that ran. Second, the model does not open the file for these inputs. For example, it reads only the size of the file, or a library in C or another process reads the content.
+- **The environment.** The comparison with the base version does not contain environment variables, installed packages and files outside the repository. [CI.md](CI.md#shared-code-in-a-monorepo) lists the files that need a review.
 - **Side effects.** Each function runs at least two times for each input. Nothing stops it from writing a file or using the network.

@@ -21,10 +21,17 @@ from urllib.parse import unquote, urlsplit
 
 from pyfv.config import ProgramError, import_modules
 from pyfv.domain import Question, domain_of
-from pyfv.isolation import GENERATED, Untranslatable, all_code, find_generated, one_proof
+from pyfv.isolation import (
+    GENERATED,
+    Untranslatable,
+    all_code,
+    find_generated,
+    is_trusted,
+    one_proof,
+)
 from pyfv.limits import limit_resources
 from pyfv.outcome import Data, raised, returned
-from pyfv.snapshot import Tree, enter, is_library
+from pyfv.snapshot import Tree, enter, is_in_git, is_library
 from pyfv.source import Module, class_node, function_node, load, read
 from pyfv.witness import Argument, as_call
 from pyfv.worker import Digests, digest_of, finish, reject_copies
@@ -87,17 +94,16 @@ def run(trial: Trial, begin: int) -> dict[str, Any]:
     with watch() as at_import:
         if not trial.first:  # this import must not use the other function
             import_modules(trial.tree.project, [trial.function.partition(":")[0]])
-    opened = dict(files)
+    # With other modules in this process, nobody knows which import needs a file.
+    at_start = {} if trial.first else dict(files)
     with watch() as at_call:
         function, names = checked_function(trial), names_before(trial)
         files.clear()  # py-fv itself reads files for this check
         outcomes = outcomes_of(trial, function, names)
-        opened |= {path: is_data or opened.get(path, False) for path, is_data in files.items()}
     if any(is_function(code, trial.other) for code in (*at_import, *at_call)):
         raise Untranslatable("it uses the other function of the case, so this shows nothing")
-    # With other modules in this process, nobody knows which function needs a file.
-    own = {} if trial.first else files_in(trial.tree, opened)
-    return {"outcomes": outcomes, "used": used_code(at_call, units, begin), "opened": own}
+    opened = files_in(trial.tree, merged(at_start, files))
+    return {"outcomes": outcomes, "used": used_code(at_call, units, begin), "opened": opened}
 
 
 @contextmanager
@@ -154,7 +160,7 @@ def note_units() -> list[tuple[CodeType, str]]:
 def note_files() -> dict[str, bool]:
     """Return a dictionary that gets each path that this process opens, also without success.
 
-    The value is False if only a normal import reads the file. Then comments have no meaning.
+    The value is False if only an import reads the file.
     """
     opened = dict[str, bool]()
 
@@ -169,22 +175,34 @@ def note_files() -> dict[str, bool]:
                 name = unquote(urlsplit(name).path)
             # Keep `..`, because the folder before it can be a link.
             path = os.path.join(os.getcwd(), name)
-            opened[path] = opened.get(path, False) or not is_import
+            opened[path] = not is_import or opened.get(path, False)
 
     sys.addaudithook(note)
     return opened
 
 
+def merged(first: Mapping[str, bool], second: Mapping[str, bool]) -> dict[str, bool]:
+    """Return the files of both runs. One use that is not an import is enough."""
+    return {path: first.get(path, False) or second.get(path, False) for path in {**first, **second}}
+
+
 def files_in(tree: Tree, opened: Mapping[str, bool]) -> dict[str, bool]:
-    """Return the paths in the repository. A virtual environment can be in the same folder."""
+    """Return each path that goes through the repository, also through a link in it.
+
+    A virtual environment can be in the same folder. But a file in git is never a part of it.
+    """
     root, found = tree.root.resolve(), dict[str, bool]()
     for name, is_data in opened.items():
-        with suppress(OSError, RuntimeError, ValueError):  # this path cannot exist
-            path = Path(name)
-            real, link = path.resolve(), path.parent.resolve() / path.name
-            for place in (real, link) if is_data else (real,):  # a link can get another target
-                if place.is_relative_to(root) and not is_library(name):
-                    found[str(place)] = is_data or found.get(str(place), False)
+        path = Path(name)
+        for parent in (path, *path.parents):
+            with suppress(OSError, RuntimeError, ValueError):  # this path cannot exist
+                if not (real := parent.resolve()).is_relative_to(root):
+                    continue
+                place = real / path.relative_to(parent)
+                is_own = is_in_git(place.relative_to(root), tree.tracked)
+                if not is_trusted(name) and (is_own or not is_library(name)):
+                    found = merged(found, {str(place): is_data})
+                break
     return found
 
 

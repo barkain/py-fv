@@ -112,9 +112,9 @@ class ModelChanges:
     unknown: tuple[str, ...] = ()  # the reasons why the comparison is not complete
 
 
-# Runs the model of the base version. It gets the name and the old registration of the case, and the
-# base version.
-type Rerun = Callable[[str, Case, Tree], ModelChanges]
+# Runs the model of the base version. It gets the name and the old registration of the case, the
+# base version, and the files that py-fv compared.
+type Rerun = Callable[[str, Case, Tree, set[str]], ModelChanges]
 
 
 class BaseError(Exception):
@@ -300,24 +300,25 @@ def compare_case(
 ) -> Comparison:
     """Compare the model, and also what the case requires. A person must always see both."""
     found = compare_model(name, old, new, before, after, base, tree)
-    if old is None:
-        return found
-    summary, seen = found.summary, ModelChanges()
-    is_compared = summary in (Summary.MODEL_UNCHANGED, Summary.MODEL_CHANGED)
-    if is_compared and PROVE not in new.require and not isinstance(before, str):
-        if after.opened is None:
-            text = "The generated tests did not run, so py-fv does not know which files the model "
-            seen = ModelChanges(unknown=(text + "opens. Compare it without `--only`.",))
-        else:
-            seen = rerun(name, old, base)
-    changes = (*seen.changes, *changed_requirement(old, new))
-    if summary is Summary.MODEL_UNCHANGED:  # else a person already looks at the model
-        if seen.unknown:
-            summary = Summary.MODEL_NOT_COMPARED
-        elif changes:
-            summary = Summary.MODEL_CHANGED
-    details = dict.fromkeys((*found.details, *seen.unknown, *changes))
-    return replace(found, summary=summary, details=tuple(details))
+    summary, unknown = found.summary, unknown_files(after)
+    changes = tuple(changed_requirement(old, new)) if old else ()
+    # The old model runs only if its text is equal, so nobody can start other code with this.
+    if old and PROVE not in new.require and summary is Summary.MODEL_UNCHANGED and not unknown:
+        seen = rerun(name, old, base, {file.path for file in after.files.values()})
+        unknown, changes = seen.unknown, (*seen.changes, *changes)
+    if unknown and summary is not Summary.MODEL_DEPENDS_ON_THE_CODE:
+        summary = Summary.MODEL_NOT_COMPARED
+    elif changes and summary is Summary.MODEL_UNCHANGED:
+        summary = Summary.MODEL_CHANGED
+    return replace(found, summary=summary, details=(*found.details, *unknown, *changes))
+
+
+def unknown_files(after: Specification) -> tuple[str, ...]:
+    """Describe the files of a model without a proof that the comparison does not contain."""
+    if after.unknown is None:
+        text = "The generated tests did not run, so py-fv does not know which files the model "
+        return (text + "opens. Compare it without `--only`.",)
+    return after.unknown
 
 
 def compare_model(
@@ -330,7 +331,7 @@ def compare_model(
     tree: Tree,
 ) -> Comparison:
     # Compare the paths too, because one file can have two module names.
-    if after.code in {file.path for file in after.files.values()} | {*(after.opened or ())}:
+    if after.code in {file.path for file in after.files.values()} | {*(after.unknown or ())}:
         details = (f"the model uses {after.code}, so the model is not independent",)
         return Comparison(name, Summary.MODEL_DEPENDS_ON_THE_CODE, details)
     readable(after)

@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import pickle
-import signal
 import subprocess
 import sys
 import tempfile
@@ -71,9 +70,9 @@ class Specification:
     code: str | None = None  # the file of the production function
     files_of_code: Snapshot = field(default_factory=dict)  # also its types and helpers
     installed: tuple[str, ...] = ()  # models and rules that are not files of the repository
-    # All files that a model without a proof opened. Only its complete run knows them. Until then,
-    # this is None.
-    opened: tuple[str, ...] | None = ()
+    # A text about each file that a model without a proof reads, and that is not in `files`. Only
+    # its complete run knows them. Until then, this is None.
+    unknown: tuple[str, ...] | None = ()
 
 
 type Described = dict[str, Specification]
@@ -138,8 +137,7 @@ def run(
     tree.folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         request, answer, output = (Path(directory, name) for name in ("ask", "answer", "output"))
-        limit = seconds_for_import(tree)
-        request.write_bytes(pickle.dumps((tree, cases, systems, compare, seconds, limit)))
+        request.write_bytes(pickle.dumps((tree, cases, systems, compare, seconds)))
         command = command_for(tree, "worker", str(request), str(answer))
         variables = tree.environment(environment())
         sys.stdout.flush()
@@ -153,20 +151,18 @@ def run(
             # A pipe would stay open if the project starts a program that continues to run.
             with output.open("wb") as file:
                 streams = sys.__stderr__ if show else file  # only py-fv uses the standard output
-                status = subprocess.run(
+                with subprocess.Popen(
                     command,
                     cwd=tree.folder,
                     env=variables,
                     stdin=None if show else subprocess.DEVNULL,
                     stdout=streams,
                     stderr=streams,
-                    check=False,
-                ).returncode
+                ) as process:
+                    status = wait_for(process, seconds_for_import(tree), imported_file(request))
             text = output.read_text(errors="replace")
         # Each one alone is not enough. The program can stop with `os._exit(0)` before the answer,
         # and it can fail after the answer.
-        if limit is not None and status == -signal.SIGALRM:
-            raise ProgramError(f"the import of the project needs more than {limit} seconds")
         if status != 0 or not answer.exists():
             lines = text.splitlines()
             reason = f": {lines[-1]}" if lines else ""
@@ -187,15 +183,37 @@ def run(
 
 
 def seconds_for_import(tree: Tree) -> int | None:
-    """Return the time for the import, also of the base version, if a case needs generated tests.
+    """Return the time for the import, if one of the two versions has a case with generated tests.
 
     This process imports all modules together, and the time of one case can be very short.
     """
-    if os.name != "posix":  # the tests do not run there
-        return None
-    cases = read_cases((tree.new or tree).project).values()
-    plans = [case.testing.seconds for case in cases if case.testing]
+    plans = list[int]()
+    for version in filter(None, (tree, tree.new)):
+        with suppress(ProgramError):  # another part of the check reports it
+            cases = read_cases(version.project).values()
+            plans += [case.testing.seconds for case in cases if case.testing]
     return max(LONGEST_IMPORT, *plans) if plans else None
+
+
+def imported_file(request: Path) -> Path:
+    """Return the file that shows the end of the import."""
+    return request.with_name("imported")
+
+
+def wait_for(process: subprocess.Popen[bytes], limit: int | None, imported: Path) -> int:
+    """Return the exit code. The limit is only for the import, because a proof can need more time.
+
+    The process cannot measure its own time, because the project can change each timer in it.
+    """
+    try:
+        return process.wait(limit)
+    except subprocess.TimeoutExpired:
+        if imported.exists():
+            return process.wait()
+        reason = f"the import of the project needs more than {limit} seconds"
+        raise ProgramError(reason) from None
+    finally:
+        process.kill()
 
 
 def command_for(tree: Tree, module: str, *arguments: str) -> list[str]:
@@ -213,12 +231,12 @@ def command_for(tree: Tree, module: str, *arguments: str) -> list[str]:
 def main(request: str, answer: str) -> None:
     """Do the work for `run`. The answer comes last, so it is always complete."""
     sys.argv[:] = ["pyfv"]
-    tree, cases, systems, compare, seconds, limit = pickle.loads(Path(request).read_bytes())
+    tree, cases, systems, compare, seconds = pickle.loads(Path(request).read_bytes())
     if seconds is not None:
         limit_resources(seconds)
     enter(tree)
     try:
-        content = answer_for(tree, cases, systems, compare, limit or 0)
+        content = answer_for(tree, cases, systems, compare, imported_file(Path(request)))
     except ProgramError as error:
         content = {"error": str(error)}
     finish(answer, content)
@@ -236,17 +254,14 @@ def finish(answer: str, content: dict[str, Any]) -> NoReturn:
 
 
 def answer_for(
-    tree: Tree, cases: Cases, systems: Systems, compare: bool, limit: int
+    tree: Tree, cases: Cases, systems: Systems, compare: bool, imported: Path
 ) -> dict[str, Any]:
     registered = read_cases(tree.project), read_systems(tree.project)
     process = os.getpid()
-    if limit:  # without a handler, the signal stops each program, also one that waits in C
-        signal.alarm(limit)
     import_program(tree.project, *(registered if compare else (cases, systems)))
-    if limit:
-        signal.alarm(0)
     if os.getpid() != process:  # `os.fork` made a second process, and nobody reads its answer
         os._exit(1)
+    imported.touch()
     translations, identities = {}, {}
     for name, case in cases.items():
         if PROVE not in case.require:
@@ -444,7 +459,7 @@ def description_of(
         code=file.path if file else None,
         files_of_code=files_of_code(tree, modules_of_code),
         installed=tuple(f"{name} in {file and file.path}" for name, file in outside.items()),
-        opened=None if is_only_tested else (),
+        unknown=None if is_only_tested else (),
     )
 
 

@@ -31,10 +31,10 @@ from pyfv.replay import (
     run_trial,
     run_twice,
 )
-from pyfv.snapshot import Tree, fingerprint, is_in_git
+from pyfv.snapshot import Tree, with_same_place
 from pyfv.snapshot import shown as shown_path
 from pyfv.strict_json import read_as
-from pyfv.trial import UNKNOWN, Trial
+from pyfv.trial import UNKNOWN, Trial, merged
 from pyfv.witness import (
     MOST_DIGITS,
     TOO_BIG,
@@ -67,11 +67,16 @@ class Finding:
     is_unstable: bool = False  # a function did not always do the same
 
 
+OTHER_WAY = (
+    "The model reads files without a normal `import` at the top of a module, "
+    "so nothing compares them:"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ModelRun:
-    """What the model did for each input of a complete run."""
+    """What the model did for each input that ran, also for a simpler input after a failure."""
 
-    parameters: tuple[Parameter, ...]
     outcomes: Mapping[Row, Data]
     opened: Mapping[str, bool]  # each path in the repository, and False if only an import read it
 
@@ -135,8 +140,7 @@ class Subject:
     def add(self, name: str, rows: Sequence[Row], answer: Answer) -> None:
         self.used[name] |= answer.used
         if name == MODEL:
-            for path, is_data in answer.opened.items():
-                self.opened[path] = is_data or self.opened.get(path, False)
+            self.opened = merged(self.opened, answer.opened)
         for row, outcome in zip(rows, answer.outcomes, strict=True):
             known = self.outcomes[name].setdefault(row, [])
             if outcome not in known:
@@ -229,13 +233,10 @@ def run_tests(
         return GeneratedRun(plan, (Finding(ERROR, str(error)),))
 
     subject = Subject(tree, case, domain, known)
-    subject.run_twice(rows := [*dict.fromkeys([*known, *sample.rows])], left)
+    subject.run_twice([*dict.fromkeys([*known, *sample.rows])], left)
     if is_over(left):  # the last process can have a little more time than the case
         subject.fail(f"the time of {plan.seconds} seconds is over")
     is_complete = not subject.problems()
-    outcomes = {row: subject.outcomes[MODEL][row][0] for row in rows} if is_complete else {}
-    # Copy the paths, because the runs for a simpler input add their own ones.
-    model = ModelRun(domain.parameters, outcomes, dict(subject.opened))
     difference = confirm(subject) if is_complete else None
     found = [*([difference] if difference else []), *subject.findings()]
     fact = "none"
@@ -248,6 +249,8 @@ def run_tests(
     if len(sample.rows) < plan.samples and not sample.has_all:
         reason = f"only {len(sample.rows)} of {plan.samples} different inputs after max_attempts"
         found.append(Finding(EXHAUSTED, reason))
+    outcomes = {row: outcomes[0] for row, outcomes in subject.outcomes[MODEL].items()}
+    model = ModelRun(outcomes, subject.opened)
     return GeneratedRun(plan, first_of_each(found), sample, len(saved), fact, model)
 
 
@@ -328,54 +331,46 @@ def value_of(data: Data) -> Exact | None:
 
 
 def changes_of_model(
-    base: Tree, tree: Tree, old: Case, run: ModelRun, seconds: int
+    base: Tree, old: Case, run: ModelRun, seconds: int, known: set[str]
 ) -> ModelChanges:
-    """Run the old model with the same inputs. Compare its results, and the files that it opens.
+    """Run the old model in the same way as the new one, with all inputs that ran.
 
-    So this also finds a change that py-fv cannot see in another way, for example the size of a
-    file.
+    The text of both is equal. This finds a change that has no other sign, for example the size of a
+    file. `known` are the files that the comparison of the text contains.
     """
+    rows, opened, former = [*run.outcomes], dict[str, bool](), dict[Row, Data]()
+    modules = tuple(reference.partition(":")[0] for reference in old.functions.references)
     try:
-        left = clock(seconds)
-        functions = Case(old.code, old.model)  # the rules do not change what the model does
-        domain = read_domain(base, functions, left(), show=False)
-        if domain.parameters != run.parameters:
-            raise RunError("its parameters are different")
-        request = uuid.uuid4().hex, base, old.model, (*run.outcomes,), domain.files, left()
-        answer = run_trial(Trial(*request, other=domain.functions.get(old.code)), show=False)
-    except (RunError, TrialError) as error:
+        with with_same_place(base) as tree:
+            left = clock(seconds)
+            domain = read_domain(tree, old.functions, left(), show=False)
+            other = domain.functions.get(old.code)
+            for given, first in ((rows, ()), (rows[::-1], modules)):  # as in `run_twice`
+                request = uuid.uuid4().hex, tree, old.model, tuple(given), domain.files, left()
+                answer = run_trial(Trial(*request, first=first, other=other), show=False)
+                opened = merged(opened, answer.opened)
+                results = zip(given, answer.outcomes, strict=True)
+                former |= {r: found for r, found in results if is_different(run.outcomes[r], found)}
+    except (RunError, TrialError, OSError) as error:
         reason = f"The model of the base version does not run with the same inputs: {error}"
         return ModelChanges(unknown=(reason,))
-    before, after = contents(base, answer.opened), contents(tree, run.opened)
-    paths = sorted(before.keys() | after.keys())
-    hidden = [path for path in paths if UNKNOWN in (before.get(path), after.get(path))]
-    unknown = ["The model opens files that are not in git:", *hidden] if hidden else []
-    changes = [path for path in paths if before.get(path) != after.get(path)]
-    for (row, new), former in zip(run.outcomes.items(), answer.outcomes, strict=True):
-        if is_different(former, new):
-            values = ", ".join(f"{argument.name}={argument.value!r}" for argument in row)
-            changes.append(f"For {values}, the old model {shown(former)}, and it now {shown(new)}")
-            break
-    return ModelChanges(tuple(changes), tuple(unknown))
+    if former:
+        row = next(row for row in rows if row in former)
+        values = ", ".join(f"{argument.name}={argument.value!r}" for argument in row)
+        change = f"the old model {shown(former[row])}, and it now {shown(run.outcomes[row])}"
+        return ModelChanges((f"For {values}, {change}",))
+    return ModelChanges(unknown=reads(base, opened, known))
 
 
-def contents(tree: Tree, opened: Mapping[str, bool]) -> dict[str, str]:
-    """Return a hash of each file that the model opened. A missing file has no hash."""
-    found = {}
-    for path, is_data in opened.items():
-        name, place = shown_path(tree, Path(path)), Path(path)
-        try:
-            if place.exists() and not is_in_git(place.relative_to(tree.root), tree.tracked):
-                found[name] = UNKNOWN
-                continue
-            content = place.read_bytes()
-        except OSError:  # no file, a folder, or no permission
-            continue
-        try:  # a normal import does not use the comments
-            found[name] = fingerprint(content, is_python=not is_data)
-        except (SyntaxError, ValueError):  # the import failed, and the model continued
-            found[name] = fingerprint(content, is_python=False)
-    return found
+def reads(tree: Tree, opened: Mapping[str, bool], known: set[str]) -> tuple[str, ...]:
+    """Return the files that the comparison of the text does not contain, with a text for a person.
+
+    Nothing compares their content. A file can be a link, a pipe or a folder, and a path can lead to
+    another place in each version. So a person must look at them.
+    """
+    names = {shown_path(tree, Path(path)): is_data for path, is_data in opened.items()}
+    others = sorted(name for name, is_data in names.items() if is_data or name not in known)
+    return (OTHER_WAY, *others) if others else ()
 
 
 # --- After a failure -------------------------------------------------------------------------

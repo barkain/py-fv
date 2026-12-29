@@ -34,8 +34,8 @@ from pyfv.reporting import (
     one_block,
     printable,
 )
-from pyfv.snapshot import Tree, shown
-from pyfv.testing import NOT_TESTED, GeneratedRun, changes_of_model, run_tests
+from pyfv.snapshot import Tree
+from pyfv.testing import NOT_TESTED, GeneratedRun, changes_of_model, reads, run_tests
 from pyfv.tla import Operators, ToolsError, check_system
 from pyfv.worker import Answer, Described, Identity, run
 
@@ -82,9 +82,7 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
                 raise BaseError(answer.described)
             tested = {s.name: s.tested for s in found.subjects if s.tested}
             described = with_opened_files(tree, answer.described, tested)
-            commit, items = compare_with_base(
-                tree, options.base, described, rerun_with(tested, tree)
-            )
+            commit, items = compare_with_base(tree, options.base, described, rerun_with(tested))
         except (BaseError, GitError, ProgramError, RuntimeError) as error:
             message = f"Cannot compare with {options.base}: {error}"
             raise Stop(Issue("base_unavailable", message)) from error
@@ -235,13 +233,13 @@ def test_one_case(subject: Subject, case: Case, tree: Tree, identity: Identity) 
     return []
 
 
-def rerun_with(tested: dict[str, GeneratedRun], tree: Tree) -> Rerun:
+def rerun_with(tested: dict[str, GeneratedRun]) -> Rerun:
     """Return the function that runs the model of the base version with the inputs of this run."""
 
-    def rerun(name: str, old: Case, base: Tree) -> ModelChanges:
+    def rerun(name: str, old: Case, base: Tree, known: set[str]) -> ModelChanges:
         model = tested[name].model
         assert model is not None
-        return changes_of_model(base, tree, old, model, tested[name].plan.seconds)
+        return changes_of_model(base, old, model, tested[name].plan.seconds, known)
 
     return rerun
 
@@ -249,16 +247,16 @@ def rerun_with(tested: dict[str, GeneratedRun], tree: Tree) -> Rerun:
 def with_opened_files(
     tree: Tree, described: Described, tested: dict[str, GeneratedRun]
 ) -> Described:
-    """Add the files that each model without a proof opened.
+    """Add the files that the comparison does not contain, for each model without a proof.
 
     For a proof, py-fv reads the complete model. So nobody needs to know what it opens.
     """
     found = dict(described)
     for name, run_of_case in tested.items():
-        known, model = described[f"case {name}"], run_of_case.model
-        if known.opened is None and model is not None:
-            opened = tuple(shown(tree, Path(path)) for path in model.opened)
-            found[f"case {name}"] = replace(known, opened=opened)
+        own, model = described[f"case {name}"], run_of_case.model
+        if own.unknown is None and model is not None:
+            known = {file.path for file in own.files.values()}
+            found[f"case {name}"] = replace(own, unknown=reads(tree, model.opened, known))
     return found
 
 

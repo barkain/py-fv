@@ -358,8 +358,8 @@ def save_differences(
 class Answer:
     outcomes: list[Data]  # in the order of the inputs
     used: dict[str, str]  # each function of the project that started, and a text for a person
-    # Each path in the repository that the process opened, and False if only an import read it.
-    # Empty if the process also imported other modules.
+    # Each path in the repository that the process opened, and False if only an import read it. If
+    # the process also imported other modules, this has only the files that the calls opened.
     opened: dict[str, bool] = field(default_factory=dict)
 
 

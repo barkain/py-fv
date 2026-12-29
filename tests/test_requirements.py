@@ -1,8 +1,10 @@
 """`pyproject.toml` says which methods a case needs. No change can make this weaker unnoticed."""
 
 import json
+import os
 import signal
-import sqlite3
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ from pyfv.trial import files_in
 
 TEXT = "def f(text: str) -> str:\n    "
 NUMBER = "def f(x: int) -> int:\n    "
+BOOLEAN = "def f(x: bool) -> int:\n    "
 BOTH = '["prove", "test"]'
 
 
@@ -331,177 +334,178 @@ def test_the_package_of_a_type_counts(tmp_path: Path) -> None:
     commit(project)
     (project / "shop/__init__.py").write_text("LIMIT = 5\n")
     edit(project / "shop/types.py", "Ge(0)", "Ge(10)")
-    assert compared(project) == (3, "MODEL CHANGED", ["shop/__init__.py", "shop/types.py", OTHER])
+    details = ["shop/__init__.py", "shop/types.py"]
+    assert compared(project) == (3, "MODEL CHANGED", details)
 
 
-OTHER = (
-    "The model of the base version does not run with the same inputs: its parameters are different"
+OTHER_WAY = (
+    "The model reads files without a normal `import` at the top of a module, "
+    "so nothing compares them:"
 )
-DYNAMIC = {
-    "a text as the name": 'import importlib\nSPACE = importlib.import_module("helper").SPACE\n'
-    + TEXT,
-    "during the call": TEXT + 'SPACE = __import__("helper").SPACE\n    ',
-    "a file descriptor": "import os\nfrom pathlib import Path\n"
-    + 'SPACE = chr(os.read(os.open(Path(__file__).with_name("helper.py"), os.O_RDONLY), 10)[9])\n'
-    + TEXT,
-    "a data file": "from pathlib import Path\n"
-    + 'SPACE = Path(__file__).with_name("helper.py").read_text()[9]\n'
-    + TEXT,
-}
+FILE = """import os
+import sqlite3
+from importlib import import_module
+from pathlib import Path
 
-
-@pytest.mark.parametrize("start", DYNAMIC.values(), ids=[*DYNAMIC])
-def test_a_file_that_no_import_names(text: Path, start: str) -> None:
-    """The process of the model shows it, so py-fv can compare its content."""
-    (text / "reference.py").write_text(start + "return text.removeprefix(SPACE)\n")
-    commit(text)
-    assert compared(text) == (0, "MODEL UNCHANGED", [])
-    edit(text / "helper.py", '" "', '"-"')
-    status, summary, details = compared(text)
-    changed = "For text=' ', the old model returns '', and it now returns ' '"
-    assert (status, summary, details) == (1, "MODEL CHANGED", ["helper.py", changed])
-    edit(text / "pyproject.toml", "[tool.pyfv.cases.f", "[tool.pyfv.cases.new")
-    items = report_of(text, "--base", "main")["comparison"]["items"]
-    assert [item["summary"] for item in items] == ["NEW CASE", "CASE REMOVED"]
-
-
-FILE = 'import os\nfrom pathlib import Path\nfile = Path(__file__).with_name("fee")\n'
-OPTIONAL = """
-try:
-    fee = int(file.read_text())
-except FileNotFoundError:
-    fee = 0
+folder = Path(__file__).parent
+file = folder / "fee"
 """
-FOLDER = 'fee = int(os.read(os.open("fee", 0, dir_fd=os.open(file.parent, 0)), 9))\n'
-WAYS = {  # how a model can use a file, the new content of the file, and what py-fv names
-    "a file that is missing now": (OPTIONAL, None, ["fee"]),
-    "a path from a folder": (FOLDER, "0", []),
-    "the size": ("fee = file.stat().st_size\n", "", []),
-    "the existence": ("fee = int(file.exists())\n", None, []),
-    "a list": ('fee = len([*file.parent.glob("fee")])\n', None, []),
+MISSING = """try:
+    (folder / "missing").read_text()
+except FileNotFoundError:
+    pass
+"""
+BROKEN = """try:
+    import broken
+except SyntaxError:
+    pass
+"""
+WAYS_TO_READ = {  # how a model reads a file, and the name in the message
+    "a data file": ("file.read_text()", "fee"),
+    "a file descriptor": ("os.open(file, 0)", "fee"),
+    "a path from an open folder": ('os.open("fee", 0, dir_fd=os.open(folder, 0))', "."),
+    "a path from a folder outside": ('open("project/fee")', "fee"),
+    "a missing file": (MISSING, "missing"),
+    "a link, and the folder above": ('(folder / "current/../fee").read_text()', "old/fee"),
+    "a folder outside": ('(folder / "rules/fee").read_text()', "rules/fee"),
+    "a pipe": ('os.open(folder / "pipe", os.O_NONBLOCK)', "pipe"),
+    "a name of a library": (
+        '(folder / "vendor/site-packages/fee").read_text()',
+        "vendor/site-packages/fee",
+    ),
+    "SQLite": ("sqlite3.connect(file)", "fee"),
+    "SQLite with an address": ('sqlite3.connect(f"file:{file}?mode=ro", uri=True)', "fee"),
+    "its own text": ("Path(__file__).read_text()", "reference.py"),
+    "a module and its text": ('(folder / "helper.py").read_text()\nimport helper', "helper.py"),
+    "a module with a text as the name": ('import_module("helper")', "helper.py"),
+    "a module that is not correct": (BROKEN, "broken.py"),
 }
 
 
-@pytest.mark.parametrize(("use", "content", "names"), WAYS.values(), ids=[*WAYS])
-def test_a_changed_result_of_the_model(
-    tmp_path: Path, use: str, content: str | None, names: list[str]
-) -> None:
-    """The old model runs with the same inputs. So py-fv does not need to know why it changed."""
-    model = FILE + use + NUMBER + "return x + fee"
-    project = make(tmp_path, NUMBER + "return x + 1", model)
+@pytest.mark.parametrize(("use", "name"), WAYS_TO_READ.values(), ids=[*WAYS_TO_READ])
+def test_a_model_that_reads_a_file(tmp_path: Path, use: str, name: str) -> None:
+    """py-fv does not compare the content, so the model is never `MODEL UNCHANGED`."""
+    project = make(tmp_path, NUMBER + "return x", f"{FILE}{use}\n\n{NUMBER}return x")
+    for place in ("fee", "old/fee", "old/v1/fee", "vendor/site-packages/fee", "../rules/fee"):
+        (project / place).parent.mkdir(parents=True, exist_ok=True)
+        (project / place).write_text("")
+    (project / "helper.py").write_text("")
+    (project / "broken.py").write_text("SPACE = = 1")
+    (project / "current").symlink_to("old/v1")
+    (project / "rules").symlink_to(tmp_path / "rules")
+    os.mkfifo(tmp_path / "pipe")
+    (project / "pipe").symlink_to(tmp_path / "pipe")
+    commit(project)
+    assert compared(project) == (3, "MODEL NOT COMPARED", [OTHER_WAY, name])
+
+
+# The result depends on the first call. So only one order of the inputs shows the use of the file.
+CACHE = """if x is FIRST:
+        cache.setdefault(2, 1)
+        return 0
+    if 2 not in cache:
+        cache[2] = {}
+    return cache[2]"""
+CALLS = {  # the result of the code, the use of the file, and the body of the model
+    "each input": ("x", "int(file.read_text() == '')", "return x + {}"),
+    "an import in the function": ("x", "0", "import fee\n    return x + {}"),
+    "a simpler input after a failure": (
+        "x if x < 2 else 0",
+        "int(file.read_text() == '')",
+        "return x + ({} if x == 2 else 0)",
+    ),
+    "only one order": ("0 if x else 1", "len(file.read_text())", CACHE.replace("FIRST", "True")),
+    "the other order": ("1 if x else 0", "len(file.read_text())", CACHE.replace("FIRST", "False")),
+}
+
+
+@pytest.mark.parametrize(("code", "use", "model"), CALLS.values(), ids=[*CALLS])
+def test_a_call_that_reads_a_file(tmp_path: Path, code: str, use: str, model: str) -> None:
+    """py-fv looks at all calls of the model, also at the ones after a failure."""
+    start = f"{FILE}cache = dict[int, int]()\n\n"
+    signature = BOOLEAN if "cache" in model else NUMBER
+    model = start + signature + model.replace("{}", use)
+    project = make(tmp_path, f"{signature}return {code}", model)
+    name = "fee.py" if "import fee" in model else "fee"
+    (project / name).write_text("1")
+    commit(project)
+    assert compared(project)[1:] == ("MODEL NOT COMPARED", [OTHER_WAY, name])
+
+
+def test_a_file_that_only_the_old_model_reads(tmp_path: Path) -> None:
+    """The text of the model is the same, and no result of the tests changes."""
+    model = FILE + "fees = file.read_text() if file.exists() else ''\n\n" + NUMBER
+    model += 'return x + (1 if x == 777777 and fees == "1" else 0)'
+    project = make(tmp_path, NUMBER + "return x", model)
     (project / "fee").write_text("1")
     commit(project)
-    assert compared(project) == (0, "MODEL UNCHANGED", [])
     (project / "fee").unlink()
-    if content is not None:
-        (project / "fee").write_text(content)
-    edit(project / "implementation.py", "x + 1", "x + 0")
-    changed = "For x=0, the old model returns 1, and it now returns 0"
-    assert compared(project) == (3, "MODEL CHANGED", [*names, changed])
+    assert compared(project) == (3, "MODEL NOT COMPARED", [OTHER_WAY, "fee"])
 
 
-def test_an_absolute_path_in_a_variable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """For the old model, the path must lead to the base version."""
-    model = 'import os\n\nfee = os.stat(os.environ["FEE"]).st_size\n' + NUMBER + "return x + fee"
-    project = make(tmp_path, NUMBER + "return x + 1", model)
+def test_a_new_case_that_reads_a_file(tmp_path: Path) -> None:
+    """The file is not in git, so nobody can see it in the pull request."""
+    project = make(tmp_path, NUMBER + "return x", f"{FILE}file.read_text()\n\n{NUMBER}return x")
+    (project / ".gitignore").write_text("fee")
+    commit(project)
+    (project / "fee").write_text("")
+    edit(project / "pyproject.toml", "[tool.pyfv.cases.f", "[tool.pyfv.cases.new")
+    items = report_of(project, "--base", "main")["comparison"]["items"]
+    assert items[0]["summary"] == "MODEL NOT COMPARED"
+    assert items[0]["details"] == ["review the model and its types", OTHER_WAY, "fee"]
+    assert items[1]["summary"] == "CASE REMOVED"
+
+
+SIZE = "file.stat().st_size"
+OTHER_USES = {  # the use of the file, and the body of the model
+    "the size": (SIZE, "return x + {}"),
+    "the existence": ("int(file.exists())", "return x + {}"),
+    "a list of files": ('len([*folder.glob("fee")])', "return x + {}"),
+    "a folder outside": ('int(os.path.exists("project/fee"))', "return x + {}"),
+    "a path in a variable": ('int(os.path.exists(os.environ["FEE"]))', "return x + {}"),
+    "only one order": (SIZE, CACHE.replace("FIRST", "True")),
+    "the other order": (SIZE, CACHE.replace("FIRST", "False")),
+}
+
+
+@pytest.mark.parametrize(("use", "model"), OTHER_USES.values(), ids=[*OTHER_USES])
+def test_a_model_that_uses_a_file_without_its_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use: str, model: str
+) -> None:
+    """The old model runs with the same inputs. So py-fv does not need to know why it changed."""
+    signature, code, is_free = NUMBER, "return x + 1", "x is" not in model
+    if not is_free:
+        signature, code = BOOLEAN, f"return int(x is not {'x is True' in model})"
+    start = f"{FILE}cache = dict[int, int]()\n\n"
+    project = make(tmp_path, signature + code, start + signature + model.replace("{}", use))
     (project / "fee").write_text("1")
     commit(project)
     monkeypatch.setenv("FEE", str(project / "fee"))
     assert compared(project) == (0, "MODEL UNCHANGED", [])
-    (project / "fee").write_text("")
-    edit(project / "implementation.py", "x + 1", "x + 0")
-    changed = "For x=0, the old model returns 1, and it now returns 0"
-    assert compared(project) == (3, "MODEL CHANGED", [changed])
+    if not is_free:
+        (project / "fee").write_text("12")
+        git(project, "commit", "-qam", "two")
+        (project / "fee").write_text("1")
+        value = "x is True" not in model
+        change = f"For x={value}, the old model returns 2, and it now returns 1"
+    else:
+        (project / "fee").unlink()
+        if use == SIZE:
+            (project / "fee").write_text("")
+        edit(project / "implementation.py", "x + 1", "x + 0")
+        change = "For x=0, the old model returns 1, and it now returns 0"
+    assert compared(project) == (3, "MODEL CHANGED", [change])
 
 
-def test_only_the_inputs_of_the_sample_are_important(tmp_path: Path) -> None:
-    """After a failure, more inputs run. The old model does not run with them."""
-    model = FILE + NUMBER + 'os.close(os.open(f"{file}{x}", os.O_CREAT))\n    return x'
-    project = make(tmp_path, NUMBER + "return x if x < 10 else 0", model)
-    tree = Tree(project, project, frozenset(), (str(project),), project)
-    found = run_tests(tree, CASE, Plan(samples=20)).model
-    assert found is not None
-    names = {f"fee{row[0].value}" for row in found.outcomes}
-    assert {name for path in found.opened if (name := Path(path).name).startswith("fee")} == names
-    assert len({*project.glob("fee*")}) > len(names), "the test for a simpler input did not run"
-
-
-def test_a_comment_can_be_data(tmp_path: Path) -> None:
-    """The model reads its own text. A normal import of the same file needs no comments."""
-    model = "# fee=1\n" + FILE + "fee = int(Path(__file__).read_text()[6])\n"
-    project = make(tmp_path, NUMBER + "return x + 1", model + NUMBER + "return x + fee")
-    commit(project)
-    edit(project / "reference.py", "fee=1", "fee=1, as agreed")
-    assert compared(project) == (3, "MODEL CHANGED", ["reference.py"])
-
-
-TABLE = """import sqlite3
-from pathlib import Path
-
-file = Path(__file__).with_name("fees")
-rows = dict(sqlite3.connect({}).execute("select * from fee"))
-
-"""
-
-
-@pytest.mark.parametrize("name", ["file", 'f"file:{file}?mode=ro", uri=True'])
-def test_a_table_in_sqlite(tmp_path: Path, name: str) -> None:
-    """The changed row belongs to an input that no test uses. SQLite opens its file itself."""
-    project = make(
-        tmp_path,
-        NUMBER + "return x",
-        TABLE.replace("{}", name) + NUMBER + "return x + rows.get(x, 0)",
-    )
-
-    def fill(fee: int) -> None:
-        (project / "fees").unlink(missing_ok=True)
-        connection = sqlite3.connect(project / "fees")
-        connection.execute("create table fee(x, fee)")
-        connection.execute("insert into fee values (777777, ?)", (fee,))
-        connection.commit()
-        connection.close()
-
-    fill(1)
-    commit(project)
-    fill(2)
-    assert compared(project) == (3, "MODEL CHANGED", ["fees"])
-
-
-READ = """from pathlib import Path
-
-text = Path(__file__).with_name("current").joinpath("../fees").read_text()
-fees = dict(line.split("=") for line in text.splitlines())
-
-"""
-
-
-def test_another_target_of_a_link(tmp_path: Path) -> None:
-    """The path contains `..` after a link, and no result of the tests changes."""
-    model = READ + NUMBER + 'return x + int(fees.get(str(x), "0"))'
-    project = make(tmp_path, NUMBER + "return x", model)
-    for name in ("old", "new"):
-        (project / name / "v1").mkdir(parents=True)
-        (project / name / "v1/empty").write_text("")
-        (project / name / "fees").write_text(f"777777={len(name)}")
-    (project / "current").symlink_to("old/v1")
-    commit(project)
-    assert compared(project) == (0, "MODEL UNCHANGED", [])
-    (project / "old/fees").write_text("777777=4")
-    assert compared(project) == (3, "MODEL CHANGED", ["old/fees"])
-    git(project, "checkout", "--", "old")
-    (project / "current").unlink()
-    (project / "current").symlink_to("new/v1")
-    assert compared(project) == (3, "MODEL CHANGED", ["new/fees", "old/fees"])
-
-
-def test_a_file_that_is_not_in_git(tmp_path: Path) -> None:
-    """Nobody can see a change of this file in a pull request."""
-    project = make(tmp_path, NUMBER + "return x + 1", FILE + OPTIONAL + NUMBER + "return x + fee")
-    (project / ".gitignore").write_text("fee")
-    commit(project)
+def test_the_example_after_a_failure(tmp_path: Path) -> None:
+    """The report shows this input, so its result must not be the one of another model."""
+    model = f"{FILE}\n{NUMBER}return x + ({SIZE} if x == 2 else 0)"
+    project = make(tmp_path, NUMBER + "return x if x < 2 else 0", model)
     (project / "fee").write_text("1")
-    reason = "The model opens files that are not in git:"
-    assert compared(project) == (3, "MODEL NOT COMPARED", [reason, "fee"])
+    commit(project)
+    (project / "fee").write_text("")
+    change = "For x=2, the old model returns 3, and it now returns 2"
+    assert compared(project) == (1, "MODEL CHANGED", [change])
 
 
 def test_an_old_model_that_does_not_run(tmp_path: Path) -> None:
@@ -516,69 +520,68 @@ def test_an_old_model_that_does_not_run(tmp_path: Path) -> None:
     assert reason.startswith("The model of the base version does not run with the same inputs: ")
 
 
-def test_an_old_model_with_other_parameters(tmp_path: Path) -> None:
-    """The text shows the change already. The old model cannot have the inputs of the new one."""
-    project = make(tmp_path, NUMBER + "return x", NUMBER + "return x")
+def test_a_model_with_another_text(tmp_path: Path) -> None:
+    """A person must look at it, so the old model does not run. It can have side effects."""
+    old = f"{FILE}\n{NUMBER}Path({str(tmp_path / 'called')!r}).touch()\n    return x"
+    project = make(tmp_path, NUMBER + "return x", old)
     commit(project)
-    for name in ("implementation.py", "reference.py"):
-        edit(project / name, "x: int", "x: int, y: int")
-    assert compared(project) == (3, "MODEL CHANGED", ["reference.py", OTHER])
-
-
-def test_a_file_that_is_data_and_also_a_module(tmp_path: Path) -> None:
-    """The import comes later, and it must not hide that the comment is important."""
-    model = FILE + 'fee = int(file.with_name("helper.py").read_text()[6])\n' + NUMBER
-    project = make(tmp_path, NUMBER + "return x + 1", model + "import helper\n    return x + fee")
-    (project / "helper.py").write_text("# fee=1\n")
-    commit(project)
-    edit(project / "helper.py", "fee=1", "fee=1, as agreed")
-    assert compared(project) == (3, "MODEL CHANGED", ["helper.py"])
-
-
-def test_a_comment_in_a_file_that_only_an_import_reads(text: Path) -> None:
-    model = DYNAMIC["a text as the name"] + "return text.removeprefix(SPACE)\n"
-    (text / "reference.py").write_text(model)
-    commit(text)
-    (text / "helper.py").write_text("# a space\n" + (text / "helper.py").read_text())
-    assert compared(text) == (0, "MODEL UNCHANGED", [])
-
-
-@pytest.mark.parametrize("end", ["=", "\0"])
-def test_an_import_that_fails(text: Path, end: str) -> None:
-    """The model continues without the module, and the result stays the same."""
-    model = "try:\n    import broken\nexcept SyntaxError:\n    pass\n\n"
-    (text / "reference.py").write_text(model + (text / "reference.py").read_text())
-    (text / "broken.py").write_text("SPACE = 1" + end)
-    commit(text)
-    assert compared(text) == (0, "MODEL UNCHANGED", [])
-    (text / "broken.py").write_text("SPACE = 2" + end)
-    assert compared(text) == (3, "MODEL CHANGED", ["broken.py"])
+    (project / "reference.py").write_text(f"{FILE}\n{NUMBER}return x")
+    assert compared(project) == (3, "MODEL CHANGED", ["reference.py"])
+    assert not (tmp_path / "called").exists()
 
 
 def test_a_model_that_opens_the_code(tmp_path: Path) -> None:
     """No change of the code is necessary to see this."""
-    model = (
-        'from pathlib import Path\n\nPath(__file__).with_name("implementation.py").read_text()\n'
-    )
-    project = make(tmp_path, NUMBER + "return x", model + NUMBER + "return x")
+    model = f'{FILE}(folder / "implementation.py").read_text()\n\n{NUMBER}return x'
+    project = make(tmp_path, NUMBER + "return x", model)
     commit(project)
     assert compared(project)[:2] == (3, "MODEL DEPENDS ON THE CODE")
 
 
-def test_an_import_without_an_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+WAIT = "import os\nimport signal\nfrom threading import Event\n"
+IMPORTS = {
+    "the only timer of the process": "signal.alarm(1)\nsignal.alarm(0)\nEvent().wait(20)\n",
+    "a second process that continues": "if os.fork():\n    Event().wait(20)\n",
+}
+
+
+@pytest.mark.parametrize("wait", IMPORTS.values(), ids=[*IMPORTS])
+def test_an_import_without_an_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wait: str
+) -> None:
     """The first import has all modules of the project, before the time of a case starts."""
-    model = "from threading import Event\n\nEvent().wait(20)\n" + NUMBER + "return x"
-    project = make(tmp_path, NUMBER + "return x", model)
+    project = make(tmp_path / "new", NUMBER + "return x", NUMBER + "return x")
+    old = make(tmp_path / "old", NUMBER + "return x", f"{WAIT}{wait}\n{NUMBER}return x")
     monkeypatch.setattr(worker, "LONGEST_IMPORT", 1)
-    set_requirement(project, '["test"]', "seconds = 2")
-    tree = Tree(project, project, frozenset(), (str(project),), project)
-    for used in (tree, replace(tree, new=tree)):  # the base version has the same limit
-        with pytest.raises(ProgramError, match="the import of the project needs more than 2 sec"):
-            worker.run(used, read_cases(project), {}, compare=False)
+    set_requirement(old, '["test"]', "seconds = 2")
     set_requirement(project, '["prove"]', "")
-    assert worker.seconds_for_import(tree) is None, "a project without tests has no new limit"
-    worker.answer_for(tree, {}, {}, compare=False, limit=100)
-    assert signal.alarm(0) == 0, "the limit is only for the import"
+    new = Tree(project, project, frozenset(), (str(project),), project)
+    assert worker.seconds_for_import(new) is None, "a project without tests has no new limit"
+    alone = Tree(old, old, frozenset(), (str(old),), old)
+    for tree in (alone, replace(alone, new=new)):  # only the base version has a test
+        with pytest.raises(ProgramError, match="the import of the project needs more than 2 sec"):
+            worker.run(tree, read_cases(old), {}, compare=False)
+    assert worker.seconds_for_import(replace(new, new=alone)) == 2
+
+
+@pytest.mark.parametrize("is_imported", [True, False])
+def test_the_limit_is_only_for_the_import(tmp_path: Path, is_imported: bool) -> None:
+    if is_imported:
+        (tmp_path / "imported").touch()
+    command = [sys.executable, "-c", "import time; time.sleep(1)"]
+    with subprocess.Popen(command) as process:
+        if is_imported:
+            assert worker.wait_for(process, 0, tmp_path / "imported") == 0
+        else:
+            with pytest.raises(ProgramError, match="needs more than 0 seconds"):
+                worker.wait_for(process, 0, tmp_path / "imported")
+            assert process.wait() == -signal.SIGKILL
+
+
+def test_the_mark_after_the_import(tmp_path: Path) -> None:
+    tree = Tree(tmp_path, tmp_path, frozenset(), (str(tmp_path),), tmp_path)
+    worker.answer_for(tree, {}, {}, compare=False, imported=tmp_path / "imported")
+    assert (tmp_path / "imported").exists()
 
 
 NOT_RUN = (
@@ -589,7 +592,10 @@ NOT_RUN = (
 
 def test_a_case_that_did_not_run(text: Path) -> None:
     """`--only` leaves the case out, but the comparison contains it. A file can be unknown."""
-    model = DYNAMIC["a text as the name"] + "return text.removeprefix(SPACE)\n"
+    model = (
+        "from importlib import import_module\n\nSPACE = import_module('helper').SPACE\n\n" + TEXT
+    )
+    model += "return text.removeprefix(SPACE)\n"
     (text / "reference.py").write_text(model + "\ndef g(x: int) -> int:\n    return x\n")
     (text / "other.py").write_text("def g(x: int) -> int:\n    return x + 0\n")
     with (text / "pyproject.toml").open("a") as file:
@@ -611,18 +617,11 @@ def test_an_incomplete_run_has_no_comparison(text: Path) -> None:
 
 def test_a_virtual_environment_in_the_repository() -> None:
     """The comparison never contains installed packages, so these files are not unknown."""
-    root = Path(json.__file__).parents[1]
-    tree = Tree(root, root, frozenset(), (), root)
-    assert files_in(tree, {json.__file__: True}) == {}
-
-
-def test_a_link_to_a_file_outside(tmp_path: Path) -> None:
-    """Git contains only the link. The base version has another place, so it finds another file."""
-    project = make(tmp_path, NUMBER + "return x", FILE + OPTIONAL + NUMBER + "return x + 0 * fee")
-    (tmp_path / "fee").write_text("1")
-    (project / "fee").symlink_to("../fee")
-    commit(project)
-    assert compared(project) == (3, "MODEL CHANGED", ["fee"])
+    for library in (json, pytest):  # the second one is not a library of py-fv
+        assert library.__file__
+        root = Path(library.__file__).parents[2]
+        tree = Tree(root, root, frozenset(), (), root)
+        assert files_in(tree, {library.__file__: True}) == {}
 
 
 def test_a_weaker_requirement_is_never_hidden(text: Path) -> None:

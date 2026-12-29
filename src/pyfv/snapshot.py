@@ -15,9 +15,10 @@ import os
 import re
 import sys
 import sysconfig
+import tempfile
 import tomllib
-from collections.abc import Iterable, Sequence
-from contextlib import suppress
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib import metadata
@@ -115,6 +116,26 @@ class Tree:
         if os.path.isabs(path) and (place := self.twin(Path(path))):
             return text.removesuffix(path) + str(place)
         return PATH.sub(lambda found: str(self.twin(Path(found[0])) or found[0]), text)
+
+
+@contextmanager
+def with_same_place(copy: Tree) -> Iterator[Tree]:
+    """Give a copy the same path from the current folder, if this folder is not in the repository.
+
+    A program can open `project/file` from a folder outside. In a copy, this must be the old file.
+    """
+    new = copy.new
+    if new is None or copy.folder != new.folder:
+        yield copy
+        return
+    root, folder = new.root.resolve(), new.folder.resolve()
+    common = os.path.commonpath([root, folder])
+    with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
+        top = Path(directory).resolve()
+        (place := top / folder.relative_to(common)).mkdir(parents=True, exist_ok=True)
+        (link := top / root.relative_to(common)).parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(copy.root, target_is_directory=True)
+        yield replace(copy, folder=place)
 
 
 def path_in(root: Path, path: Path) -> Path | None:
