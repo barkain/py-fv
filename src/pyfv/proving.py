@@ -210,14 +210,7 @@ def goals_for(code: Function, model: Function, rules: Function | None) -> list[G
 
 def translate(code: Function, model: Function, rules: Function | None) -> list[Goal]:
     types = function_types(model)
-    for ours, theirs in zip_longest(parameters(code), parameters(model)):
-        if ours != theirs:
-            found = " and ".join(p[0] if p else "nothing" for p in (ours, theirs))
-            reason = f"the first difference is {found}"
-            if ours and theirs and ours[0] == theirs[0]:
-                reason = f"{ours[0]} has another type or another kind"
-            names = f"{code.__name__} and {model.__name__}"
-            raise Untranslatable(f"{names} have different signatures: {reason}")
+    require_equal_signatures(code, model)
     translator = Translator()
     inputs = {n: fresh(t, n) for n, t in types.items() if n != "return" and not item_type(t)}
     with translator.given("the inputs", *[(n, types[n], value) for n, value in inputs.items()]):
@@ -232,6 +225,17 @@ def translate(code: Function, model: Function, rules: Function | None) -> list[G
         else:
             raise Untranslatable("only one of the code and the model has a loop")
     return translator.goals
+
+
+def require_equal_signatures(code: Function, model: Function) -> None:
+    for ours, theirs in zip_longest(parameters(code), parameters(model)):
+        if ours != theirs:
+            found = " and ".join(p[0] if p else "nothing" for p in (ours, theirs))
+            reason = f"the first difference is {found}"
+            if ours and theirs and ours[0] == theirs[0]:
+                reason = f"{ours[0]} has another type or another kind"
+            names = f"{code.__name__} and {model.__name__}"
+            raise Untranslatable(f"{names} have different signatures: {reason}")
 
 
 def parameters(function: Function) -> list[tuple[str, Any, Any]]:

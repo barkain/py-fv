@@ -16,14 +16,16 @@ from typing import Any
 
 import z3
 
-type Exact = int | bool
+from pyfv.outcome import is_text
+
+type Exact = int | bool | str
 
 # Python can always read a number of this length. `sys.set_int_max_str_digits` allows no less.
 MOST_DIGITS = 640
 TOO_BIG: int = 10**MOST_DIGITS
 # Exactly one text for each number.
 NUMBER = re.compile(rf"0|-?[1-9][0-9]{{0,{MOST_DIGITS - 1}}}")
-TYPES: dict[str, type] = {"int": int, "bool": bool}
+TYPES: dict[str, type] = {"int": int, "bool": bool, "str": str}
 LIMITS: dict[str, Callable[[int, int], bool]] = {
     "ge": operator.ge,
     "gt": operator.gt,
@@ -43,8 +45,11 @@ class Parameter:
     name: str
     symbol: str  # its name in the problems
     kind: str  # how a caller passes it: the name in `inspect.Parameter`, in lower case
-    type: str | None  # "int", "bool", or None if py-fv has no exact values for its type yet
+    # "int", "bool", or None if py-fv has no exact values for its type yet. Only the generated tests
+    # also have "str".
+    type: str | None
     limits: tuple[tuple[str, int], ...] = ()  # for example `("ge", 0)`
+    choices: tuple[str, ...] = ()  # the texts of a `Literal`
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +182,8 @@ def problem_with(value: Any, parameter: Parameter) -> str | None:
         return f"{name} has another type than {parameter.type}"
     if not all(LIMITS[limit](value, bound) for limit, bound in parameter.limits):
         return f"{name} is outside of the limits of its type"
+    if parameter.choices and value not in parameter.choices:
+        return f"{name} is not one of the texts of its type"
     return None
 
 
@@ -207,7 +214,7 @@ def arguments_as_data(arguments: Iterable[Argument]) -> list[dict[str, Any]]:
             "name": argument.name,
             "kind": argument.kind,
             "type": type(argument.value).__name__,
-            "value": argument.value if type(argument.value) is bool else str(argument.value),
+            "value": str(argument.value) if type(argument.value) is int else argument.value,
         }
         for argument in arguments
     ]
@@ -238,9 +245,10 @@ def argument_in(data: Any) -> Argument:
         raise WitnessError("the name, the kind and the type of an argument must be texts")
     name, kind = data["name"], data["type"]
     if kind not in TYPES:
-        raise WitnessError(f"{name} has another type than int and bool")
-    value: Exact | None = data["value"] if kind == "bool" else number_from(data["value"])
-    if value is None or type(value) is not TYPES[kind]:
+        raise WitnessError(f"{name} has another type than int, bool and str")
+    value: Exact | None = number_from(data["value"]) if kind == "int" else data["value"]
+    is_exact = is_text(value) if type(value) is str else value is not None
+    if value is None or type(value) is not TYPES[kind] or not is_exact:
         raise WitnessError(f"{name} has no exact value")
     return Argument(name, data["kind"], value)
 

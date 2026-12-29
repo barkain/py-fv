@@ -29,6 +29,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from pyfv.isolation import is_trusted
 from pyfv.source import Module, package_of
 
 
@@ -48,6 +49,7 @@ type Snapshot = dict[str, File]  # module or file -> file
 MISSING = "this version does not have the file"
 
 STANDARD = {Path(sysconfig.get_path(name)).resolve() for name in ("stdlib", "platstdlib")}
+FROZEN = "<frozen "  # the name of a file that is inside of Python itself
 
 
 # An absolute path in a longer text, such as an option.
@@ -298,6 +300,13 @@ def installed_file(module: str) -> Path | None:
 def is_installed(path: Path, folders: Path) -> bool:
     is_package = not {"site-packages", "dist-packages"}.isdisjoint(folders.parts)
     return is_package or any(path.is_relative_to(folder) for folder in STANDARD)
+
+
+def is_library(file: str) -> bool:
+    """Return True for a file from Python, py-fv or an installed package."""
+    if file.startswith(FROZEN):
+        return True
+    return is_trusted(file) or is_installed(Path(file).resolve(), Path(file))
 
 
 @cache

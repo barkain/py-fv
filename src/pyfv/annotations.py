@@ -59,7 +59,7 @@ def read_type(node: ast.expr, module: Module) -> Any:
             raise reject(node, module, reason)
         case ast.Name() | ast.Attribute():
             found = find(node, module)
-            if found is int or found is bool:
+            if found is int or found is bool or found is str:  # a proof never finds `str`
                 return found
             if isinstance(found, Definition):
                 return defined_type(found)
@@ -70,7 +70,7 @@ def read_type(node: ast.expr, module: Module) -> Any:
             if found is tuple and len(parts) == 2 and texts[-1:] == [...]:
                 return GenericAlias(tuple, (read_type(parts[0], module), ...))
             is_text = len(texts) == len(parts) and all(type(text) is str for text in texts)
-            if found is Literal and is_text:
+            if found is Literal and is_text and texts:  # `Literal[()]` has no value at all
                 return Literal[*texts]
             if found is Annotated and len(parts) > 1:
                 limits = [read_limit(p, module) for p in parts[1:]]
@@ -205,7 +205,7 @@ def read_number(node: ast.expr, module: Module) -> int:
 def as_text(live: Any, module: Module) -> Any:
     """Return a type that Python stores, in the form of `read_type`. This runs no other code."""
     kind = type(live)
-    if live is int or live is bool:
+    if live is int or live is bool or live is str:
         return live
     if kind is str:
         return read_annotation(parse(live), module)
@@ -319,4 +319,4 @@ def item_type(tp: Any) -> Any | None:
 
 def is_record(tp: Any) -> bool:
     """Return True for a dataclass. All other types in the form of `read_type` are known."""
-    return type(tp) is type and tp is not int and tp is not bool
+    return type(tp) is type and tp is not int and tp is not bool and tp is not str

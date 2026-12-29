@@ -1,23 +1,25 @@
-"""Run the code and the model with a saved input, and compare what they really do.
+"""Run the code and the model with exact inputs, and compare what they really do.
 
 This confirms that a failed goal is a real difference in Python. Later it shows that a repair
 removed the difference. It says nothing about other inputs, so it is never a proof.
 
 The process of the checker does this work, and it never imports the project. Each function runs in
-a new process (`trial`), and two times for each input.
+a new process (`trial`), and two times for each input. A replay has one input for each process. The
+generated tests (`testing`) have many.
 """
 
 import pickle
 import platform
 import tempfile
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from pyfv.config import Case
+from pyfv.domain import Question
 from pyfv.git import environment
 from pyfv.inputs import Input, Source, Unused, save
 from pyfv.limits import SECONDS, run_limited
@@ -31,12 +33,13 @@ from pyfv.outcome import (
     shown,
 )
 from pyfv.snapshot import Tree
-from pyfv.strict_json import decode
+from pyfv.strict_json import decode, read_as
 from pyfv.trial import Trial
 from pyfv.witness import Argument, WitnessError, arguments_as_data, check_arguments
 from pyfv.worker import Identity, command_for
 
 LONGEST_ANSWER = 1_000_000  # bytes
+MODEL, CODE = "the model", "the code"
 
 
 class Outcome(StrEnum):
@@ -105,6 +108,10 @@ class TrialError(Exception):
     """A process gave no complete and correct answer."""
 
 
+class TimeOver(TrialError):
+    """There was no time for an answer. This is no fact about the function."""
+
+
 # --- The decision ----------------------------------------------------------------------------
 
 
@@ -151,7 +158,7 @@ def replay(
             items.append(ready)
             continue
         if ready not in known:
-            known[ready] = run_twice(tree, case, identity, ready, seconds)
+            [known[ready]] = run_twice(tree, case, identity, [ready], lambda: seconds)
         items.append(judge(given, ready, known[ready], identity, facts))
     return items
 
@@ -188,42 +195,74 @@ def prepare(given: Input, identity: Identity) -> tuple[Argument, ...] | Item:
         return Item(given, Outcome.FAILED, f"the arguments are not valid: {error}")
 
 
+# Gets each answer when it arrives: the name of the function, the inputs and the answer.
+type Seen = Callable[[str, Sequence[tuple[Argument, ...]], Answer], None]
+
+
 def run_twice(
-    tree: Tree, case: Case, identity: Identity, arguments: tuple[Argument, ...], seconds: int
-) -> Runs:
-    """Run the model and the code in new processes, two times each.
+    tree: Tree,
+    case: Case,
+    identity: Identity,
+    inputs: Sequence[tuple[Argument, ...]],
+    seconds: Callable[[], int],
+    seen: Seen | None = None,
+) -> list[Runs]:
+    """Run the model and the code in new processes, two times each. Return one item for each input.
 
     Only the second process of each function also imports the other functions, in the order of the
     proof. So the first one shows what the function does alone. The second one shows if another
-    module changes a value, or if it loads a class again.
+    module changes a value, or if it loads a class again. It has the inputs in the opposite order,
+    so it also shows if an earlier call changes a later one.
     """
-    functions = {"the model": (case.model, case.code), "the code": (case.code, case.model)}
     modules = tuple(reference.partition(":")[0] for reference in case.references)
-    rounds = []
-    for number in range(2):
-        found = {}
-        for name, (function, other) in functions.items():
-            place = identity.functions.get(other)
-            identifier = uuid.uuid4().hex
-            request = (identifier, tree, function, arguments, identity.files, seconds)
-            trial = Trial(*request, first=modules if number else (), other=place)
-            try:
-                found[name] = run_trial(trial, show=number == 0)
-            except TrialError as error:
-                return Runs(problem=(Outcome.FAILED, f"{name}: {error}"))
-        rounds.append(found)
-    first, second = rounds
     try:
-        for name in functions:
-            check_classes(first[name], second[name])
+        first = run_both(tree, case, identity, inputs, seconds, seen, show=True)
+        second = run_both(tree, case, identity, inputs[::-1], seconds, seen, first=modules)
+    except TrialError as error:
+        return [Runs(problem=(Outcome.FAILED, str(error)))] * len(inputs)
+    return [compare_runs(*pair) for pair in zip(first, second[::-1], strict=True)]
+
+
+def compare_runs(first: tuple[Data, Data], second: tuple[Data, Data]) -> Runs:
+    both = [*zip((MODEL, CODE), first, second, strict=True)]
+    try:
+        for _, before, after in both:
+            check_classes(before, after)
     except OutcomeError as error:
         return Runs(problem=(Outcome.FAILED, f"no comparison is possible: {error}"))
     problems = [
-        (Outcome.UNSTABLE, f"{name} {shown(first[name])}, and then it {shown(second[name])}")
-        for name in functions
-        if is_different(first[name], second[name])
+        (Outcome.UNSTABLE, f"{name} {shown(before)}, and then it {shown(after)}")
+        for name, before, after in both
+        if is_different(before, after)
     ]
-    return Runs(first["the model"], first["the code"], next(iter(problems), None))
+    return Runs(*first, next(iter(problems), None))
+
+
+def run_both(
+    tree: Tree,
+    case: Case,
+    identity: Identity,
+    inputs: Sequence[tuple[Argument, ...]],
+    seconds: Callable[[], int],
+    seen: Seen | None = None,
+    *,
+    first: tuple[str, ...] = (),
+    show: bool = False,
+) -> list[tuple[Data, Data]]:
+    """Return what the model and the code did for each input."""
+    functions = {MODEL: (case.model, case.code), CODE: (case.code, case.model)}
+    outcomes = []
+    for name, (function, other) in functions.items():
+        place = identity.functions.get(other)
+        try:
+            request = (uuid.uuid4().hex, tree, function, tuple(inputs), identity.files, seconds())
+            answer = run_trial(Trial(*request, first=first, other=place), show=show)
+        except TrialError as error:
+            raise type(error)(f"{name}: {error}") from error
+        outcomes.append(answer.outcomes)
+        if seen is not None:
+            seen(name, inputs, answer)
+    return [*zip(*outcomes, strict=True)]
 
 
 def judge(
@@ -315,34 +354,57 @@ def save_differences(
 # --- One process -----------------------------------------------------------------------------
 
 
-def run_trial(trial: Trial, *, show: bool) -> Data:
+@dataclass(frozen=True, slots=True)
+class Answer:
+    outcomes: list[Data]  # in the order of the inputs
+    used: dict[str, str]  # each function of the project that started, and a text for a person
+
+
+def run_trial(trial: Trial, *, show: bool) -> Answer:
     """Run one function in a new process, and stop everything that it started."""
+    content = ask(trial, show=show, longest=LONGEST_ANSWER * max(1, len(trial.inputs)))
+    try:
+        return read_trial(content, len(trial.inputs))
+    except ValueError as error:
+        raise TrialError(f"its answer is not valid: {error}") from error
+
+
+def ask(asked: Trial | Question, *, show: bool, longest: int = LONGEST_ANSWER) -> Any:
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         request, answer = Path(directory, "ask"), Path(directory, "answer")
-        request.write_bytes(pickle.dumps(trial))
-        command = command_for(trial.tree, "trial", str(request), str(answer))
-        folder, seconds = trial.tree.folder, trial.seconds
+        request.write_bytes(pickle.dumps(asked))
+        command = command_for(asked.tree, "trial", str(request), str(answer))
+        folder, seconds = asked.tree.folder, asked.seconds
         status, text = run_limited(command, folder, environment(), seconds, show=show)
         if status is None:
-            raise TrialError(f"no answer after {seconds} seconds")
+            raise TimeOver(f"no answer after {seconds} seconds")
         if status != 0 or not answer.exists():
             lines = text.splitlines()
             reason = f": {lines[-1]}" if lines else ""
             raise TrialError(f"its process stops with the exit code {status}{reason}")
-        return read_answer(answer, trial.number)
+        return read_answer(answer, asked.number, longest)
 
 
-def read_answer(file: Path, number: str) -> Data:
-    if file.stat().st_size > LONGEST_ANSWER:
+def read_answer(file: Path, number: str, longest: int = LONGEST_ANSWER) -> dict[str, Any]:
+    """Return the content without the number of the trial."""
+    if file.stat().st_size > longest:
         raise TrialError("its result is too long")
     try:
         content: Any = decode(file.read_bytes())
-        if type(content) is not dict or content.get("trial") != number:
-            raise TrialError("its answer belongs to another trial")
-        if content.keys() == {"trial", "failure"}:
-            raise TrialError(str(content["failure"]))
-        if content.keys() != {"trial", "outcome"}:
-            raise TrialError("its answer is not complete")
-        return check_outcome(content["outcome"])
     except ValueError as error:
         raise TrialError(f"its answer is not valid: {error}") from error
+    if type(content) is not dict or content.pop("trial", None) != number:
+        raise TrialError("its answer belongs to another trial")
+    if content.keys() == {"failure"}:
+        raise TrialError(str(content["failure"]))
+    return content
+
+
+def read_trial(content: dict[str, Any], number: int) -> Answer:
+    if content.keys() != {"outcomes", "used"}:
+        raise TrialError("its answer is not complete")
+    outcomes, used = content["outcomes"], content["used"]
+    if type(outcomes) is not list or len(outcomes) != number:
+        raise TrialError("it does not have exactly one outcome for each input")
+    functions = read_as(dict[str, str], used, "used")
+    return Answer([check_outcome(outcome) for outcome in outcomes], functions)

@@ -49,6 +49,7 @@ from pyfv.outcome import (
 )
 from pyfv.proving import Report
 from pyfv.replay import (
+    Answer,
     Item,
     Outcome,
     Replay,
@@ -57,6 +58,7 @@ from pyfv.replay import (
     facts_in,
     judge,
     read_answer,
+    read_trial,
     replay,
 )
 from pyfv.reports import Proof
@@ -467,7 +469,8 @@ def test_a_process_that_stops_after_its_answer(
 ) -> None:
     program = (
         "import json, pickle, sys\ntrial = pickle.load(open(sys.argv[1], 'rb'))\n"
-        f"json.dump({{'trial': trial.number, 'outcome': {ONE}}}, open(sys.argv[2], 'w'))\n"
+        f"answer = {{'trial': trial.number, 'outcomes': [{ONE}], 'used': {{}}}}\n"
+        "json.dump(answer, open(sys.argv[2], 'w'))\n"
         f"sys.exit({status})\n"
     )
     monkeypatch.setattr(
@@ -948,25 +951,38 @@ def test_the_name_of_a_saved_file(tmp_path: Path) -> None:
 
 def test_an_answer_that_is_not_valid(tmp_path: Path) -> None:
     file = tmp_path / "answer"
-    file.write_text(json.dumps({"trial": "1", "outcome": ONE}))
-    assert read_answer(file, "1") == ONE
+
+    def read_one(text: str) -> Answer:
+        file.write_text(text)
+        try:
+            return read_trial(read_answer(file, "1"), 1)
+        except ValueError as error:  # `run_trial` does the same
+            raise TrialError(str(error)) from error
+
+    correct = {"trial": "1", "outcomes": [ONE], "used": {"1:2:3": "g in a.py"}}
+    assert read_one(json.dumps(correct)) == Answer([ONE], {"1:2:3": "g in a.py"})
+    outcomes = f'"outcomes": [{json.dumps(ONE)}]'
     for text in (
         "",
-        '{"trial": "1", "outcome": {"returned"',
+        '{"trial": "1", "outcomes": [{"returned"',
         json.dumps([]),
-        json.dumps({"trial": "2", "outcome": ONE}),
-        f'{{"trial": "1", "outcome": {json.dumps(ONE)}, "outcome": {json.dumps(ONE)}}}',
-        json.dumps({"outcome": ONE}),
+        json.dumps(correct | {"trial": "2"}),
+        f'{{"trial": "1", "used": {{}}, {outcomes}, {outcomes}}}',
+        json.dumps({"outcomes": [ONE], "used": {}}),
         json.dumps({"trial": "1"}),
-        json.dumps({"trial": "1", "outcome": ONE, "verdict": "PROVED"}),
-        json.dumps({"trial": "1", "outcome": {"returned": 1}}),
+        json.dumps({"trial": "1", "outcomes": [ONE]}),
+        json.dumps(correct | {"verdict": "PROVED"}),
+        json.dumps(correct | {"outcomes": [{"returned": 1}]}),
+        json.dumps(correct | {"outcomes": []}),
+        json.dumps(correct | {"outcomes": [ONE, ONE]}),
+        json.dumps(correct | {"outcomes": ONE}),
+        json.dumps(correct | {"used": {"g": 1}}),
         json.dumps({"trial": "1", "failure": "no memory"}),
-        json.dumps({"trial": "1", "outcome": ONE, "more": "x" * 2_000_000}),
+        json.dumps(correct | {"more": "x" * 2_000_000}),
         "[" * 100_000,
     ):
-        file.write_text(text)
         with pytest.raises(TrialError):
-            read_answer(file, "1")
+            read_one(text)
 
 
 def record(**fields: Json) -> Json:

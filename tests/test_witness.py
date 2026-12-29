@@ -25,10 +25,12 @@ from pyfv.translate import limit_rule
 from pyfv.witness import (
     MOST_DIGITS,
     Argument,
+    Exact,
     Parameter,
     Witness,
     WitnessError,
     WitnessStatus,
+    arguments_as_data,
     arguments_from,
     as_call,
     as_data,
@@ -40,7 +42,7 @@ HEAD = "from typing import Annotated, Literal\nfrom annotated_types import Ge, G
 HEAD += "from dataclasses import dataclass\n"
 
 
-def rebuilt(witness: Witness, model: Any) -> tuple[list[int | bool], dict[str, int | bool]]:
+def rebuilt(witness: Witness, model: Any) -> tuple[list[Exact], dict[str, Exact]]:
     """Send the arguments through JSON, as another process does."""
     data = json.loads(json.dumps(as_data(witness)))
     arguments = arguments_from(data["arguments"], parameters_of(model))
@@ -150,7 +152,7 @@ def test_the_billing_failure(project: Path) -> None:  # noqa: F811
     arguments = arguments_from(witness["arguments"], parameters_of(additional_charge))
     positions, names = as_call(arguments)
     price, paid = positions
-    assert names == {}
+    assert names == {} and type(price) is int and type(paid) is int
     assert additional_charge(price, paid) == price - paid != price  # the defect returns `price`
 
 
@@ -482,3 +484,23 @@ def test_the_longest_number(sign: str) -> None:
 def test_the_schema_describes_each_witness() -> None:
     schema = VALIDATOR.schema["$defs"]["witness"]["properties"]
     assert schema["status"]["enum"] == [*WitnessStatus]
+
+
+# --- Texts -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["", "a\0b", "é\U0001f600", "\u2028"])
+def test_a_text_stays_equal(value: str) -> None:
+    """A proof has no texts, but a generated test does."""
+    parameters = (Parameter("x", "x", "positional_or_keyword", "str"),)
+    data = arguments_as_data((Argument("x", "positional_or_keyword", value),))
+    [argument] = arguments_from(json.loads(json.dumps(data)), parameters)
+    assert argument.value == value
+
+
+def test_a_part_of_a_character() -> None:
+    """Such a text can change its meaning in a file."""
+    parameters = (Parameter("x", "x", "positional_or_keyword", "str"),)
+    data = arguments_as_data((Argument("x", "positional_or_keyword", "\ud800"),))
+    with pytest.raises(WitnessError, match="x has no exact value"):
+        arguments_from(data, parameters)

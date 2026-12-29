@@ -57,7 +57,7 @@ class Source:
     """The content of a file."""
 
     tree: ast.Module
-    code: frozenset[CodeType]  # all the code that Python makes from the file
+    code: dict[CodeType, int]  # all the code that Python makes from the file, with a number
     definitions: dict[str, ast.stmt]  # only names with exactly one definition
 
 
@@ -67,7 +67,7 @@ def read(content: bytes) -> Source:
         warnings.simplefilter("ignore")
         compiled = compile(content, "source", "exec", dont_inherit=True)
         tree = ast.parse(content)
-    codes = frozenset(all_code(compiled))
+    codes = {code: number for number, code in enumerate(all_code(compiled))}
     changes = Counter(name for name in changed_names(compiled, "NAME"))
     by_function = {name for code in codes for name in changed_names(code, "GLOBAL")}
     if any(isinstance(n, ast.ImportFrom) and n.names[0].name == "*" for n in ast.walk(tree)):
@@ -222,15 +222,20 @@ def find(node: ast.expr, module: Module) -> Any:
     match node:
         case ast.Name(id=name) if name in module.names or name in module.source.definitions:
             return member(module, name, module)
-        case ast.Name(id=name) if name in KNOWN["builtins"]:
-            if vars(builtins).get(name) is not KNOWN["builtins"][name]:
+        case ast.Name(id=name) if name in (known := builtin_names()):
+            if vars(builtins).get(name) is not known[name]:
                 raise Untranslatable(f"the program replaces the function {name} of Python")
-            return KNOWN["builtins"][name]
+            return known[name]
         case ast.Attribute(value=value, attr=name):
             owner = find(value, module)
             if isinstance(owner, Module):
                 return member(owner, name, module)
     raise reject(node, module, "this name is not supported")
+
+
+def builtin_names() -> dict[str, object]:
+    proof = PROOF.get()
+    return KNOWN["builtins"] | (proof.names if proof else {})
 
 
 def member(module: Module, name: str, user: Module) -> Any:
