@@ -10,7 +10,7 @@ import os
 import pickle
 import sys
 import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -75,17 +75,23 @@ def main(request: str, answer: str) -> None:
 
 
 def run(trial: Trial, begin: int) -> dict[str, Any]:
-    units = note_units()
+    units, files = note_units(), note_files()
     if trial.first:
         import_modules(trial.tree.project, [*trial.first])
     with watch() as at_import:
         if not trial.first:  # this import must not use the other function
             import_modules(trial.tree.project, [trial.function.partition(":")[0]])
+    opened = {*files}
     with watch() as at_call:
-        outcomes = outcomes_of(trial)
+        function = checked_function(trial)
+        files.clear()  # py-fv itself reads files for this check
+        outcomes = outcomes_of(trial, function)
+        opened |= files
     if any(is_function(code, trial.other) for code in (*at_import, *at_call)):
         raise Untranslatable("it uses the other function of the case, so this shows nothing")
-    return {"outcomes": outcomes, "used": used_code(at_call, units, begin)}
+    # With other modules in this process, nobody knows which function needs a file.
+    own = [] if trial.first else sorted(files_in(trial.tree, opened))
+    return {"outcomes": outcomes, "used": used_code(at_call, units, begin), "opened": own}
 
 
 @contextmanager
@@ -139,6 +145,28 @@ def note_units() -> list[tuple[CodeType, str]]:
     return units
 
 
+def note_files() -> set[str]:
+    """Return a set that gets the path of each file that this process opens, also for an import."""
+    opened = set[str]()
+
+    def note(event: str, arguments: tuple[Any, ...]) -> None:
+        if event == "open" and isinstance(arguments[0], (str, bytes)):  # else it is already open
+            opened.add(os.path.abspath(os.fsdecode(arguments[0])))
+
+    sys.addaudithook(note)
+    return opened
+
+
+def files_in(tree: Tree, opened: Iterable[str]) -> Iterator[str]:
+    """Return the files of the repository. A virtual environment can be in the same folder."""
+    root = tree.root.resolve()
+    for path in map(Path, opened):
+        real = path.resolve()
+        place = next((each for each in (real, path) if each.is_relative_to(root)), None)
+        if place and path.is_file() and not is_library(str(path)):  # it can also be a link
+            yield str(place)
+
+
 def used_code(
     started: list[CodeType], units: list[tuple[CodeType, str]], begin: int
 ) -> dict[str, str]:
@@ -187,8 +215,7 @@ def is_same_file(first: str, second: str) -> bool:
     return False
 
 
-def outcomes_of(trial: Trial) -> list[Data]:
-    function = checked_function(trial)
+def outcomes_of(trial: Trial, function: Any) -> list[Data]:
     before = {name: dict(Module(name).names) for name in trial.files.keys() & sys.modules.keys()}
 
     def is_known(cls: type) -> bool:

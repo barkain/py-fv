@@ -91,6 +91,8 @@ rules = "models.checkout:rules"   # optional
 
 `pyfv PROJECT` checks every case. The exit code is 0 only if all goals of all cases are proved.
 
+A case can also say which methods it needs: `require = ["prove"]` (the default), `["test"]` for [generated tests](TESTS.md), or both. Each required method needs its own success.
+
 ## 4. How the proof works
 
 ### 4.1 Functions without a loop
@@ -243,9 +245,9 @@ Three limits stay:
 - Python itself can load files before py-fv starts, for example `sitecustomize.py` and the `.pth` files of installed packages. These files belong to the environment.
 - The Python function `prove` has no other process, because its caller has already imported the program. In CI, use the command.
 
-### 5.4 A replay is the only place that runs a function
+### 5.4 Only a replay and a generated test run a function
 
-The option [`--replay`](REPLAY.md) runs the code and the model with the exact input of a failed goal. It is the only part of py-fv that calls a function of the project, and only the command line can start it.
+The option [`--replay`](REPLAY.md) runs the code and the model with the exact input of a failed goal. [Generated tests](TESTS.md) run them with many inputs, but only for a case that requires them. No other part of py-fv calls a function of the project. Both use the same processes:
 
 ```
 checker ─▶ worker: describes the model ─▶ parameters and hashes
@@ -370,15 +372,17 @@ The checker imports the modules that it checks, so their top-level code runs. Wi
 | D12 | The text and the JSON report come from the same objects. | Nobody has to read a verdict from printed text. Text of the project could look like a verdict. |
 | D13 | The decision about a merge is a [pure function](GATE.md), separate from the checks. | Its rules can then be tested without a project or a solver. An approval is a fact for the decision, and never changes a result. |
 | D14 | An exact input is separate from the text for a person, and py-fv calculates the goal again with it. | A program must never read a printed value as code. The source of a value is then not important: z3 gives no value for a parameter that does not change the failure. |
-| D15 | A run of the functions needs its own option and the name of the case. | A proof runs no code of the project, and this must stay true. The project must not decide what runs. |
+| D15 | A replay needs its own option and the name of the case. | A proof runs no code of the project, and this must stay true. |
 | D16 | A saved input belongs to a hash of the model. | An input for another model says nothing. A person must decide about it, so py-fv stops and never ignores it. |
 | D17 | Generated tests have their own generator, and they do not use the translation. | Then an error in the translation cannot hide a difference. The generator is small, needs no other package, and gives the same inputs in each version of Python. |
+| D18 | A case says which methods it needs, and py-fv never changes a method. | A failed proof with 1000 equal samples is still a failed proof. If a project wants a weaker check, its registration must say it, and a person reviews this change. |
+| D19 | For a model without a proof, py-fv compares all files that its import loads, and also looks at the files that it opens. | The proof knows the meaning of each line, and a test does not. An additional review is better than a wrong `MODEL UNCHANGED`. |
 
 D1 to D3 replace the design of draft v0.2, which used annotations in the code and specs in the language of each prover.
 
 ## 10. Status and next steps
 
-The prototype covers sections 3 to 6 with z3 and cvc5. It proves the checkout and job examples and rejects the wrong edits in `tests/test_edits.py` and `tests/test_jobs.py`. It also checks the job queue with TLA+.
+The prototype covers sections 3 to 6 with z3 and cvc5. It proves the checkout and job examples and rejects the wrong edits in `tests/test_edits.py` and `tests/test_jobs.py`. It also checks the job queue with TLA+. A case can require [generated tests](TESTS.md) for code that the proof does not support.
 
 | Step | Content | Why |
 | --- | --- | --- |

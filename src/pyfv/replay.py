@@ -13,7 +13,7 @@ import platform
 import tempfile
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -332,7 +332,7 @@ def save_differences(
         if item.arguments in goals and item.outcome is Outcome.DIFFERENT and item.input.goal:
             assert identity.specification and item.model and item.code
             origin = {
-                "references": asdict(case),
+                "references": case.by_part(),
                 "program": identity.program,
                 "code": item.code,
                 "python": platform.python_version(),
@@ -358,6 +358,8 @@ def save_differences(
 class Answer:
     outcomes: list[Data]  # in the order of the inputs
     used: dict[str, str]  # each function of the project that started, and a text for a person
+    # Each file of the repository that the process opened. Empty if it imported other modules too.
+    opened: tuple[str, ...] = ()
 
 
 def run_trial(trial: Trial, *, show: bool) -> Answer:
@@ -401,10 +403,11 @@ def read_answer(file: Path, number: str, longest: int = LONGEST_ANSWER) -> dict[
 
 
 def read_trial(content: dict[str, Any], number: int) -> Answer:
-    if content.keys() != {"outcomes", "used"}:
+    if content.keys() != {"outcomes", "used", "opened"}:
         raise TrialError("its answer is not complete")
     outcomes, used = content["outcomes"], content["used"]
     if type(outcomes) is not list or len(outcomes) != number:
         raise TrialError("it does not have exactly one outcome for each input")
     functions = read_as(dict[str, str], used, "used")
-    return Answer([check_outcome(outcome) for outcome in outcomes], functions)
+    opened = read_as(tuple[str, ...], content["opened"], "opened")
+    return Answer([check_outcome(outcome) for outcome in outcomes], functions, opened)

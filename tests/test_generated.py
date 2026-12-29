@@ -12,7 +12,7 @@ import pytest
 from projects import BILLING, CASE, DEFECT, edit, pyfv, report_of, write_case
 
 from pyfv import gate, testing
-from pyfv.config import Case, read_cases
+from pyfv.config import read_cases
 from pyfv.gate import Action, Evidence, Facts, Obligation, Reason
 from pyfv.generator import (
     LONGEST,
@@ -28,8 +28,9 @@ from pyfv.generator import (
 )
 from pyfv.inputs import Input, read_inputs
 from pyfv.replay import TrialError
+from pyfv.reporting import generated_as_json
 from pyfv.snapshot import Tree
-from pyfv.testing import GeneratedRun, as_data, run_tests
+from pyfv.testing import GeneratedRun, run_tests
 from pyfv.witness import Argument, Parameter, arguments_in
 
 WAY = "positional_or_keyword"
@@ -251,7 +252,7 @@ def test_code_that_the_proof_does_not_support(tmp_path: Path) -> None:
 def test_a_run_again_from_the_data_of_a_failure(tmp_path: Path) -> None:
     """The report has the exact input. The seed is not necessary, and not sufficient."""
     wrong = run_case(tmp_path / "project", STRIP.format(""), LABEL)
-    [finding] = json.loads(json.dumps(as_data(wrong)))["findings"]
+    [finding] = json.loads(json.dumps(generated_as_json(wrong)))["findings"]
     row = arguments_in(finding["arguments"])
     given = Input("saved.json", "f", None, None, CASE, row, expected=finding["model"])
     plan = Plan(samples=1, max_attempts=1, seed=7)
@@ -525,13 +526,3 @@ def test_only_a_complete_run_can_pass(outcome: str, replay: str) -> None:
     assert found.outcomes == (outcome,)
     assert decision(found).action is not Action.ELIGIBLE
     assert GeneratedRun(Plan(), ()).outcomes == ("ERROR",), "nothing ran"
-
-
-def test_the_command_cannot_start_it(tmp_path: Path) -> None:
-    """It needs a protected registration first."""
-    project = write_case(tmp_path / "project", NUMBER + "return x", NUMBER + "return x")
-    edit(project / "pyproject.toml", '"reference:f"', '"reference:f", require = ["test"]')
-    run = pyfv(project)
-    assert (run.returncode, "require" in run.stderr) == (2, True)
-    assert "TESTED" not in pyfv(project, "--help").stdout
-    assert not hasattr(Case("a:f", "b:f"), "require")

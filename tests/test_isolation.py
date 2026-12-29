@@ -142,6 +142,8 @@ sys.monitoring.use_tool_id(4, "monitor")
 sys.monitoring.register_callback(4, events.PY_START, start)
 sys.monitoring.set_events(4, events.PY_START)
 for case in cases.values():
+    if "prove" not in case.require:
+        continue
     translation, read = worker.translate_case(tree, case)
     identity = worker.identity_of(case, translation, read)
     print(decide(translation).ok, identity.program is not None)
@@ -157,7 +159,7 @@ def test_the_examples_run_no_code_and_import_nothing() -> None:
     """An import during a proof would run the import hooks of other packages."""
     command = [sys.executable, "-B", "-c", MONITOR, str(EXAMPLES)]
     run = subprocess.run(command, capture_output=True, text=True)
-    expected = "True True\n" * 3 + "True\nset()\n"  # three cases and one system
+    expected = "True True\n" * 3 + "True\nset()\n"  # three cases with a proof, and one system
     assert run.stdout == expected, run.stdout + run.stderr
 
 

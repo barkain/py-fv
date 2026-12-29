@@ -13,11 +13,11 @@ import os
 import shutil
 import tempfile
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 
-from pyfv.config import Case, ProgramError, System, read_cases, read_systems
+from pyfv.config import PROVE, TEST, Case, ProgramError, System, read_cases, read_systems
 from pyfv.git import checkout, common_version, files, git, link_other_files, reason_against
 from pyfv.proving import Report, decide
 from pyfv.snapshot import MISSING, File, Snapshot, Tree, fingerprint
@@ -279,6 +279,39 @@ def compare_case(
     base: Tree,
     tree: Tree,
 ) -> Comparison:
+    """Compare the model, and also what the case requires. A person must always see both."""
+    found = compare_model(name, old, new, before, after, base, tree)
+    summary, unknown = found.summary, unknown_files(after)
+    changes = changed_requirement(old, new) if old else []
+    if unknown and summary is not Summary.MODEL_DEPENDS_ON_THE_CODE:
+        summary = Summary.MODEL_NOT_COMPARED
+    elif changes and summary is Summary.MODEL_UNCHANGED:
+        summary = Summary.MODEL_CHANGED
+    return replace(found, summary=summary, details=(*found.details, *unknown, *changes))
+
+
+def unknown_files(after: Specification) -> tuple[str, ...]:
+    """Describe the files of a model without a proof that the comparison does not contain."""
+    if after.unknown is None:
+        text = (
+            "The generated tests did not run, so py-fv does not know which files the model opens. "
+        )
+        return (text + "Compare it without `--only`.",)
+    if after.unknown:
+        start = "The model opens files that it does not import with a normal `import`:"
+        return (start, *after.unknown)
+    return ()
+
+
+def compare_model(
+    name: str,
+    old: Case | None,
+    new: Case,
+    before: Described | str,
+    after: Specification,
+    base: Tree,
+    tree: Tree,
+) -> Comparison:
     # Compare the paths too, because one file can have two module names.
     if after.code in {file.path for file in after.files.values()}:
         details = (f"the model uses {after.code}, so the model is not independent",)
@@ -291,9 +324,16 @@ def compare_case(
     if isinstance(before, str):
         return not_compared(name, Summary.MODEL_NOT_COMPARED, before)
 
-    earlier = before[f"case {name}"]
-    changes = [f"registration: {k}" for k in ("code", "model", "rules") if old[k] != new[k]]
-    changes += sorted(changed_files(earlier.files, after.files).values())
+    earlier, parts = before[f"case {name}"], old.by_part()
+    changes = [f"registration: {k}" for k, own in new.by_part().items() if parts[k] != own]
+    files_before, files_after = earlier.files, after.files
+    is_same_way = (PROVE in old.require) == (PROVE in new.require)
+    if not is_same_way:  # a proof and a test do not use the same list of files
+        common = files_before.keys() & files_after.keys()
+        files_before, files_after = (
+            {module: files[module] for module in common} for files in (files_before, files_after)
+        )
+    changes += sorted(changed_files(files_before, files_after).values())
     if not changes and not earlier.problem:
         return Comparison(name, Summary.MODEL_UNCHANGED)
     old_model = None
@@ -301,9 +341,30 @@ def compare_case(
         changes.append(f"The old model is not complete: {earlier.problem}")
     elif any(file.digest == MISSING for file in earlier.files.values()):
         changes.append("The old model needs files that are not in the base version.")
-    elif old.code == new.code:
+    elif old.code == new.code and PROVE in new.require and is_same_way:
         old_model = check_old_model(name, earlier.files, after, base, tree)
     return Comparison(name, Summary.MODEL_CHANGED, tuple(changes), old_model)
+
+
+def changed_requirement(old: Case, new: Case) -> list[str]:
+    """Describe each change of the methods and of the plan, and what the new version loses."""
+    names = {PROVE: "a proof", TEST: "generated tests"}
+    changes = []
+    if old.require != new.require:
+        before, after = (", ".join(case.require) for case in (old, new))
+        changes.append(f"registration: require = {after} (before: {before})")
+        lost = [names[method] for method in old.require if method not in new.require]
+        changes += [f"This version does not require {what} any more" for what in lost]
+    if old.testing and new.testing:
+        plan, present = asdict(old.testing), asdict(new.testing)
+        changes += [
+            f"registration: testing.{name} = {value} (before: {plan[name]})"
+            for name, value in present.items()
+            if value != plan[name]
+        ]
+        if present["samples"] < plan["samples"]:
+            changes.append("This version requires fewer inputs")
+    return changes
 
 
 def changed_files(before: Snapshot, after: Snapshot) -> dict[str, str]:

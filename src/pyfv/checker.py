@@ -1,8 +1,8 @@
 """Check every case and system that `pyproject.toml` registers.
 
 This process decides and prints each verdict. It never imports the project: `cli` starts it without
-the folders of the project, and a worker translates the project. With `--replay`, other workers also
-run the functions of one case.
+the folders of the project, and a worker translates the project. Other workers run the functions of
+a case, but only with `--replay` or if the case requires generated tests.
 """
 
 import argparse
@@ -10,11 +10,12 @@ import os
 import signal
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from subprocess import SubprocessError
 
 from pyfv.base import BaseError, compare_with_base, in_repository
-from pyfv.config import Case, ProgramError, System, read_cases, read_systems
+from pyfv.config import PROVE, TEST, Case, ProgramError, System, read_cases, read_systems
 from pyfv.evaluation import EvaluationError
 from pyfv.git import GitError
 from pyfv.inputs import Found, InputError, check_reports, read_inputs
@@ -33,9 +34,10 @@ from pyfv.reporting import (
     one_block,
     printable,
 )
-from pyfv.snapshot import Tree
+from pyfv.snapshot import Tree, shown
+from pyfv.testing import NOT_TESTED, run_tests
 from pyfv.tla import Operators, ToolsError, check_system
-from pyfv.worker import Answer, run
+from pyfv.worker import Answer, Described, Identity, run
 
 EXIT_CODES = (
     "Exit codes: 0 = all goals proved, 1 = a goal is not proved, 2 = the check cannot run, "
@@ -68,7 +70,7 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
         tree = in_repository(tree) if has_base else tree
         used = systems if options.tla else {}
         answer = run(tree, cases, used, compare=has_base, show=True)
-        check_subjects(found, project, answer, show)
+        check_subjects(found, tree, answer, show)
     except (GitError, OSError) as error:
         code = "base_unavailable" if has_base else "program_error"
         raise Stop(Issue(code, f"Cannot compare with {options.base}: {error}")) from error
@@ -78,14 +80,15 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
         try:
             if isinstance(answer.described, str):
                 raise BaseError(answer.described)
-            commit, items = compare_with_base(tree, options.base, answer.described)
+            described = with_opened_files(tree, answer.described, found.subjects)
+            commit, items = compare_with_base(tree, options.base, described)
         except (BaseError, GitError, ProgramError, RuntimeError) as error:
             message = f"Cannot compare with {options.base}: {error}"
             raise Stop(Issue("base_unavailable", message)) from error
         found.compared = Compared(commit, tuple(items))
         show(lines_of_comparison(options.base, found.compared))
     needs_approval = found.exit_code == 3
-    if not needs_approval and not any(subject.result for subject in found.subjects):
+    if not needs_approval and not any(subject.results for subject in found.subjects):
         raise Stop(Issue("nothing_checked", "Nothing was checked"))
 
 
@@ -104,6 +107,12 @@ def check_replay(
     [subject] = found.subjects
     name, case = subject.name, subject.registered
     assert isinstance(case, Case) and options.replay is not None
+    if PROVE not in case.require:
+        message = f"{name} requires no proof, so it has no failed goal for --replay"
+        raise Stop(Issue("replay_unavailable", message, (subject,)))
+    # The files about a case know only its functions.
+    case = case.functions
+    cases = {other: registered.functions for other, registered in cases.items()}
     try:
         given = read_inputs(Path(options.replay), name, cases)
     except (InputError, OSError) as error:
@@ -181,16 +190,19 @@ def select(found: Run, project: Path) -> dict[str, Case]:
     return cases
 
 
-def check_subjects(found: Run, project: Path, answer: Answer, show: Show) -> None:
+def check_subjects(found: Run, tree: Tree, answer: Answer, show: Show) -> None:
     trivial, issues = [], []
     for subject in found.subjects:
         if isinstance(subject.registered, Case):
             subject.identity = answer.identities[subject.name]
-            report = subject.result = decide(answer.cases[subject.name])
-            trivial += [subject] if report.depends_on_code else []
+            if PROVE in subject.required:
+                report = subject.result = decide(answer.cases[subject.name])
+                trivial += [subject] if report.depends_on_code else []
+            if TEST in subject.required:  # also after a failed proof
+                issues += test_one_case(subject, subject.registered, tree, subject.identity)
         elif not subject.is_skipped:
             operators = answer.systems[subject.name]
-            issues += check_one_system(subject, subject.registered, project, operators)
+            issues += check_one_system(subject, subject.registered, tree.project, operators)
         show(lines_of(subject))
     if trivial:
         issues.append(not_independent(trivial))
@@ -202,6 +214,38 @@ def not_independent(subjects: list[Subject]) -> Issue:
     names = ", ".join(subject.name for subject in subjects)
     message = f"The code and the model must be independent: {names}"
     return Issue("not_independent", message, tuple(subjects))
+
+
+def test_one_case(subject: Subject, case: Case, tree: Tree, identity: Identity) -> list[Issue]:
+    assert case.testing is not None
+    name = subject.name
+    if os.name != "posix":
+        reason = "the generated tests need Linux or macOS"
+        return [Issue("tool_error", f"Cannot test {name}: {reason}", (subject,))]
+    try:
+        subject.tested = run_tests(tree, case, case.testing, files=identity.files)
+    except OSError as error:
+        return [Issue("tool_error", f"Cannot test {name}: {error}", (subject,))]
+    if subject.tested.summary == NOT_TESTED:
+        message = f"The generated tests of {name} are not complete"
+        return [Issue("not_tested", message, (subject,))]
+    return []
+
+
+def with_opened_files(tree: Tree, described: Described, subjects: list[Subject]) -> Described:
+    """Add each file that a model opened, and that the comparison would not notice.
+
+    Only a model without a proof needs this. For a proof, py-fv reads the complete model.
+    """
+    found = dict(described)
+    for subject in subjects:
+        # An incomplete run did not open all files.
+        if subject.tested and subject.tested.sample and PROVE not in subject.required:
+            key = f"case {subject.name}"
+            known = {file.path for file in described[key].files.values()}
+            opened = {shown(tree, Path(path)) for path in subject.tested.opened}
+            found[key] = replace(described[key], unknown=tuple(sorted(opened - known)))
+    return found
 
 
 def check_one_system(
@@ -223,7 +267,8 @@ def show_text(lines: list[str]) -> None:
 def main(argv: list[str], search_path: list[str], options_of_python: list[str]) -> int:
     # As an exception, the signal also stops the programs that this process waits for.
     signal.signal(signal.SIGTERM, lambda number, _: sys.exit(128 + number))
-    text = "Prove that Python code gives the same result as a reviewed model."
+    text = "Check that Python code gives the same result as a reviewed model, with a proof for all "
+    text += "inputs. A case can also require generated tests. They RUN its code and its model."
     parser = argparse.ArgumentParser(prog="pyfv", description=text, epilog=EXIT_CODES)
     parser.add_argument("project", nargs="?", type=Path, default=Path("."))
     parser.add_argument("--only", metavar="NAME", help="check one case or system")

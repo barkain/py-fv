@@ -12,11 +12,14 @@ from importlib import metadata
 from typing import Any
 
 from pyfv.base import Comparison, OldModel
-from pyfv.config import Case, System
+from pyfv.config import PROVE, TEST, Case, System
+from pyfv.generator import VERSION
 from pyfv.outcome import shown
 from pyfv.proving import Report
 from pyfv.replay import Outcome, Replay
 from pyfv.reports import exit_code_of, next_action_of
+from pyfv.testing import Finding as TestFinding
+from pyfv.testing import GeneratedRun
 from pyfv.tla import TOOLS_VERSION, Result
 from pyfv.witness import Witness, arguments_as_data, as_data
 from pyfv.worker import Identity
@@ -24,6 +27,7 @@ from pyfv.worker import Identity
 SCHEMA_VERSION = 1  # a change that is not only an addition needs a new number
 LONGEST = 10_000  # the characters of one text, because a project can make a text very long
 MOST = 1_000  # the lines of one list of texts
+MOST_IN_JSON = 2**53  # many programs cannot read a larger number exactly
 
 
 # --- The result ------------------------------------------------------------------------------
@@ -49,12 +53,31 @@ class Subject:
     name: str
     registered: Case | System
     result: Report | Result | Replay | None = None  # None if no check ran
+    tested: GeneratedRun | None = None  # None if no generated test ran
     identity: Identity | None = None  # of a case
     is_skipped: bool = False  # a system without `--tla`
 
     @property
     def kind(self) -> str:
         return "case" if isinstance(self.registered, Case) else "system"
+
+    @property
+    def required(self) -> tuple[str, ...]:
+        return self.registered.require if isinstance(self.registered, Case) else ("tlc",)
+
+    @property
+    def results(self) -> list[Report | Result | Replay | GeneratedRun]:
+        return [result for result in (self.result, self.tested) if result is not None]
+
+    @property
+    def is_done(self) -> bool:
+        """Return True if each required method has a result. The result can be a failure."""
+        if self.is_skipped or isinstance(self.result, Replay):
+            return True
+        needs_test = TEST in self.required
+        needs_result = self.required != (TEST,)
+        has_result, has_test = self.result is not None, self.tested is not None
+        return (has_result or not needs_result) and (has_test or not needs_test)
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,7 +111,7 @@ class Run:
     @property
     def is_complete(self) -> bool:
         """Return True if each planned part has a result. The result can be a failure."""
-        has_results = all(subject.result or subject.is_skipped for subject in self.subjects)
+        has_results = all(subject.is_done for subject in self.subjects)
         has_comparison = self.options.base is None or self.compared is not None
         return self.is_planned and has_results and has_comparison
 
@@ -101,7 +124,7 @@ class Run:
     @property
     def exit_code(self) -> int:
         return exit_code_of(
-            [subject.result.ok for subject in self.subjects if subject.result],
+            [result.ok for subject in self.subjects for result in subject.results],
             is_complete=self.is_complete and not self.issues,
             needs_approval=self.needs_approval and not self.options.accepts_changes,
         )
@@ -122,6 +145,25 @@ class Run:
 
 
 def lines_of(subject: Subject) -> list[str]:
+    """Return the lines of each method. One result never takes the place of another one."""
+    tested = lines_of_tests(subject.name, subject.tested) if subject.tested else []
+    return [*lines_of_result(subject), *tested]
+
+
+def lines_of_tests(name: str, tested: GeneratedRun) -> list[str]:
+    if tested.ok and tested.sample:
+        number = len(tested.sample.rows)
+        inputs = f"all {number} possible" if tested.sample.has_all else f"{number} generated"
+        return [f"{name}: {tested.summary} ({inputs} inputs, this is not a proof)"]
+    lines = []
+    for finding in tested.findings:
+        values = ", ".join(f"{a.name}={a.value!r}" for a in finding.arguments or ())
+        lines += [f"{finding.outcome}: {values}" if finding.arguments else finding.outcome]
+        lines += [f"  {finding.reason}"]
+    return [f"{name}: {tested.summary} (generated tests)", *indented(map(short, lines))]
+
+
+def lines_of_result(subject: Subject) -> list[str]:
     name, result = subject.name, subject.result
     if subject.is_skipped:
         return [f"{name}: NOT CHECKED (use --tla)"]
@@ -234,22 +276,25 @@ def versions() -> dict[str, str | None]:
 
 
 def subject_as_json(subject: Subject, project: str) -> dict[str, Any]:
-    method = "prove" if subject.kind == "case" else "tlc"
-    methods: dict[str, Any] = {method: {"summary": "SKIPPED" if subject.is_skipped else "NOT RUN"}}
+    empty = {"summary": "SKIPPED" if subject.is_skipped else "NOT RUN"}
+    methods: dict[str, Any] = dict.fromkeys(subject.required, empty)
     if isinstance(subject.result, Report):
-        methods[method] = report_as_json(subject.result)
+        methods[PROVE] = report_as_json(subject.result)
     elif isinstance(subject.result, Replay):  # the required proof stays `NOT RUN`
         methods["replay"] = replay_as_json(subject.result)
     elif subject.result:
-        methods[method] = result_as_json(subject.result)
+        methods["tlc"] = result_as_json(subject.result)
+    if subject.tested:
+        methods[TEST] = generated_as_json(subject.tested)
+    registered = subject.registered
     known = subject.identity or Identity()
     identity = {"specification": known.specification, "program": known.program}
     return {
         "project": project,
         "kind": subject.kind,
         "name": subject.name,
-        "references": asdict(subject.registered),
-        "required": [method],
+        "references": registered.by_part() if isinstance(registered, Case) else asdict(registered),
+        "required": [*subject.required],
         "methods": methods,
         **({"fingerprints": identity} if subject.kind == "case" else {}),
     }
@@ -276,6 +321,44 @@ def report_as_json(report: Report) -> dict[str, Any]:
             for check in report.checks
         ],
         "not_compared": list(report.shared),
+    }
+
+
+def generated_as_json(tested: GeneratedRun) -> dict[str, Any]:
+    """The seed alone is not enough to run a failure again, so this also has the input."""
+    sample = tested.sample
+    size = sample.size if sample else None
+    return {
+        "summary": tested.summary,
+        "outcomes": [*tested.outcomes],
+        "confirmation": tested.replay,
+        "plan": asdict(tested.plan),
+        "generator_version": VERSION,
+        "sample": sample
+        and {
+            "unique": len(sample.rows),
+            "domain_size": size if size is not None and size <= MOST_IN_JSON else None,
+            "edges": sample.edges,
+            "attempts": sample.attempts,
+            "rejected": sample.rejected,
+            "duplicates": sample.duplicates,
+        },
+        "findings": [generated_finding_as_json(finding) for finding in tested.findings],
+    }
+
+
+def generated_finding_as_json(finding: TestFinding) -> dict[str, Any]:
+    arguments, original = (
+        None if row is None else arguments_as_data(row)
+        for row in (finding.arguments, finding.original)
+    )
+    return {
+        "outcome": finding.outcome,
+        "reason": short(finding.reason),
+        "arguments": arguments,
+        "model": finding.model,
+        "code": finding.code,
+        "original": original,
     }
 
 

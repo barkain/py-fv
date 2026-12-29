@@ -61,7 +61,7 @@ Each check uses a new copy of a commit. The list of checks is in [REPLAY.md](../
 | `complete_proof_failed`, `tests_failed` | The repair broke something else. |
 | `base_changed`, `candidate_changed` | A branch moved during the run. |
 | `regressions_changed` | A saved input is missing or different. |
-| `base_not_proved`, `nothing_to_repair`, `wrong_plan` | The start is not a defect in a proved program, or the plan names an unknown case. |
+| `base_not_proved`, `nothing_to_repair`, `wrong_plan` | The start is not a defect in a proved program, or the plan names an unknown case, or a case that also needs [generated tests](../docs/TESTS.md). |
 | `wrong_report`, `wrong_case`, `wrong_base`, `other_program`, `not_saved` | The reports of py-fv do not agree with each other. |
 | `hold`, `review` | The rules of `decide` do not permit the result. |
 | `error` | A command does not exist, a setting is wrong, or this program has a mistake. `error.txt` has the details. |

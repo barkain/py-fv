@@ -245,7 +245,8 @@ def file_of(tree: Tree, name: str) -> File | None:
         digest = fingerprint(path.read_bytes(), is_python=False)
         return File(str(path), digest, package, is_installed=True)
     is_own = path.is_relative_to(tree.root)
-    digest = fingerprint(path.read_bytes(), is_python=True) if is_own else MISSING
+    is_python = path.suffix == ".py"
+    digest = fingerprint(path.read_bytes(), is_python=is_python) if is_own else MISSING
     return File(shown(tree, path), digest, package)
 
 

@@ -5,7 +5,7 @@ A failed proof can give an exact input for which the code is wrong. The option `
 1. **Confirm a failure.** Python shows the same difference as the solvers.
 2. **Keep a regression.** After a repair, run the same input again.
 
-> **Warning:** A normal check never calls your functions. `--replay` does. So use it only for functions without side effects.
+> **Warning:** A proof never calls your functions. `--replay` does. So use it only for functions without side effects.
 
 A replay is about single inputs. It is never a proof, and it does not replace one.
 

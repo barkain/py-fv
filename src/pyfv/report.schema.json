@@ -220,21 +220,38 @@
           "$ref": "#/$defs/references"
         },
         "required": {
-          "const": [
-            "prove"
+          "description": "The methods that `pyproject.toml` requires for this case. Each one needs a success.",
+          "enum": [
+            [
+              "prove"
+            ],
+            [
+              "test"
+            ],
+            [
+              "prove",
+              "test"
+            ]
           ]
         },
         "methods": {
-          "description": "One result for each required method. `replay` exists only with the option `--replay`. The required proof is then `NOT RUN`.",
+          "description": "One result for each required method, and no result for another one. `replay` exists only with the option `--replay`. Each required method is then `NOT RUN`.",
           "type": "object",
-          "required": [
-            "prove"
-          ],
           "properties": {
             "prove": {
               "oneOf": [
                 {
                   "$ref": "#/$defs/prove"
+                },
+                {
+                  "$ref": "#/$defs/not_run"
+                }
+              ]
+            },
+            "test": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/test"
                 },
                 {
                   "$ref": "#/$defs/not_run"
@@ -255,7 +272,7 @@
           ],
           "properties": {
             "specification": {
-              "description": "The model, its rules, and the types and helpers of both.",
+              "description": "The model, its rules, and the types and helpers of both. For a case without a proof: all files of the repository that the import of the model loads.",
               "type": [
                 "string",
                 "null"
@@ -263,7 +280,7 @@
               "pattern": "^[0-9a-f]{64}$"
             },
             "program": {
-              "description": "The same files, the code, and its types and helpers.",
+              "description": "The same files, the code, and its types and helpers. Null for a case without a proof.",
               "type": [
                 "string",
                 "null"
@@ -547,6 +564,306 @@
         }
       }
     },
+    "test": {
+      "description": "The result of the generated tests. Only `TESTED` is a success. It is about the inputs that ran, and never a proof.",
+      "type": "object",
+      "required": [
+        "summary",
+        "outcomes",
+        "confirmation",
+        "plan",
+        "generator_version",
+        "sample",
+        "findings"
+      ],
+      "properties": {
+        "summary": {
+          "description": "`FAILED`: the inputs show a problem. `NOT TESTED`: a part of the run is missing, so the exit code is 2.",
+          "enum": [
+            "TESTED",
+            "FAILED",
+            "NOT TESTED"
+          ]
+        },
+        "outcomes": {
+          "description": "All different outcomes of the findings, or only `TESTED`.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "enum": [
+              "TESTED",
+              "MISMATCH",
+              "EXHAUSTED",
+              "MODEL_ERROR",
+              "ERROR"
+            ]
+          }
+        },
+        "confirmation": {
+          "description": "The fact `replay` for the strict rules. `confirmed`: new processes showed the same difference again.",
+          "enum": [
+            "none",
+            "confirmed",
+            "unavailable",
+            "unstable"
+          ]
+        },
+        "plan": {
+          "description": "The values from `pyproject.toml`, with the defaults.",
+          "type": "object",
+          "required": [
+            "samples",
+            "seed",
+            "max_attempts",
+            "seconds"
+          ],
+          "properties": {
+            "samples": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "seed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_attempts": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "generator_version": {
+          "description": "Another version can give other inputs for the same seed.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "sample": {
+          "description": "The inputs of the plan. Null if not all of them ran.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "unique",
+                "domain_size",
+                "edges",
+                "attempts",
+                "rejected",
+                "duplicates"
+              ],
+              "properties": {
+                "unique": {
+                  "description": "The number of different inputs.",
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "domain_size": {
+                  "description": "The number of possible inputs, or null if it is too large for some JSON readers or has no end.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "edges": {
+                  "description": "The inputs that do not depend on the seed.",
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "attempts": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "rejected": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "duplicates": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          ]
+        },
+        "findings": {
+          "description": "One example for each kind of problem.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/test_finding"
+          }
+        }
+      }
+    },
+    "test_finding": {
+      "description": "A reason why the tests are not a success.",
+      "type": "object",
+      "required": [
+        "outcome",
+        "reason",
+        "arguments",
+        "model",
+        "code",
+        "original"
+      ],
+      "properties": {
+        "outcome": {
+          "enum": [
+            "MISMATCH",
+            "EXHAUSTED",
+            "MODEL_ERROR",
+            "ERROR"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "arguments": {
+          "description": "The simplest input that shows it, or null if it is not about one input.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/generated_input"
+            }
+          ]
+        },
+        "model": {
+          "description": "What the model did.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/outcome"
+            }
+          ]
+        },
+        "code": {
+          "description": "What the code did.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/outcome"
+            }
+          ]
+        },
+        "original": {
+          "description": "The input of the plan, if `arguments` is a simpler one.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/generated_input"
+            }
+          ]
+        }
+      }
+    },
+    "generated_input": {
+      "description": "All arguments of a generated test, in the order of the parameters.",
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "kind",
+              "type",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "description": "How a caller passes the argument.",
+                "enum": [
+                  "positional_only",
+                  "positional_or_keyword",
+                  "keyword_only"
+                ]
+              },
+              "type": {
+                "const": "int"
+              },
+              "value": {
+                "description": "A decimal number as text, because some JSON readers round a long number.",
+                "type": "string",
+                "pattern": "^(0|-?[1-9][0-9]{0,639})$"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "kind",
+              "type",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "description": "How a caller passes the argument.",
+                "enum": [
+                  "positional_only",
+                  "positional_or_keyword",
+                  "keyword_only"
+                ]
+              },
+              "type": {
+                "const": "bool"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "kind",
+              "type",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "description": "How a caller passes the argument.",
+                "enum": [
+                  "positional_only",
+                  "positional_or_keyword",
+                  "keyword_only"
+                ]
+              },
+              "type": {
+                "const": "str"
+              },
+              "value": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      }
+    },
     "tlc": {
       "description": "The result of TLC. Only `CHECKED` is a success, and only for the size in the .cfg file.",
       "type": "object",
@@ -754,6 +1071,7 @@
             "no_match",
             "program_error",
             "not_independent",
+            "not_tested",
             "tool_error",
             "base_unavailable",
             "nothing_checked",

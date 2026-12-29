@@ -2,7 +2,25 @@
 
 A generated test runs the code and the model in real Python with many inputs, and compares the results. py-fv chooses the inputs from the types of the model.
 
-> **You cannot use this yet.** The command has no option for it, and `pyproject.toml` cannot register it. First, the plan of a test must be protected: a change must not make it weaker without a review. Until then, only the module [`pyfv/testing.py`](../src/pyfv/testing.py) and its tests use it.
+A case needs them only if its registration says it:
+
+```toml
+[tool.pyfv.cases.coupon]
+code = "shop.coupon:normalize"
+model = "models.coupon:normalize"
+require = ["test"]
+
+[tool.pyfv.cases.coupon.testing]  # optional
+samples = 5000
+```
+
+| `require` | Meaning |
+| --- | --- |
+| No `require`, or `["prove"]` | The case needs a proof. py-fv does not run the functions. |
+| `["test"]` | The case needs generated tests. py-fv does not translate the functions. |
+| `["prove", "test"]` | The case needs both. Each method has its own result, and one never replaces the other one. |
+
+> **Warning:** `require = ["test"]` permits `pyfv` to run the code and the model of this case. So use it only for functions without side effects.
 
 A generated test does not use the translation to the solvers. So it can check code that the proof does not support, for example `text.strip(" ")`. But it is never a proof:
 
@@ -33,7 +51,7 @@ For example, a test does not find an error that exists only for `x == 7777`, if 
 
 The same seed always gives the same inputs, in each supported version of Python. If this changes, the version of the generator changes too. No other package is necessary.
 
-The plan has these values:
+The table `testing` can change the plan:
 
 | Value | Default | Meaning |
 | --- | --- | --- |
@@ -45,7 +63,7 @@ The plan has these values:
 ## One run
 
 1. A process reads the types and the hashes of the files. It does not translate anything.
-2. py-fv generates the inputs. It adds all saved inputs of the case ([regressions](REPLAY.md#saved-inputs)). They do not count for the target.
+2. py-fv generates the inputs.
 3. The model and the code run in different processes with the same inputs.
 4. Both run again in new processes, with the inputs in the opposite order. So py-fv often notices a function that depends on an earlier call.
 5. py-fv compares the results with their exact types. `True` and `1` are different.
@@ -60,21 +78,38 @@ A run can have several results, but `TESTED` is always alone. The rules in [GATE
 
 | Result | Meaning |
 | --- | --- |
-| `TESTED` | All saved inputs and the complete plan ran. Both functions always returned the same. |
+| `TESTED` | The complete plan ran. Both functions always returned the same. |
 | `MISMATCH` | The results are different, or the code raises an error. The result contains the exact input. If a function does not always do the same, the replay fact is `unstable`. |
 | `MODEL_ERROR` | The model raises an error, also if the code raises the same one. Or its result does not agree with its own type or with a saved input. A person must look at the model. |
 | `EXHAUSTED` | There were not enough different inputs after `max_attempts`. |
-| `ERROR` | A run is not complete, or it shows nothing. For example, the time was over, a process stopped, no input is possible, both functions use the same function, or a saved input belongs to another version of the model. |
+| `ERROR` | The summary is `NOT TESTED`, and the exit code is 2. A run is not complete, or it shows nothing. For example, the time was over, a process stopped, no input is possible, both functions use the same function, or a saved input belongs to another version of the model. |
 
 If the proof says `PROVED` and the test says `MISMATCH`, then one of them is wrong. The action is then `investigate`, and never `repair`.
+
+## Protect the tests
+
+The option [`--base`](CI.md#what-py-fv-compares) compares the registration and the model with the base version:
+
+- **The registration.** Each change of `require` or of the plan needs an approval. The message also says what the new version does not require any more.
+- **The model.** A proof reads the text of the model, but a test cannot know which part of a file is important. So py-fv compares each file of the repository that the import of the model loads. This includes the `__init__.py` of each package, and an `import` in a function.
+- **Other files.** During the test, py-fv looks at each file of the repository that the process of the model opens. If the comparison does not contain one of them, the message is `MODEL NOT COMPARED`. For example, this happens for `importlib.import_module` with a text, and for a data file. Write a normal `import`, and put the data into a Python file. py-fv cannot see a file that the model opens only for an input that did not run.
+- **`--only`.** If this option leaves the case out, its tests do not run, and nobody knows which files the model opens. So the message is `MODEL NOT COMPARED`. Compare without `--only`.
+
+If the model imports a package, and its `__init__.py` imports the code, the message is `MODEL DEPENDS ON THE CODE`. The types of a test are simple, so the model often needs no import from the package of the code.
+
+py-fv does not run the new code with the old model for a case without a proof.
 
 ## Limits
 
 - **Types.** The parameters and the result can be only `int`, `bool`, `str` and `Literal`. A dataclass, a list, `None` or `float` gives `ERROR`.
-- **Rules.** A case with `rules` gives `ERROR`, because a test does not check them yet.
+- **Rules.** A case with `rules` cannot require tests, because a test does not check them yet.
 - **The function itself.** The code and the model must be plain functions at the top level of a module. They cannot have decorators, default values, `*args`, `**kwargs` or type parameters, and they cannot be generators. They cannot call a local name, for example a nested function or a function from an `import` in their body. Each line must be able to run, so there can be no line after a `return`. Functions that they call do not have these limits.
 - **Independent functions.** If a function of your project runs for the model and also for the code, the result is `ERROR`. This includes a generator or a thread that started during the import. Nothing would compare this function. It is the same for other code that runs for both sides, such as a script or an expression with `eval`. This rule is for all runs of a case together. It includes the methods of a shared class, such as `__post_init__`. A shared class without its own methods is permitted, if it is a dataclass, a named tuple or a class of `attrs`. The library writes the other methods of such a class. If you tell Python to omit the columns (`PYTHONNODEBUGRANGES`), two functions in one line can count as one function. py-fv does not notice what both sides share during the import, such as a constant or a `partial` of a built-in function. It also does not look at installed packages, at compiled extensions, or at other processes and interpreters that a function starts.
 - **A known source.** All code of your project that runs must be exactly the code that Python makes from its file. If not, the result is `ERROR`, because py-fv cannot know if both sides use the code. This happens for code from a ZIP file or from a text with `exec` or `eval`, also if a library runs the text. For example, `beartype` makes such a function around your function. It also happens if a file is new or changes during the run, or if a tool changes the code during the import.
-- **Hidden shared code.** py-fv finds the usual ways to share a function. But a project can change how Python loads and runs code, so a rare way can stay unnoticed. Then `TESTED` can be wrong, and also the action `repair`. So the review of a model must also look at what the model imports.
+- **Hidden shared code.** py-fv finds the usual ways to share a function. But a project can change how Python loads and runs code, so a rare way can stay unnoticed. Then `TESTED` can be wrong, and also the action `repair`. So the review of a model must also look at what the model imports. Two examples are known, and both share a function that a project file defines during the call:
+  - The code and the model run the same file again for each input, with `spec_from_file_location` and `exec_module`.
+  - The code and the model run `exec` with the code object of an imported module.
 - **The same limits as a replay.** Each process has [limits](REPLAY.md#how-it-works) for its memory and its output. A process is not a sandbox.
+- **Saved inputs.** The command does not run [saved inputs](REPLAY.md#saved-inputs) as a part of the tests yet, and `--save` does not save the input of a failed test. But the same plan gives the same inputs again.
+- **The environment.** The comparison with the base version does not contain environment variables and installed packages. [CI.md](CI.md#shared-code-in-a-monorepo) lists the files that need a review.
 - **Side effects.** Each function runs at least two times for each input. Nothing stops it from writing a file or using the network.

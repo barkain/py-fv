@@ -182,6 +182,17 @@
         "old_model": null
       },
       {
+        "kind": "case",
+        "name": "coupon",
+        "summary": "MODEL NOT COMPARED",
+        "needs_approval": true,
+        "details": [
+          "The generated tests did not run, so py-fv does not know which files the model opens. Compare it without `--only`."
+        ],
+        "omitted_details": 0,
+        "old_model": null
+      },
+      {
         "kind": "system",
         "name": "job_queue",
         "summary": "SPECIFICATION UNCHANGED",

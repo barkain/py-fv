@@ -6,6 +6,7 @@ verdict never imports the project. It starts a new process for each version, alw
 state, and it accepts only a complete answer. The answer contains the goals as text.
 """
 
+import ast
 import hashlib
 import json
 import os
@@ -17,12 +18,21 @@ import traceback
 from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
 
 from pyfv.annotations import function_types, is_record
 from pyfv.cli import program
-from pyfv.config import Case, ProgramError, System, import_program, read_cases, read_systems
+from pyfv.config import (
+    PROVE,
+    Case,
+    ProgramError,
+    System,
+    import_program,
+    read_cases,
+    read_systems,
+)
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.limits import limit_resources, run_limited
@@ -35,9 +45,10 @@ from pyfv.snapshot import (
     fingerprint,
     installed_copies,
     installed_file,
+    is_library,
     take,
 )
-from pyfv.source import Module, load, package_of
+from pyfv.source import Module, function_node, imports, load, package_of
 from pyfv.strict_json import decode, encode, read_as
 from pyfv.tla import Operators, operators_of
 from pyfv.translate import fresh, rules_of
@@ -59,6 +70,9 @@ class Specification:
     code: str | None = None  # the file of the production function
     files_of_code: Snapshot = field(default_factory=dict)  # also its types and helpers
     installed: tuple[str, ...] = ()  # models and rules that are not files of the repository
+    # The files that a model without a proof opened, and that are not in `files`. Only its complete
+    # run knows them. Until then, this is None.
+    unknown: tuple[str, ...] | None = ()
 
 
 type Described = dict[str, Specification]
@@ -113,6 +127,8 @@ def run(
 ) -> Answer:
     """Translate cases and systems of a version. Show the output of the project, or hide it.
 
+    A case without a proof has no translation, because its model can use any Python.
+
     `compare` also describes all cases and systems that the version registers. `seconds` also sets
     the other limits of `--replay`.
     """
@@ -157,7 +173,8 @@ def run(
             raise ProgramError(f"the answer of the program is not valid: {error}") from error
     if isinstance(found, Failure):
         raise ProgramError(found.error)
-    is_complete = found.cases.keys() == found.identities.keys() == {*cases}
+    proofs = {name for name, case in cases.items() if PROVE in case.require}
+    is_complete = found.cases.keys() == proofs and found.identities.keys() == {*cases}
     if not is_complete or found.systems.keys() != {*systems}:
         raise ProgramError("the worker did not translate all cases and systems")
     return found
@@ -208,6 +225,9 @@ def answer_for(tree: Tree, cases: Cases, systems: Systems, compare: bool) -> dic
         os._exit(1)
     translations, identities = {}, {}
     for name, case in cases.items():
+        if PROVE not in case.require:
+            identities[name] = asdict(identity_for_tests(case))
+            continue
         translation, modules = translate_case(tree, case)
         translations[name] = asdict(translation)
         identities[name] = asdict(identity_of(case, translation, modules))
@@ -215,7 +235,7 @@ def answer_for(tree: Tree, cases: Cases, systems: Systems, compare: bool) -> dic
     described: dict[str, Any] | str = {}
     try:
         described = describe(tree, *registered) if compare else {}
-    except RuntimeError as error:
+    except (RuntimeError, OSError, SyntaxError, ValueError) as error:  # for example a ZIP file
         described = str(error)
     return {
         "cases": translations,
@@ -259,6 +279,41 @@ def identity_of(case: Case, translation: Translation, modules: set[str]) -> Iden
         return Identity(specification, program, parameters, files, functions, fields=fields)
     except Exception as error:
         return Identity(problem=f"py-fv cannot read {case.model}: {reason_for(error)}")
+
+
+def identity_for_tests(case: Case) -> Identity:
+    """Hash all files that the import of the model loads. py-fv does not read their meaning."""
+    try:
+        modules = [name for name in imported_with(case.model) if not is_from_library(name)]
+        files = {name: digest_of(name) for name in modules}
+        texts = {name: (digest, package_of(Module(name))) for name, (_, digest) in files.items()}
+        return Identity(hash_of([[case.model], texts]), files=files)
+    except Exception as error:
+        return Identity(problem=f"py-fv cannot read {case.model}: {reason_for(error)}")
+
+
+def imported_with(reference: str) -> set[str]:
+    """Return the module of a function, and all loaded modules that it imports.
+
+    An `import` in a function counts too. Python also runs each package of a module. This cannot
+    find each dynamic import, so a generated test also looks at the files that it opens.
+    """
+    found, left = set[str](), [reference.partition(":")[0]]
+    while left:
+        name = left.pop()
+        if name in found or name not in sys.modules:
+            continue
+        found.add(name)
+        left.append(name.rpartition(".")[0])
+        if not is_from_library(name):
+            module = Module(name)
+            left += imports(ast.walk(module.source.tree), package_of(module))
+    return found
+
+
+def is_from_library(module: str) -> bool:
+    path = Module(module).path
+    return path is None or is_library(str(path))
 
 
 def result_fields(reference: str) -> tuple[tuple[str, ...], ...] | None:
@@ -330,21 +385,29 @@ def describe(tree: Tree, cases: Cases, systems: Systems) -> dict[str, Any]:
     }
     used |= {f"system {name}": [*system.operators.values()] for name, system in systems.items()}
     codes = {f"case {name}": case.code for name, case in cases.items()}
+    tested = {f"case {name}" for name, case in cases.items() if PROVE not in case.require}
     return {
-        name: asdict(description_of(tree, references, codes.get(name)))
+        name: asdict(
+            description_of(tree, references, codes.get(name), is_only_tested=name in tested)
+        )
         for name, references in used.items()
     }
 
 
-def description_of(tree: Tree, references: list[str], code: str | None) -> Specification:
+def description_of(
+    tree: Tree, references: list[str], code: str | None, *, is_only_tested: bool
+) -> Specification:
     problem, modules, modules_of_code = None, set[str](), set[str]()
     try:
         with one_proof() as proof:
             modules = proof.modules
-            problem = next(filter(None, map(problem_of, references)), None)
+            read = partial(problem_of, is_only_tested=is_only_tested)
+            problem = next(filter(None, map(read, references)), None)
     except Untranslatable as error:  # the guard stopped a function of the project
         problem = str(error)
-    if code:  # its problem is a part of the verdict
+    if is_only_tested and problem is None:
+        modules = set().union(*map(imported_with, references))
+    if code and not is_only_tested:  # its problem is a part of the verdict
         with suppress(Untranslatable), one_proof() as proof:
             modules_of_code = proof.modules
             problem_of(code)
@@ -357,6 +420,7 @@ def description_of(tree: Tree, references: list[str], code: str | None) -> Speci
         code=file.path if file else None,
         files_of_code=files_of_code(tree, modules_of_code),
         installed=tuple(f"{name} in {file and file.path}" for name, file in outside.items()),
+        unknown=None if is_only_tested else (),
     )
 
 
@@ -369,10 +433,16 @@ def files_of_code(tree: Tree, modules: set[str]) -> Snapshot:
     return found
 
 
-def problem_of(reference: str) -> str | None:
-    """The comparison is about text. So the text must be the complete meaning of the model."""
+def problem_of(reference: str, *, is_only_tested: bool = False) -> str | None:
+    """The comparison is about text. So the text must be the complete meaning of the model.
+
+    For a generated test, all files of the model have this meaning together.
+    """
     try:
-        read_everything(load(reference))
+        if is_only_tested:
+            function_node(load(reference))
+        else:
+            read_everything(load(reference))
     except Exception as error:
         return f"py-fv cannot read {reference}: {reason_for(error)}"
     return None

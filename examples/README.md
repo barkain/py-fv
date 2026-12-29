@@ -1,12 +1,13 @@
 # Examples
 
-This directory is a small project with three cases:
+This directory is a small project with four cases:
 
 | Case | Production code | Model |
 | --- | --- | --- |
 | `billing` | [`shop/billing.py`](shop/billing.py) | [`models/billing.py`](models/billing.py) |
 | `checkout` | [`shop/checkout.py`](shop/checkout.py) | [`models/checkout.py`](models/checkout.py) |
 | `job` | [`jobs/machine.py`](jobs/machine.py) | [`models/job.py`](models/job.py) |
+| `coupon` | [`shop/coupon.py`](shop/coupon.py) | [`models/coupon.py`](models/coupon.py) |
 
 It also has one system, `job_queue`. Its TLA+ specification is [`specs/JobQueue.tla`](specs/JobQueue.tla).
 
@@ -51,6 +52,7 @@ The result is:
 checkout: PROVED (116/116 goals)
 billing: PROVED (3/3 goals)
 job: PROVED (70/70 goals)
+coupon: TESTED (1000 generated inputs, this is not a proof)
 job_queue: NOT CHECKED (use --tla)
 ```
 
@@ -201,4 +203,25 @@ To undo your changes:
 
 ```bash
 git restore examples
+```
+
+## The coupon case
+
+The function `normalize` changes the code of a coupon that a customer types. It uses `str`, which the proof does not support. So this case requires only [generated tests](../docs/TESTS.md):
+
+```toml
+[tool.pyfv.cases.coupon]
+code = "shop.coupon:normalize"
+model = "models.coupon:normalize"
+require = ["test"]
+```
+
+py-fv runs both functions with 1000 inputs. This can find an error, but it is never a proof.
+
+In `examples/shop/coupon.py`, change `strip(" ")` to `strip()`. This also removes tabs and other characters, and the model does not. The check fails:
+
+```
+coupon: FAILED (generated tests)
+  MISMATCH: text='\xa0'
+    the model returns '\xa0', and the code returns ''
 ```

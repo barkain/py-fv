@@ -18,8 +18,9 @@ from pyfv.gate import Action
 from pyfv.generator import LONGEST, Plan, Row, smaller, weight
 from pyfv.inputs import Input
 from pyfv.replay import TrialError
+from pyfv.reporting import generated_as_json
 from pyfv.source import read
-from pyfv.testing import as_data, run_tests
+from pyfv.testing import run_tests
 from pyfv.trial import identities_of
 from pyfv.witness import Argument, Parameter
 
@@ -498,7 +499,7 @@ def test_a_very_large_domain(tmp_path: Path) -> None:
     function = f"{TYPES}type N = Annotated[int, Ge(0), Le(10**550)]\ndef f({names}) -> int:\n"
     found = run_case(tmp_path, function + "    return 0", function + "    return 0", ONE)
     assert found.outcomes == ("TESTED",)
-    assert json.loads(json.dumps(as_data(found)))["sample"]["domain_size"] is None
+    assert json.loads(json.dumps(generated_as_json(found)))["sample"]["domain_size"] is None
 
 
 def test_the_function_itself_has_limits(tmp_path: Path) -> None:
