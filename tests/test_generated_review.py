@@ -162,6 +162,54 @@ def test_each_side_runs_its_own_file(tmp_path: Path) -> None:
     assert found.outcomes == ("TESTED",)
 
 
+# The files of a project, and how a function uses their shared code.
+PROJECTS = {
+    "expression": (
+        {"shared.py": "RATE = compile('x * 2', '<price>', 'eval')\n"},
+        "from shared import RATE\n" + NUMBER + "return eval(RATE, {'x': x})",
+    ),
+    "function from an expression": (
+        {
+            "shared.py": "from types import FunctionType\n"
+            "rate = FunctionType(compile('base * 2', '<price>', 'eval'), {'base': 5})\n"
+        },
+        "from shared import rate\n" + NUMBER + "return rate() * x",
+    ),
+    "script": (
+        {"rules.py": "result = x * 2\n"},
+        "import os, runpy\nfile = os.path.abspath('rules.py')\n"
+        + NUMBER
+        + "return runpy.run_path(file, {'x': x})['result']",
+    ),
+    "name of a library": (
+        {
+            "plugins/collections.py": "exec('def twice(x): return 2 * x')\n",
+            "shared.py": "from importlib.util import module_from_spec, spec_from_file_location\n"
+            "spec = spec_from_file_location('collections', 'plugins/collections.py')\n"
+            "plugin = module_from_spec(spec)\n"
+            "spec.loader.exec_module(plugin)\n",
+        },
+        "from shared import plugin\n" + NUMBER + "return plugin.twice(x)",
+    ),
+    "start of Python": (
+        {"start/sitecustomize.py": "import app.shared\n", "app/shared.py": SHARED},
+        "from app.shared import twice\n" + NUMBER + "return twice(x)",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", PROJECTS)
+def test_other_shared_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    files, function = PROJECTS[name]
+    for file, content in files.items():
+        (tmp_path / file).parent.mkdir(exist_ok=True)
+        (tmp_path / file).write_text(content)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tmp_path / "start"), str(tmp_path)]))
+    found = run_case(tmp_path, function, function + " + 1", ONE)
+    assert found.outcomes == ("ERROR", "MISMATCH")
+    assert decision(found).action is Action.HOLD
+
+
 def test_the_methods_of_a_shared_data_class(tmp_path: Path) -> None:
     """A library makes these methods with `exec`.
 

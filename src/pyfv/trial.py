@@ -5,7 +5,6 @@ its time, and it decides what each outcome means.
 """
 
 import errno
-import gc
 import inspect
 import os
 import pickle
@@ -15,12 +14,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from types import CodeType, FunctionType
+from types import CodeType
 from typing import Any
 
 from pyfv.config import ProgramError, import_modules
 from pyfv.domain import Question, domain_of
-from pyfv.isolation import Untranslatable, all_code, one_proof
+from pyfv.isolation import GENERATED, Untranslatable, all_code, find_generated, one_proof
 from pyfv.limits import limit_resources
 from pyfv.outcome import Data, raised, returned
 from pyfv.snapshot import Tree, enter, is_library
@@ -33,6 +32,7 @@ UNKNOWN = "unknown"  # the identity of a function, if nobody knows its source
 # These modules write methods with `exec`, and each text is their own. Other libraries can also run
 # a text of the project.
 MAKERS = ("dataclasses", "collections", "attr._make")
+IMPORT = "importlib._bootstrap"  # it runs each module
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +75,7 @@ def main(request: str, answer: str) -> None:
 
 
 def run(trial: Trial, begin: int) -> dict[str, Any]:
-    methods = note_methods()
+    units = note_units()
     if trial.first:
         import_modules(trial.tree.project, [*trial.first])
     with watch() as at_import:
@@ -85,7 +85,7 @@ def run(trial: Trial, begin: int) -> dict[str, Any]:
         outcomes = outcomes_of(trial)
     if any(is_function(code, trial.other) for code in (*at_import, *at_call)):
         raise Untranslatable("it uses the other function of the case, so this shows nothing")
-    return {"outcomes": outcomes, "used": functions_in(at_call, methods, begin)}
+    return {"outcomes": outcomes, "used": used_code(at_call, units, begin)}
 
 
 @contextmanager
@@ -123,39 +123,47 @@ def is_function(code: CodeType, place: tuple[str, str] | None) -> bool:
     return bool(place and code.co_qualname == place[1] and is_same_file(code.co_filename, place[0]))
 
 
-def note_methods() -> list[CodeType]:
-    """Return a list that gets the code of all methods that a data class gets from its library."""
-    # The project did not run yet. So all present functions are from Python, py-fv or a library.
-    methods = [found.__code__ for found in gc.get_objects() if type(found) is FunctionType]
+def note_units() -> list[tuple[CodeType, str]]:
+    """Return a list that gets each text and module that a library runs, and the library."""
+    find_generated()  # an earlier import made these methods
+    units = list[tuple[CodeType, str]]()
 
     def note(event: str, arguments: tuple[Any, ...]) -> None:
         if event == "exec":
             with suppress(ValueError):  # a function in C called it
-                if sys._getframe(1).f_globals.get("__name__") in MAKERS:
-                    methods.append(arguments[0])
+                caller = sys._getframe(1)
+                if is_library(caller.f_code.co_filename):  # a project can use the same name
+                    units.append((arguments[0], caller.f_globals.get("__name__", "")))
 
     sys.addaudithook(note)
-    return methods
+    return units
 
 
-def functions_in(started: list[CodeType], methods: list[CodeType], begin: int) -> dict[str, str]:
-    """Return each identity of each function of the project, with a text for a person.
+def used_code(
+    started: list[CodeType], units: list[tuple[CodeType, str]], begin: int
+) -> dict[str, str]:
+    """Return each identity of all code of the project that ran, with a text for a person.
 
-    Do not look at the functions of a library, or at the methods that it writes for a data class.
+    Only three kinds of code do not count: the code of a library, the methods that a library writes
+    for a data class, and the body of a module or a class during an import.
     """
-    written = {id(code) for method in methods for code in all_code(method)}
+    permitted = {*GENERATED}
+    for unit, library in units:
+        if library in MAKERS:
+            permitted.update(id(code) for code in all_code(unit))
+        elif library == IMPORT:
+            bodies = (code for code in all_code(unit) if not code.co_flags & inspect.CO_OPTIMIZED)
+            permitted.update(id(code) for code in bodies)
     return {
         identity: f"{code.co_qualname} in {Path(code.co_filename).name}"
         for code in started
-        if code.co_flags & inspect.CO_OPTIMIZED  # not the body of a module or a class
-        and not is_library(code.co_filename)
-        and id(code) not in written
+        if id(code) not in permitted and not is_library(code.co_filename)
         for identity in identities_of(code, begin)
     }
 
 
 def identities_of(code: CodeType, begin: int) -> tuple[str, ...]:
-    """Return the number of the function in its file, with each identity of the file.
+    """Return the number of the code in its file, with each identity of the file.
 
     So a function stays the same with another name of its module. This is certain only if Python
     makes exactly this code from the file. Another way to load a function can change its code, its
