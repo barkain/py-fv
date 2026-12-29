@@ -1,6 +1,7 @@
 """Examples from the review of the generated tests. Each one gave a wrong result."""
 
 import json
+import os
 import sys
 import time
 from dataclasses import replace
@@ -17,7 +18,9 @@ from pyfv.gate import Action
 from pyfv.generator import LONGEST, Plan, Row, smaller, weight
 from pyfv.inputs import Input
 from pyfv.replay import TrialError
+from pyfv.source import read
 from pyfv.testing import as_data, run_tests
+from pyfv.trial import identities_of
 from pyfv.witness import Argument, Parameter
 
 ONE = Plan(samples=1)
@@ -45,11 +48,25 @@ class Loader(importlib.abc.InspectLoader):
 module = importlib.util.module_from_spec(importlib.util.spec_from_loader("made", Loader()))
 module.__loader__.exec_module(module)
 twice = module.twice""",
-    "library": TEXT
-    + """import code
+    "a library runs it": TEXT
+    + """import code, types
 made = compile(text, "<made>", "exec")
-exec(made)
+twice = types.FunctionType(made.co_consts[0], globals())
 code.InteractiveInterpreter().runcode(made)""",
+    "a library makes it": TEXT
+    + """import code
+code.InteractiveInterpreter(globals()).runsource(text, "<made>", "exec")""",
+    "new folder": TEXT
+    + """import pathlib, sys, tempfile
+folder = tempfile.TemporaryDirectory()
+pathlib.Path(folder.name, "made.py").write_text(text)
+sys.path.insert(0, folder.name)
+from made import twice""",
+    "new file": TEXT
+    + """import pathlib
+pathlib.Path(__file__).with_name("new.py").write_text(text)
+pathlib.Path(__file__).with_name("new.py").replace("tools/shared.py")
+from tools.shared import twice""",
 }
 SHARED = "def twice(x):\n    return 2 * x\n\n\ncalc = None\n"
 
@@ -61,8 +78,9 @@ SHARED = "def twice(x):\n    return 2 * x\n\n\ncalc = None\n"
 def test_a_shared_function_with_two_names(tmp_path: Path, name: str) -> None:
     (tmp_path / "shared.py").write_text(SHARED.replace("twice", name))
     (tmp_path / "alias.py").symlink_to("shared.py")
+    (tmp_path / "other.py").hardlink_to(tmp_path / "shared.py")
     model = f"import shared\n{NUMBER}return shared.{name}(x)"
-    for code in (model, model.replace("shared", "alias")):
+    for code in (model, model.replace("shared", "alias"), model.replace("shared", "other")):
         found = run_case(tmp_path, code, model, ONE)
         assert found.outcomes == ("ERROR",)
         assert found.findings[0].reason.startswith(f"both functions use {name} in shared.py")
@@ -144,23 +162,34 @@ def test_each_side_runs_its_own_file(tmp_path: Path) -> None:
     assert found.outcomes == ("TESTED",)
 
 
-def test_functions_that_a_library_makes_from_a_text(tmp_path: Path) -> None:
-    """Python makes `__init__` of a dataclass and `__new__` of a named tuple with `exec`.
+def test_the_methods_of_a_shared_data_class(tmp_path: Path) -> None:
+    """A library makes these methods with `exec`.
 
     py-fv already uses `urlsplit` itself, before the import of the project.
     """
-    library = tmp_path / "site-packages" / "maker.py"
-    library.parent.mkdir()
-    library.write_text("def make(text):\n    names = {}\n    exec(text, names)\n    return names\n")
-    shared = "import sys\nfrom dataclasses import dataclass\nfrom typing import NamedTuple\n"
-    shared += f"sys.path.insert(0, {str(library.parent)!r})\nimport maker\n"
-    shared += "one = maker.make('def one(self): return 1')['one']\n\n\n"
-    shared += "@dataclass(frozen=True)\nclass Money:\n    amount: int\n    one = one\n\n\n"
+    shared = "import attr\nfrom dataclasses import dataclass\nfrom typing import NamedTuple\n"
+    shared += "@dataclass(frozen=True)\nclass Money:\n    amount: int\n"
+    shared += "@attr.frozen\nclass Price:\n    amount: int\n"
     shared += "class Pair(NamedTuple):\n    amount: int\n"
     (tmp_path / "shared.py").write_text(shared)
-    function = "from urllib.parse import urlsplit\nfrom shared import Money, Pair\n" + NUMBER
-    function += "return Money(x).amount + Pair(1).amount + Money(x).one() + len(urlsplit('a').path)"
+    function = "from urllib.parse import urlsplit\nfrom shared import Money, Pair, Price\n" + NUMBER
+    function += (
+        "return Money(x).amount + Pair(1).amount + Price(1).amount + len(urlsplit('a').path)"
+    )
     assert run_case(tmp_path, function, function, ONE).outcomes == ("TESTED",)
+
+
+def test_a_file_system_with_other_numbers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Some network file systems give a new number to the same file."""
+    file = tmp_path / "shared.py"
+    file.write_text(SHARED)
+    code = next(iter(read(file.read_bytes()).code)).replace(co_filename=str(file))
+    begin = time.time_ns() + 10**9
+    before = {*identities_of(code, begin)}
+    real = file.stat()
+    changed = os.stat_result((real.st_mode, real.st_ino + 1, *real[2:]), {"st_ctime_ns": 0})
+    monkeypatch.setattr(Path, "stat", lambda *_, **__: changed)
+    assert len(before & {*identities_of(code, begin)}) == 1
 
 
 def test_a_copy_of_a_shared_function(tmp_path: Path) -> None:

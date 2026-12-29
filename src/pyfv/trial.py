@@ -23,13 +23,16 @@ from pyfv.domain import Question, domain_of
 from pyfv.isolation import Untranslatable, all_code, one_proof
 from pyfv.limits import limit_resources
 from pyfv.outcome import Data, raised, returned
-from pyfv.snapshot import FROZEN, Tree, enter, is_library
+from pyfv.snapshot import Tree, enter, is_library
 from pyfv.source import Module, class_node, function_node, load, read
 from pyfv.witness import Argument, as_call
 from pyfv.worker import Digests, digest_of, finish, reject_copies
 
 LIMIT_ERRORS = (errno.EFBIG, errno.ENOMEM)
 UNKNOWN = "unknown"  # the identity of a function, if nobody knows its source
+# These modules write methods with `exec`, and each text is their own. Other libraries can also run
+# a text of the project.
+MAKERS = ("dataclasses", "collections", "attr._make")
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +54,7 @@ class Trial:
 def main(request: str, answer: str) -> None:
     sys.argv[:] = ["pyfv"]
     asked: Trial | Question = pickle.loads(Path(request).read_bytes())
+    begin = Path(request).stat().st_ctime_ns  # its clock is the same as for the other files
     limit_resources(asked.seconds)
     # Python does not notice each change of a file, so it can use old bytecode. This folder is new,
     # so Python compiles the source of each module again.
@@ -59,7 +63,10 @@ def main(request: str, answer: str) -> None:
     process = os.getpid()
     content: dict[str, Any]
     try:
-        content = run(asked) if isinstance(asked, Trial) else {"domain": asdict(domain_of(asked))}
+        if isinstance(asked, Trial):
+            content = run(asked, begin)
+        else:
+            content = {"domain": asdict(domain_of(asked))}
     except (ProgramError, Untranslatable, ValueError) as error:
         content = {"failure": str(error)}
     if os.getpid() != process:  # `os.fork` made a second process
@@ -67,8 +74,8 @@ def main(request: str, answer: str) -> None:
     finish(answer, {"trial": asked.number, **content})
 
 
-def run(trial: Trial) -> dict[str, Any]:
-    made = note_makers()
+def run(trial: Trial, begin: int) -> dict[str, Any]:
+    methods = note_methods()
     if trial.first:
         import_modules(trial.tree.project, [*trial.first])
     with watch() as at_import:
@@ -78,7 +85,7 @@ def run(trial: Trial) -> dict[str, Any]:
         outcomes = outcomes_of(trial)
     if any(is_function(code, trial.other) for code in (*at_import, *at_call)):
         raise Untranslatable("it uses the other function of the case, so this shows nothing")
-    return {"outcomes": outcomes, "used": functions_in(at_call, made)}
+    return {"outcomes": outcomes, "used": functions_in(at_call, methods, begin)}
 
 
 @contextmanager
@@ -116,57 +123,53 @@ def is_function(code: CodeType, place: tuple[str, str] | None) -> bool:
     return bool(place and code.co_qualname == place[1] and is_same_file(code.co_filename, place[0]))
 
 
-def note_makers() -> list[tuple[CodeType, str]]:
-    """Return a list that gets all code that `exec` or `eval` runs, and the file that calls them."""
+def note_methods() -> list[CodeType]:
+    """Return a list that gets the code of all methods that a data class gets from its library."""
     # The project did not run yet. So all present functions are from Python, py-fv or a library.
-    functions = [found for found in gc.get_objects() if type(found) is FunctionType]
-    made = [(function.__code__, __file__) for function in functions]
+    methods = [found.__code__ for found in gc.get_objects() if type(found) is FunctionType]
 
     def note(event: str, arguments: tuple[Any, ...]) -> None:
         if event == "exec":
-            with suppress(ValueError):  # a function in C called it, so nobody knows the file
-                made.append((arguments[0], sys._getframe(1).f_code.co_filename))
+            with suppress(ValueError):  # a function in C called it
+                if sys._getframe(1).f_globals.get("__name__") in MAKERS:
+                    methods.append(arguments[0])
 
     sys.addaudithook(note)
-    return made
+    return methods
 
 
-def functions_in(started: list[CodeType], made: list[tuple[CodeType, str]]) -> dict[str, str]:
-    """Return the identity of each function of the project, with a text for a person.
+def functions_in(started: list[CodeType], methods: list[CodeType], begin: int) -> dict[str, str]:
+    """Return each identity of each function of the project, with a text for a person.
 
-    Do not look at the functions of a library. A library also makes functions from its own texts,
-    for example the methods of a dataclass.
+    Do not look at the functions of a library, or at the methods that it writes for a data class.
     """
-    by_library, by_others = set[int](), set[int]()
-    for content, maker in made:
-        if content.co_filename.startswith("<"):  # a text, not a file
-            # An import only runs the code of somebody else.
-            is_from_library = is_library(maker) and not maker.startswith(FROZEN)
-            codes = by_library if is_from_library else by_others
-            codes.update(id(code) for code in all_code(content))
+    written = {id(code) for method in methods for code in all_code(method)}
     return {
-        identity_of(code): f"{code.co_qualname} in {Path(code.co_filename).name}"
+        identity: f"{code.co_qualname} in {Path(code.co_filename).name}"
         for code in started
         if code.co_flags & inspect.CO_OPTIMIZED  # not the body of a module or a class
         and not is_library(code.co_filename)
-        and id(code) not in by_library - by_others
+        and id(code) not in written
+        for identity in identities_of(code, begin)
     }
 
 
-def identity_of(code: CodeType) -> str:
-    """Return the file on the disk and the number of the function in it.
+def identities_of(code: CodeType, begin: int) -> tuple[str, ...]:
+    """Return the number of the function in its file, with each identity of the file.
 
     So a function stays the same with another name of its module. This is certain only if Python
     makes exactly this code from the file. Another way to load a function can change its code, its
-    lines and the name of its file.
+    lines and the name of its file. The file must also be older than this process. If not, each
+    process can have a file of its own.
     """
     file = Path(code.co_filename)
     with suppress(OSError, SyntaxError, ValueError):
-        number = read(file.read_bytes()).code.get(code)
-        if number is not None and file.is_absolute():
-            status = file.stat()
-            return f"{status.st_dev}:{status.st_ino}:{number}"
-    return UNKNOWN
+        number, status = read(file.read_bytes()).code.get(code), file.stat()
+        if number is not None and file.is_absolute() and status.st_ctime_ns <= begin:
+            # Two names can be one file, and some file systems change the number of a file.
+            places = file.resolve(), f"{status.st_dev}:{status.st_ino}"
+            return tuple(f"{place}:{number}" for place in places)
+    return (UNKNOWN,)
 
 
 def is_same_file(first: str, second: str) -> bool:
