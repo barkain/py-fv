@@ -376,7 +376,7 @@ The checker imports the modules that it checks, so their top-level code runs. Wi
 | D16 | A saved input belongs to a hash of the model. | An input for another model says nothing. A person must decide about it, so py-fv stops and never ignores it. |
 | D17 | Generated tests have their own generator, and they do not use the translation. | Then an error in the translation cannot hide a difference. The generator is small, needs no other package, and gives the same inputs in each version of Python. |
 | D18 | A case says which methods it needs, and py-fv never changes a method. | A failed proof with 1000 equal samples is still a failed proof. If a project wants a weaker check, its registration must say it, and a person reviews this change. |
-| D19 | For a model without a proof, py-fv compares all files that its import loads, and also looks at the files that it opens. | The proof knows the meaning of each line, and a test does not. An additional review is better than a wrong `MODEL UNCHANGED`. |
+| D19 | For a model without a proof, py-fv compares all files that it imports or opens. It also runs the model of the base version with the same inputs. | The proof knows the meaning of each line, and a test does not. A list of all ways to use a file can never be complete. But each way can only be important if it changes a result. |
 
 D1 to D3 replace the design of draft v0.2, which used annotations in the code and specs in the language of each prover.
 

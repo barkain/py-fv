@@ -14,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from subprocess import SubprocessError
 
-from pyfv.base import BaseError, compare_with_base, in_repository
+from pyfv.base import BaseError, ModelChanges, Rerun, compare_with_base, in_repository
 from pyfv.config import PROVE, TEST, Case, ProgramError, System, read_cases, read_systems
 from pyfv.evaluation import EvaluationError
 from pyfv.git import GitError
@@ -35,14 +35,14 @@ from pyfv.reporting import (
     printable,
 )
 from pyfv.snapshot import Tree, shown
-from pyfv.testing import NOT_TESTED, run_tests
+from pyfv.testing import NOT_TESTED, GeneratedRun, changes_of_model, run_tests
 from pyfv.tla import Operators, ToolsError, check_system
 from pyfv.worker import Answer, Described, Identity, run
 
 EXIT_CODES = (
-    "Exit codes: 0 = all goals proved, 1 = a goal is not proved, 2 = the check cannot run, "
-    "3 = a person must approve a changed specification. With --replay: 0 = the results are equal "
-    "for all inputs, 1 = they are not, 2 = an input has no result."
+    "Exit codes: 0 = each required proof and test succeeds, 1 = one of them fails, 2 = the check "
+    "is not complete, 3 = a person must approve a changed specification. With --replay: 0 = the "
+    "results are equal for all inputs, 1 = they are not, 2 = an input has no result."
 )
 
 type Show = Callable[[list[str]], None]
@@ -80,8 +80,11 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
         try:
             if isinstance(answer.described, str):
                 raise BaseError(answer.described)
-            described = with_opened_files(tree, answer.described, found.subjects)
-            commit, items = compare_with_base(tree, options.base, described)
+            tested = {s.name: s.tested for s in found.subjects if s.tested}
+            described = with_opened_files(tree, answer.described, tested)
+            commit, items = compare_with_base(
+                tree, options.base, described, rerun_with(tested, tree)
+            )
         except (BaseError, GitError, ProgramError, RuntimeError) as error:
             message = f"Cannot compare with {options.base}: {error}"
             raise Stop(Issue("base_unavailable", message)) from error
@@ -232,19 +235,30 @@ def test_one_case(subject: Subject, case: Case, tree: Tree, identity: Identity) 
     return []
 
 
-def with_opened_files(tree: Tree, described: Described, subjects: list[Subject]) -> Described:
-    """Add each file that a model opened, and that the comparison would not notice.
+def rerun_with(tested: dict[str, GeneratedRun], tree: Tree) -> Rerun:
+    """Return the function that runs the model of the base version with the inputs of this run."""
 
-    Only a model without a proof needs this. For a proof, py-fv reads the complete model.
+    def rerun(name: str, old: Case, base: Tree) -> ModelChanges:
+        model = tested[name].model
+        assert model is not None
+        return changes_of_model(base, tree, old, model, tested[name].plan.seconds)
+
+    return rerun
+
+
+def with_opened_files(
+    tree: Tree, described: Described, tested: dict[str, GeneratedRun]
+) -> Described:
+    """Add the files that each model without a proof opened.
+
+    For a proof, py-fv reads the complete model. So nobody needs to know what it opens.
     """
     found = dict(described)
-    for subject in subjects:
-        # An incomplete run did not open all files.
-        if subject.tested and subject.tested.sample and PROVE not in subject.required:
-            key = f"case {subject.name}"
-            known = {file.path for file in described[key].files.values()}
-            opened = {shown(tree, Path(path)) for path in subject.tested.opened}
-            found[key] = replace(described[key], unknown=tuple(sorted(opened - known)))
+    for name, run_of_case in tested.items():
+        known, model = described[f"case {name}"], run_of_case.model
+        if known.opened is None and model is not None:
+            opened = tuple(shown(tree, Path(path)) for path in model.opened)
+            found[f"case {name}"] = replace(known, opened=opened)
     return found
 
 

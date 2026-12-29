@@ -58,7 +58,7 @@ The table `testing` can change the plan:
 | `samples` | 1000 | The number of different inputs, at least. It can be at most 50000. |
 | `max_attempts` | 10000 | The number of random inputs that py-fv tries, also equal ones and ones outside of the limits |
 | `seed` | 42 | The start of the random numbers |
-| `seconds` | 30 | The time for the case, with the import of the project. The work after a failure has its own limit. |
+| `seconds` | 30 | The time for the case, with the import of the project. The work after a failure has its own limit. Before the first case, py-fv also imports all registered modules together. This can take 60 seconds, or the largest `seconds` of a case if it is longer. |
 
 ## One run
 
@@ -92,10 +92,16 @@ The option [`--base`](CI.md#what-py-fv-compares) compares the registration and t
 
 - **The registration.** Each change of `require` or of the plan needs an approval. The message also says what the new version does not require any more.
 - **The model.** A proof reads the text of the model, but a test cannot know which part of a file is important. So py-fv compares each file of the repository that the import of the model loads. This includes the `__init__.py` of each package, and an `import` in a function.
-- **Other files.** During the test, py-fv looks at each file of the repository that the process of the model opens. If the comparison does not contain one of them, the message is `MODEL NOT COMPARED`. For example, this happens for `importlib.import_module` with a text, and for a data file. Write a normal `import`, and put the data into a Python file. py-fv cannot see a file that the model opens only for an input that did not run.
-- **`--only`.** If this option leaves the case out, its tests do not run, and nobody knows which files the model opens. So the message is `MODEL NOT COMPARED`. Compare without `--only`.
+- **The files that the model opens.** During the test, py-fv notes each file of the repository that the process of the model opens. For example, this can be a data file, a SQLite file, or a module from `importlib.import_module` with a text. The model of the base version also runs. If one version opens another file, or finds another content or no file, the message is `MODEL CHANGED`.
+- **The results of the model.** The model of the base version runs with the same inputs. If one result is different, the message is `MODEL CHANGED`, with an example. So py-fv does not need to know the reason. For example, the reason can be the size of a file or the content of a folder.
 
-If the model imports a package, and its `__init__.py` imports the code, the message is `MODEL DEPENDS ON THE CODE`. The types of a test are simple, so the model often needs no import from the package of the code.
+The message is `MODEL NOT COMPARED` in these cases:
+
+- The model opens a file that is not in git. Nobody can see a change of this file in a pull request.
+- The model of the base version does not run with the same inputs. It has the same limit of time as the case. If the text of the model is different too, the message stays `MODEL CHANGED`, and it contains the reason.
+- `--only` leaves the case out. Then its tests do not run, and nobody knows which files the model opens. Compare without `--only`.
+
+If the model opens the file of the code, or if it imports a package whose `__init__.py` imports the code, the message is `MODEL DEPENDS ON THE CODE`. The types of a test are simple, so the model often needs no import from the package of the code.
 
 py-fv does not run the new code with the old model for a case without a proof.
 
@@ -111,5 +117,6 @@ py-fv does not run the new code with the old model for a case without a proof.
   - The code and the model run `exec` with the code object of an imported module.
 - **The same limits as a replay.** Each process has [limits](REPLAY.md#how-it-works) for its memory and its output. A process is not a sandbox.
 - **Saved inputs.** The command does not run [saved inputs](REPLAY.md#saved-inputs) as a part of the tests yet, and `--save` does not save the input of a failed test. But the same plan gives the same inputs again.
+- **A change without a sign.** The comparison sees only the inputs that ran. It does not notice a change if both of these conditions are true. First, no result of these inputs changes. Second, the model does not open a file for them, or it uses the file in another way: for example, it reads only the size of the file, it opens the file from an open folder (`dir_fd`), or a library in C or another process reads the content.
 - **The environment.** The comparison with the base version does not contain environment variables and installed packages. [CI.md](CI.md#shared-code-in-a-monorepo) lists the files that need a review.
 - **Side effects.** Each function runs at least two times for each input. Nothing stops it from writing a file or using the network.

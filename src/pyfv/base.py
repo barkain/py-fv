@@ -12,6 +12,7 @@ imports neither of them.
 import os
 import shutil
 import tempfile
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
@@ -103,6 +104,19 @@ class Comparison:
         return lines
 
 
+@dataclass(frozen=True, slots=True)
+class ModelChanges:
+    """What a run of the old and the new model shows. It is only for a model without a proof."""
+
+    changes: tuple[str, ...] = ()
+    unknown: tuple[str, ...] = ()  # the reasons why the comparison is not complete
+
+
+# Runs the model of the base version. It gets the name and the old registration of the case, and the
+# base version.
+type Rerun = Callable[[str, Case, Tree], ModelChanges]
+
+
 class BaseError(Exception):
     """The base version cannot be read."""
 
@@ -116,7 +130,9 @@ def in_repository(tree: Tree) -> Tree:
     return replace(tree, root=root, tracked=files(root, "ls-files"))
 
 
-def compare_with_base(tree: Tree, ref: str, after: Described) -> tuple[str, list[Comparison]]:
+def compare_with_base(
+    tree: Tree, ref: str, after: Described, rerun: Rerun
+) -> tuple[str, list[Comparison]]:
     """Return the base commit, and one comparison for each case in either version.
 
     `after` describes the checked version. The worker did this after the proofs.
@@ -139,7 +155,9 @@ def compare_with_base(tree: Tree, ref: str, after: Described) -> tuple[str, list
         except ProgramError as error:  # a pull request must be able to correct this
             before = str(error)
         comparisons = [
-            compare_case(name, old[0].get(name), case, before, after[f"case {name}"], base, tree)
+            compare_case(
+                name, old[0].get(name), case, before, after[f"case {name}"], base, tree, rerun
+            )
             for name, case in new[0].items()
         ]
         comparisons += [
@@ -278,29 +296,28 @@ def compare_case(
     after: Specification,
     base: Tree,
     tree: Tree,
+    rerun: Rerun,
 ) -> Comparison:
     """Compare the model, and also what the case requires. A person must always see both."""
     found = compare_model(name, old, new, before, after, base, tree)
-    summary, unknown = found.summary, unknown_files(after)
-    changes = changed_requirement(old, new) if old else []
-    if unknown and summary is not Summary.MODEL_DEPENDS_ON_THE_CODE:
-        summary = Summary.MODEL_NOT_COMPARED
-    elif changes and summary is Summary.MODEL_UNCHANGED:
-        summary = Summary.MODEL_CHANGED
-    return replace(found, summary=summary, details=(*found.details, *unknown, *changes))
-
-
-def unknown_files(after: Specification) -> tuple[str, ...]:
-    """Describe the files of a model without a proof that the comparison does not contain."""
-    if after.unknown is None:
-        text = (
-            "The generated tests did not run, so py-fv does not know which files the model opens. "
-        )
-        return (text + "Compare it without `--only`.",)
-    if after.unknown:
-        start = "The model opens files that it does not import with a normal `import`:"
-        return (start, *after.unknown)
-    return ()
+    if old is None:
+        return found
+    summary, seen = found.summary, ModelChanges()
+    is_compared = summary in (Summary.MODEL_UNCHANGED, Summary.MODEL_CHANGED)
+    if is_compared and PROVE not in new.require and not isinstance(before, str):
+        if after.opened is None:
+            text = "The generated tests did not run, so py-fv does not know which files the model "
+            seen = ModelChanges(unknown=(text + "opens. Compare it without `--only`.",))
+        else:
+            seen = rerun(name, old, base)
+    changes = (*seen.changes, *changed_requirement(old, new))
+    if summary is Summary.MODEL_UNCHANGED:  # else a person already looks at the model
+        if seen.unknown:
+            summary = Summary.MODEL_NOT_COMPARED
+        elif changes:
+            summary = Summary.MODEL_CHANGED
+    details = dict.fromkeys((*found.details, *seen.unknown, *changes))
+    return replace(found, summary=summary, details=tuple(details))
 
 
 def compare_model(
@@ -313,7 +330,7 @@ def compare_model(
     tree: Tree,
 ) -> Comparison:
     # Compare the paths too, because one file can have two module names.
-    if after.code in {file.path for file in after.files.values()}:
+    if after.code in {file.path for file in after.files.values()} | {*(after.opened or ())}:
         details = (f"the model uses {after.code}, so the model is not independent",)
         return Comparison(name, Summary.MODEL_DEPENDS_ON_THE_CODE, details)
     readable(after)

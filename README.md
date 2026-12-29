@@ -218,7 +218,7 @@ The [example guide](examples/README.md) shows you how to change the code and rea
 
 4. Run `pyfv` with the path of your project.
 
-The exit code is 0 only if py-fv proves all goals. Use this exit code to stop an incorrect change in CI.
+The exit code is 0 only if each required check succeeds. For this case, py-fv must prove all goals. Use this exit code to stop an incorrect change in CI.
 
 ### If the proof does not support the function
 

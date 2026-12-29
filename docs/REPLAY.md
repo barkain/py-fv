@@ -71,7 +71,7 @@ pyfv examples --only billing
 | `contradiction` | They do the same now. But this exact program had a difference before, in the proof or in an earlier replay. A file that does not run can also say this. So py-fv, a solver or the environment is wrong. | 1 |
 | `unstable` | A function did not do the same two times. For example, the module of the model changes a value that the code uses. Or a saved input says something else about the present model or exactly this program, also one that does not run. | 1 |
 | `model error` | The model raises an error, or its result has a type that py-fv cannot compare. A person must look at the model. | 1 |
-| `no input` | A goal of the report is not proved, but no comparison of results can confirm it. For example, it is about the argument of a helper function or the middle of a loop, or a solver gave no answer. Or the proof failed without any goal, or it did not run. | 1 |
+| `no input` | A goal of the report is not proved, but no comparison of results can confirm it. For example, it is about the argument of a helper function or the middle of a loop, or a solver gave no answer. Or the proof failed without any goal, or it did not run. Or the report has a [generated test](TESTS.md) without a success. `--replay` cannot use the inputs of a test yet. | 1 |
 | `stale` | The input or the goal belongs to another version of the model. This is more important than `no input`. | 2 |
 | `failed` | A process gave no correct answer. For example, the time was over, the process stopped, or the arguments are not valid. Or the code used the model, or it returned [another class with the same name](#how-it-works). | 2 |
 

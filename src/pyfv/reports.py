@@ -43,6 +43,15 @@ RESULTS = {  # the fields of a check that ran
 
 
 @dataclass(frozen=True, slots=True)
+class FailedTest:
+    """A generated test in a report that did not succeed."""
+
+    name: str
+    functions: Case
+    problem: str
+
+
+@dataclass(frozen=True, slots=True)
 class Proof:
     """What a report says about one case."""
 
@@ -291,6 +300,16 @@ def proof_in(name: str, subject: dict[str, Any], result: dict[str, Any], *, is_o
     has_program = specification is not None and result["summary"] != "NOT TRANSLATABLE"
     require((program is not None) == has_program, f"{name}: the fingerprints are not complete")
     return Proof(name, case, report, problem, specification, program)
+
+
+def failed_tests_in(report: dict[str, Any]) -> list[FailedTest]:
+    """Return each required test without a success. `proofs_in` must have accepted the report."""
+    reason = "the generated tests did not succeed, and --replay cannot use their inputs yet"
+    return [
+        FailedTest(subject["name"], functions_in(subject["references"]), reason)
+        for subject in report["subjects"]
+        if TEST in subject["required"] and subject["methods"][TEST]["summary"] != TESTED
+    ]
 
 
 def functions_in(references: dict[str, Any]) -> Case:

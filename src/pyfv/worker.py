@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import pickle
+import signal
 import subprocess
 import sys
 import tempfile
@@ -70,12 +71,14 @@ class Specification:
     code: str | None = None  # the file of the production function
     files_of_code: Snapshot = field(default_factory=dict)  # also its types and helpers
     installed: tuple[str, ...] = ()  # models and rules that are not files of the repository
-    # The files that a model without a proof opened, and that are not in `files`. Only its complete
-    # run knows them. Until then, this is None.
-    unknown: tuple[str, ...] | None = ()
+    # All files that a model without a proof opened. Only its complete run knows them. Until then,
+    # this is None.
+    opened: tuple[str, ...] | None = ()
 
 
 type Described = dict[str, Specification]
+
+LONGEST_IMPORT = 60  # seconds, for all modules of a project with generated tests
 type Digests = dict[str, tuple[str, str]]  # module -> its file and the hash of its text
 type Places = dict[str, tuple[str, str]]  # reference -> the file and the name of the function
 
@@ -135,7 +138,8 @@ def run(
     tree.folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         request, answer, output = (Path(directory, name) for name in ("ask", "answer", "output"))
-        request.write_bytes(pickle.dumps((tree, cases, systems, compare, seconds)))
+        limit = seconds_for_import(tree)
+        request.write_bytes(pickle.dumps((tree, cases, systems, compare, seconds, limit)))
         command = command_for(tree, "worker", str(request), str(answer))
         variables = tree.environment(environment())
         sys.stdout.flush()
@@ -161,6 +165,8 @@ def run(
             text = output.read_text(errors="replace")
         # Each one alone is not enough. The program can stop with `os._exit(0)` before the answer,
         # and it can fail after the answer.
+        if limit is not None and status == -signal.SIGALRM:
+            raise ProgramError(f"the import of the project needs more than {limit} seconds")
         if status != 0 or not answer.exists():
             lines = text.splitlines()
             reason = f": {lines[-1]}" if lines else ""
@@ -180,6 +186,18 @@ def run(
     return found
 
 
+def seconds_for_import(tree: Tree) -> int | None:
+    """Return the time for the import, also of the base version, if a case needs generated tests.
+
+    This process imports all modules together, and the time of one case can be very short.
+    """
+    if os.name != "posix":  # the tests do not run there
+        return None
+    cases = read_cases((tree.new or tree).project).values()
+    plans = [case.testing.seconds for case in cases if case.testing]
+    return max(LONGEST_IMPORT, *plans) if plans else None
+
+
 def command_for(tree: Tree, module: str, *arguments: str) -> list[str]:
     """Return the command for a new process that can import the project.
 
@@ -195,12 +213,12 @@ def command_for(tree: Tree, module: str, *arguments: str) -> list[str]:
 def main(request: str, answer: str) -> None:
     """Do the work for `run`. The answer comes last, so it is always complete."""
     sys.argv[:] = ["pyfv"]
-    tree, cases, systems, compare, seconds = pickle.loads(Path(request).read_bytes())
+    tree, cases, systems, compare, seconds, limit = pickle.loads(Path(request).read_bytes())
     if seconds is not None:
         limit_resources(seconds)
     enter(tree)
     try:
-        content = answer_for(tree, cases, systems, compare)
+        content = answer_for(tree, cases, systems, compare, limit or 0)
     except ProgramError as error:
         content = {"error": str(error)}
     finish(answer, content)
@@ -217,10 +235,16 @@ def finish(answer: str, content: dict[str, Any]) -> NoReturn:
     os._exit(0)  # do not wait for the threads of the project
 
 
-def answer_for(tree: Tree, cases: Cases, systems: Systems, compare: bool) -> dict[str, Any]:
+def answer_for(
+    tree: Tree, cases: Cases, systems: Systems, compare: bool, limit: int
+) -> dict[str, Any]:
     registered = read_cases(tree.project), read_systems(tree.project)
     process = os.getpid()
+    if limit:  # without a handler, the signal stops each program, also one that waits in C
+        signal.alarm(limit)
     import_program(tree.project, *(registered if compare else (cases, systems)))
+    if limit:
+        signal.alarm(0)
     if os.getpid() != process:  # `os.fork` made a second process, and nobody reads its answer
         os._exit(1)
     translations, identities = {}, {}
@@ -420,7 +444,7 @@ def description_of(
         code=file.path if file else None,
         files_of_code=files_of_code(tree, modules_of_code),
         installed=tuple(f"{name} in {file and file.path}" for name, file in outside.items()),
-        unknown=None if is_only_tested else (),
+        opened=None if is_only_tested else (),
     )
 
 

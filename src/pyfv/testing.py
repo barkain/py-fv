@@ -7,20 +7,34 @@ results.
 
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from math import ceil
+from pathlib import Path
 
+from pyfv.base import ModelChanges
 from pyfv.config import Case
 from pyfv.domain import Domain, Question
 from pyfv.generator import GeneratorError, Plan, Row, Sample, generate, smaller, weight
 from pyfv.inputs import Input
 from pyfv.limits import SECONDS
 from pyfv.outcome import RAISED, RETURNED, Data, is_comparable, is_different, shown
-from pyfv.replay import CODE, MODEL, Answer, Outcome, TimeOver, TrialError, ask, run_both, run_twice
-from pyfv.snapshot import Tree
+from pyfv.replay import (
+    CODE,
+    MODEL,
+    Answer,
+    Outcome,
+    TimeOver,
+    TrialError,
+    ask,
+    run_both,
+    run_trial,
+    run_twice,
+)
+from pyfv.snapshot import Tree, fingerprint, is_in_git
+from pyfv.snapshot import shown as shown_path
 from pyfv.strict_json import read_as
-from pyfv.trial import UNKNOWN
+from pyfv.trial import UNKNOWN, Trial
 from pyfv.witness import (
     MOST_DIGITS,
     TOO_BIG,
@@ -54,13 +68,22 @@ class Finding:
 
 
 @dataclass(frozen=True, slots=True)
+class ModelRun:
+    """What the model did for each input of a complete run."""
+
+    parameters: tuple[Parameter, ...]
+    outcomes: Mapping[Row, Data]
+    opened: Mapping[str, bool]  # each path in the repository, and False if only an import read it
+
+
+@dataclass(frozen=True, slots=True)
 class GeneratedRun:
     plan: Plan
     findings: tuple[Finding, ...]
     sample: Sample | None = None  # None if the functions did not run with all inputs
     regressions: int = 0  # the saved inputs that ran
     replay: str = "none"  # the fact for `gate`
-    opened: tuple[str, ...] = ()  # the files of the repository that the model opened
+    model: ModelRun | None = None  # None if the functions did not run with all inputs
 
     @property
     def outcomes(self) -> tuple[str, ...]:
@@ -103,7 +126,7 @@ class Subject:
     )
     used: dict[str, dict[str, str]] = field(default_factory=lambda: {MODEL: {}, CODE: {}})
     failures: list[Finding] = field(default_factory=list)  # runs without an answer
-    opened: set[str] = field(default_factory=set)  # the files of the repository for the model
+    opened: dict[str, bool] = field(default_factory=dict)  # by the model
 
     @property
     def identity(self) -> Identity:
@@ -111,7 +134,9 @@ class Subject:
 
     def add(self, name: str, rows: Sequence[Row], answer: Answer) -> None:
         self.used[name] |= answer.used
-        self.opened |= {*(answer.opened if name == MODEL else ())}
+        if name == MODEL:
+            for path, is_data in answer.opened.items():
+                self.opened[path] = is_data or self.opened.get(path, False)
         for row, outcome in zip(rows, answer.outcomes, strict=True):
             known = self.outcomes[name].setdefault(row, [])
             if outcome not in known:
@@ -204,10 +229,13 @@ def run_tests(
         return GeneratedRun(plan, (Finding(ERROR, str(error)),))
 
     subject = Subject(tree, case, domain, known)
-    subject.run_twice([*dict.fromkeys([*known, *sample.rows])], left)
+    subject.run_twice(rows := [*dict.fromkeys([*known, *sample.rows])], left)
     if is_over(left):  # the last process can have a little more time than the case
         subject.fail(f"the time of {plan.seconds} seconds is over")
     is_complete = not subject.problems()
+    outcomes = {row: subject.outcomes[MODEL][row][0] for row in rows} if is_complete else {}
+    # Copy the paths, because the runs for a simpler input add their own ones.
+    model = ModelRun(domain.parameters, outcomes, dict(subject.opened))
     difference = confirm(subject) if is_complete else None
     found = [*([difference] if difference else []), *subject.findings()]
     fact = "none"
@@ -215,13 +243,12 @@ def run_tests(
         fact = "confirmed" if difference else "unavailable"
     if any(finding.is_unstable for finding in found):
         fact = "unstable"
-    opened = tuple(sorted(subject.opened))
     if not is_complete:
-        return GeneratedRun(plan, first_of_each(found), replay=fact, opened=opened)
+        return GeneratedRun(plan, first_of_each(found), replay=fact)
     if len(sample.rows) < plan.samples and not sample.has_all:
         reason = f"only {len(sample.rows)} of {plan.samples} different inputs after max_attempts"
         found.append(Finding(EXHAUSTED, reason))
-    return GeneratedRun(plan, first_of_each(found), sample, len(saved), fact, opened)
+    return GeneratedRun(plan, first_of_each(found), sample, len(saved), fact, model)
 
 
 def first_of_each(findings: Sequence[Finding]) -> tuple[Finding, ...]:
@@ -252,10 +279,10 @@ def is_over(left: Callable[[], int]) -> bool:
     return False
 
 
-def read_domain(tree: Tree, case: Case, seconds: int) -> Domain:
+def read_domain(tree: Tree, case: Case, seconds: int, *, show: bool = True) -> Domain:
     if case.rules is not None:  # a test without them would look like a check of the rules
         raise RunError("the generated tests cannot check the rules of a case yet")
-    content = ask(Question(uuid.uuid4().hex, tree, case, seconds), show=True)
+    content = ask(Question(uuid.uuid4().hex, tree, case, seconds), show=show)
     try:
         found: Domain = read_as(Domain, content.get("domain"))
     except ValueError as error:
@@ -295,6 +322,60 @@ def value_of(data: Data) -> Exact | None:
     if len(value.removeprefix("-")) > MOST_DIGITS:  # Python cannot always read such a number
         return -TOO_BIG if value.startswith("-") else TOO_BIG  # and each limit is nearer to zero
     return int(value)
+
+
+# --- The model of the base version -----------------------------------------------------------
+
+
+def changes_of_model(
+    base: Tree, tree: Tree, old: Case, run: ModelRun, seconds: int
+) -> ModelChanges:
+    """Run the old model with the same inputs. Compare its results, and the files that it opens.
+
+    So this also finds a change that py-fv cannot see in another way, for example the size of a
+    file.
+    """
+    try:
+        left = clock(seconds)
+        functions = Case(old.code, old.model)  # the rules do not change what the model does
+        domain = read_domain(base, functions, left(), show=False)
+        if domain.parameters != run.parameters:
+            raise RunError("its parameters are different")
+        request = uuid.uuid4().hex, base, old.model, (*run.outcomes,), domain.files, left()
+        answer = run_trial(Trial(*request, other=domain.functions.get(old.code)), show=False)
+    except (RunError, TrialError) as error:
+        reason = f"The model of the base version does not run with the same inputs: {error}"
+        return ModelChanges(unknown=(reason,))
+    before, after = contents(base, answer.opened), contents(tree, run.opened)
+    paths = sorted(before.keys() | after.keys())
+    hidden = [path for path in paths if UNKNOWN in (before.get(path), after.get(path))]
+    unknown = ["The model opens files that are not in git:", *hidden] if hidden else []
+    changes = [path for path in paths if before.get(path) != after.get(path)]
+    for (row, new), former in zip(run.outcomes.items(), answer.outcomes, strict=True):
+        if is_different(former, new):
+            values = ", ".join(f"{argument.name}={argument.value!r}" for argument in row)
+            changes.append(f"For {values}, the old model {shown(former)}, and it now {shown(new)}")
+            break
+    return ModelChanges(tuple(changes), tuple(unknown))
+
+
+def contents(tree: Tree, opened: Mapping[str, bool]) -> dict[str, str]:
+    """Return a hash of each file that the model opened. A missing file has no hash."""
+    found = {}
+    for path, is_data in opened.items():
+        name, place = shown_path(tree, Path(path)), Path(path)
+        try:
+            if place.exists() and not is_in_git(place.relative_to(tree.root), tree.tracked):
+                found[name] = UNKNOWN
+                continue
+            content = place.read_bytes()
+        except OSError:  # no file, a folder, or no permission
+            continue
+        try:  # a normal import does not use the comments
+            found[name] = fingerprint(content, is_python=not is_data)
+        except (SyntaxError, ValueError):  # the import failed, and the model continued
+            found[name] = fingerprint(content, is_python=False)
+    return found
 
 
 # --- After a failure -------------------------------------------------------------------------

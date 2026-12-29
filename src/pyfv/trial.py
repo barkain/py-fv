@@ -10,12 +10,14 @@ import os
 import pickle
 import sys
 import traceback
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import CodeType
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from pyfv.config import ProgramError, import_modules
 from pyfv.domain import Question, domain_of
@@ -33,6 +35,10 @@ UNKNOWN = "unknown"  # the identity of a function, if nobody knows its source
 # a text of the project.
 MAKERS = ("dataclasses", "collections", "attr._make")
 IMPORT = "importlib._bootstrap"  # it runs each module
+READ, COMPILE = SourceFileLoader.get_data.__code__, SourceFileLoader.get_code.__code__
+FILE_EVENTS = ("open", "sqlite3.connect")  # SQLite opens its file without Python
+
+type Names = dict[str, dict[str, Any]]  # the names of each module
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,16 +87,16 @@ def run(trial: Trial, begin: int) -> dict[str, Any]:
     with watch() as at_import:
         if not trial.first:  # this import must not use the other function
             import_modules(trial.tree.project, [trial.function.partition(":")[0]])
-    opened = {*files}
+    opened = dict(files)
     with watch() as at_call:
-        function = checked_function(trial)
+        function, names = checked_function(trial), names_before(trial)
         files.clear()  # py-fv itself reads files for this check
-        outcomes = outcomes_of(trial, function)
-        opened |= files
+        outcomes = outcomes_of(trial, function, names)
+        opened |= {path: is_data or opened.get(path, False) for path, is_data in files.items()}
     if any(is_function(code, trial.other) for code in (*at_import, *at_call)):
         raise Untranslatable("it uses the other function of the case, so this shows nothing")
     # With other modules in this process, nobody knows which function needs a file.
-    own = [] if trial.first else sorted(files_in(trial.tree, opened))
+    own = {} if trial.first else files_in(trial.tree, opened)
     return {"outcomes": outcomes, "used": used_code(at_call, units, begin), "opened": own}
 
 
@@ -145,26 +151,41 @@ def note_units() -> list[tuple[CodeType, str]]:
     return units
 
 
-def note_files() -> set[str]:
-    """Return a set that gets the path of each file that this process opens, also for an import."""
-    opened = set[str]()
+def note_files() -> dict[str, bool]:
+    """Return a dictionary that gets each path that this process opens, also without success.
+
+    The value is False if only a normal import reads the file. Then comments have no meaning.
+    """
+    opened = dict[str, bool]()
 
     def note(event: str, arguments: tuple[Any, ...]) -> None:
-        if event == "open" and isinstance(arguments[0], (str, bytes)):  # else it is already open
-            opened.add(os.path.abspath(os.fsdecode(arguments[0])))
+        if event not in FILE_EVENTS or isinstance(arguments[0], int):  # a number is already open
+            return
+        caller = sys._getframe(1)
+        is_import = caller.f_code is READ and caller.f_back and caller.f_back.f_code is COMPILE
+        with suppress(OSError, TypeError):  # the folder of this process can be missing
+            name = os.fsdecode(arguments[0])
+            if event != "open" and name.startswith("file:"):  # SQLite permits options after it
+                name = unquote(urlsplit(name).path)
+            # Keep `..`, because the folder before it can be a link.
+            path = os.path.join(os.getcwd(), name)
+            opened[path] = opened.get(path, False) or not is_import
 
     sys.addaudithook(note)
     return opened
 
 
-def files_in(tree: Tree, opened: Iterable[str]) -> Iterator[str]:
-    """Return the files of the repository. A virtual environment can be in the same folder."""
-    root = tree.root.resolve()
-    for path in map(Path, opened):
-        real = path.resolve()
-        place = next((each for each in (real, path) if each.is_relative_to(root)), None)
-        if place and path.is_file() and not is_library(str(path)):  # it can also be a link
-            yield str(place)
+def files_in(tree: Tree, opened: Mapping[str, bool]) -> dict[str, bool]:
+    """Return the paths in the repository. A virtual environment can be in the same folder."""
+    root, found = tree.root.resolve(), dict[str, bool]()
+    for name, is_data in opened.items():
+        with suppress(OSError, RuntimeError, ValueError):  # this path cannot exist
+            path = Path(name)
+            real, link = path.resolve(), path.parent.resolve() / path.name
+            for place in (real, link) if is_data else (real,):  # a link can get another target
+                if place.is_relative_to(root) and not is_library(name):
+                    found[str(place)] = is_data or found.get(str(place), False)
+    return found
 
 
 def used_code(
@@ -215,9 +236,11 @@ def is_same_file(first: str, second: str) -> bool:
     return False
 
 
-def outcomes_of(trial: Trial, function: Any) -> list[Data]:
-    before = {name: dict(Module(name).names) for name in trial.files.keys() & sys.modules.keys()}
+def names_before(trial: Trial) -> Names:
+    return {name: dict(Module(name).names) for name in trial.files.keys() & sys.modules.keys()}
 
+
+def outcomes_of(trial: Trial, function: Any, before: Names) -> list[Data]:
     def is_known(cls: type) -> bool:
         return is_from_source(cls, trial.files, before)
 
@@ -241,7 +264,7 @@ def outcome_of(
     return returned(value, is_known)
 
 
-def is_from_source(cls: type, files: Digests, before: dict[str, dict[str, Any]]) -> bool:
+def is_from_source(cls: type, files: Digests, before: Names) -> bool:
     """Return True if a class is exactly the one in a file that the checker knows.
 
     The proof uses the same rule for each class of the model. `before` has the names of each module

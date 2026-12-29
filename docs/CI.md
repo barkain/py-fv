@@ -77,7 +77,7 @@ The **specification** of a case has these parts:
 
 - The registration in `pyproject.toml`.
 - Each file of the git repository that py-fv reads for the model and the rules. This includes the shared types, because a proof assumes them.
-- For a case with only [generated tests](TESTS.md#protect-the-tests): each file of the repository that the import of the model loads.
+- For a case with only [generated tests](TESTS.md#protect-the-tests): each file of the repository that the import of the model loads, or that the model opens during the test.
 
 Comments and formatting are not a change. For a proof, an `import` that the model does not use is not a part of the specification.
 
@@ -85,7 +85,7 @@ Comments and formatting are not a change. For a proof, an `import` that the mode
 | --- | --- | --- |
 | `MODEL UNCHANGED` | The proof uses the same model as the base version. | No |
 | `NEW CASE` | The base version does not have this case. Review the model. | No |
-| `MODEL CHANGED` | The specification is different. The message names the files. A file can also have the same content in another package. Then its relative imports can have another meaning. The message also names each change of the required methods and of the [plan of the tests](TESTS.md#the-inputs). | Yes |
+| `MODEL CHANGED` | The specification is different. The message names the files. A file can also have the same content in another package. Then its relative imports can have another meaning. The message also names each change of the required methods and of the [plan of the tests](TESTS.md#the-inputs). For a case with only generated tests, it can also show an input for which the old and the new model give different results. | Yes |
 | `CASE REMOVED` | py-fv no longer checks this function. | Yes |
 | `SPECIFICATION CHANGED` | The TLA+ files, the registration or the Python models of a system are different. | Yes |
 | `SYSTEM REMOVED` | py-fv no longer checks this system. | Yes |
@@ -94,7 +94,7 @@ Comments and formatting are not a change. For a proof, an `import` that the mode
 | `PROJECT NOT COMPARED` | The base registration of another project is not correct, and this registration changed. So its old cases are not known. | Yes |
 | `MODEL NOT COMPARED` | The base version does not run here, for example because the change removes a package or a git submodule. So its meaning is not known. | Yes |
 | `MODEL NOT COMPARED`, with the path of an installed package | Python uses the model or the rules from this package, and not from the repository. So git does not show a change of them. | Yes. Put the model into the repository, or install it as editable. |
-| `MODEL NOT COMPARED`, with the path of another file | The model of a [generated test](TESTS.md#protect-the-tests) opens a file that it does not import with a normal `import`. So py-fv cannot compare this file. Or `--only` left the case out, and its tests did not run. | Yes. Use a normal `import`, and compare without `--only`. |
+| `MODEL NOT COMPARED`, for a case with only [generated tests](TESTS.md#protect-the-tests) | The model opens a file that is not in git, or the old model does not run with the same inputs. Or `--only` left the case out, and its tests did not run. | Yes. Put the file into git, and compare without `--only`. |
 | `MODEL DEPENDS ON THE CODE` | The model uses the file of the production function. So a change of the code can also change the model. | Yes. Correct the model. |
 
 ### Shared code in a monorepo
@@ -150,9 +150,9 @@ For a changed model, py-fv also checks the new code with the old files of the sp
 
 | Code | Meaning |
 | --- | --- |
-| 0 | py-fv proved all goals, and no approval is necessary. |
-| 1 | py-fv did not prove a goal. |
-| 2 | The check cannot run, or it checked nothing. |
+| 0 | Each case has a success for each [required method](TESTS.md), and no approval is necessary. |
+| 1 | A required proof or test failed. |
+| 2 | The check cannot run, it is not complete, or it checked nothing. |
 | 3 | A person must approve a changed specification. |
 
 The option `--format json` prints the same results for a program. It does not change the exit code. The [report guide](REPORT.md) describes the format. A proof never calls your functions. Only the option [`--replay`](REPLAY.md) and the cases that require [generated tests](TESTS.md) do this.

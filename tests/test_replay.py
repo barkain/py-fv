@@ -469,7 +469,7 @@ def test_a_process_that_stops_after_its_answer(
 ) -> None:
     program = (
         "import json, pickle, sys\ntrial = pickle.load(open(sys.argv[1], 'rb'))\n"
-        f"answer = {{'trial': trial.number, 'outcomes': [{ONE}], 'used': {{}}, 'opened': []}}\n"
+        f"answer = {{'trial': trial.number, 'outcomes': [{ONE}], 'used': {{}}, 'opened': {{}}}}\n"
         "json.dump(answer, open(sys.argv[2], 'w'))\n"
         f"sys.exit({status})\n"
     )
@@ -959,18 +959,23 @@ def test_an_answer_that_is_not_valid(tmp_path: Path) -> None:
         except ValueError as error:  # `run_trial` does the same
             raise TrialError(str(error)) from error
 
-    correct = {"trial": "1", "outcomes": [ONE], "used": {"1:2:3": "g in a.py"}, "opened": ["a"]}
-    assert read_one(json.dumps(correct)) == Answer([ONE], {"1:2:3": "g in a.py"}, ("a",))
+    correct = {
+        "trial": "1",
+        "outcomes": [ONE],
+        "used": {"1:2:3": "g in a.py"},
+        "opened": {"a": True},
+    }
+    assert read_one(json.dumps(correct)) == Answer([ONE], {"1:2:3": "g in a.py"}, {"a": True})
     outcomes = f'"outcomes": [{json.dumps(ONE)}]'
     for text in (
         "",
         '{"trial": "1", "outcomes": [{"returned"',
         json.dumps([]),
         json.dumps(correct | {"trial": "2"}),
-        f'{{"trial": "1", "used": {{}}, "opened": [], {outcomes}, {outcomes}}}',
-        json.dumps({"outcomes": [ONE], "used": {}, "opened": []}),
+        f'{{"trial": "1", "used": {{}}, "opened": {{}}, {outcomes}, {outcomes}}}',
+        json.dumps({"outcomes": [ONE], "used": {}, "opened": {}}),
         json.dumps({"trial": "1", "outcomes": [ONE], "used": {}}),
-        json.dumps(correct | {"opened": [1]}),
+        json.dumps(correct | {"opened": {"a": 1}}),
         json.dumps({"trial": "1"}),
         json.dumps({"trial": "1", "outcomes": [ONE]}),
         json.dumps(correct | {"verdict": "PROVED"}),

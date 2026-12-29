@@ -109,7 +109,7 @@ With [`--replay`](REPLAY.md), `methods.replay` contains the result, and the summ
 | Field | Content |
 | --- | --- |
 | `summary` | `SAME RESULTS`, `DIFFERENT RESULTS` or `NO CONCLUSION`. One difference is enough for `DIFFERENT RESULTS`. So look at each input. |
-| `inputs` | One entry for each goal of a report that is not proved, and for each saved input. If the proof failed without any goal, there is one entry without a `goal`. `outcome` is one of the [results](REPLAY.md#the-result-for-each-input). `model` and `code` contain what the functions did. |
+| `inputs` | One entry for each goal of a report that is not proved, and for each saved input. If the proof failed without any goal, or if a generated test in the report did not succeed, there is one entry without a `goal`. `outcome` is one of the [results](REPLAY.md#the-result-for-each-input). `model` and `code` contain what the functions did. |
 | `inputs[].confirms_goal` | `true` if this input shows the failure of exactly this goal, for exactly the program of the report. |
 | `confirmation` | The fact `replay` for the [strict rules](GATE.md). It is `confirmed` only if `confirms_goal` is `true` for each entry. It says nothing about the end of the run. So also look at `exit_code` and `issues`. |
 | `reports` | Each JSON report that gave an input, with its SHA-256 hash. The confirmation is only about these files. A report that says that the case is proved is not in the list. |
