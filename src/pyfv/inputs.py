@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from pyfv.config import Case
-from pyfv.outcome import Data, OutcomeError, check_outcome, is_comparable, is_different
+from pyfv.outcome import check_outcome, is_comparable, is_different
+from pyfv.plain import Data, OutcomeError
 from pyfv.proving import Report, Translation, field_in, name_of_goal
 from pyfv.reports import (
     Proof,

@@ -15,7 +15,7 @@ from projects import CASE, Json, edit, git, pyfv, report_of, validate, write_cas
 
 from pyfv import worker
 from pyfv.config import Case, ProgramError, read_cases
-from pyfv.dependencies import IMPURE, IMPURE_PARTS, PURE, names_outside
+from pyfv.dependencies import IMPURE, IMPURE_WORDS, PURE, names_outside
 from pyfv.gate import Action, Evidence, Facts, Obligation, decide
 from pyfv.generator import Plan
 from pyfv.reports import proofs_in
@@ -413,6 +413,10 @@ OUTSIDE_USES = {  # the start of the model, and what the message names
     "from functools import partial\nopen = partial(open)": "`open` in reference.py",
     "from typing import get_type_hints as g": "`get_type_hints` in reference.py",
     "import typing\ng = typing.ForwardRef": "`ForwardRef` in reference.py",
+    "import typing\ng = getattr(typing, 'get_annotations', 1)": "`get_annotations` in reference.py",
+    "from contextlib import chdir": "`chdir` in reference.py",  # it needs a folder
+    "from functools import singledispatch": "`singledispatch` in reference.py",
+    "def g():\n    help('late')": "`help` in reference.py",  # it imports this module
     "class A:\n    fee = eval('1')": "`eval` in reference.py",
     "fee = __loader__": "`__loader__` in reference.py",
     "late = __import__('late')": "`__import__` in reference.py",
@@ -452,7 +456,7 @@ def test_a_file_with_the_name_of_a_python_module(
 def test_the_document_names_each_module() -> None:
     text = (Path(__file__).parents[1] / "docs/TESTS.md").read_text()
     section = text.partition("### Python modules for a model")[2].partition("\n## ")[0]
-    assert {*re.findall(r"`(\w[\w.]*)`", section)} == PURE | IMPURE | IMPURE_PARTS
+    assert {*re.findall(r"`(\w[\w.]*)`", section)} == PURE | IMPURE | IMPURE_WORDS
 
 
 def test_a_module_that_is_not_a_text(tmp_path: Path) -> None:
@@ -463,7 +467,8 @@ def test_a_module_that_is_not_a_text(tmp_path: Path) -> None:
     fees.__file__ = str(project / "tools/fees.so")
     with pytest.MonkeyPatch.context() as patch:
         patch.setitem(sys.modules, "tools.fees", fees)
-        assert [*names_outside(module)] == ["tools.fees"]
+        tree = Tree(project, project, frozenset(), (), project)
+        assert [*names_outside(tree, module)] == ["tools.fees"]
 
 
 def test_a_new_case_that_uses_something_else(tmp_path: Path) -> None:
@@ -588,6 +593,25 @@ def test_a_shared_file_with_the_path_of_a_package(
     assert report["exit_code"] == 2
     [finding] = method(report, "test")["findings"]
     assert finding["reason"].startswith("both functions use inc in helper.py")
+
+
+@pytest.mark.parametrize("methods", ['["test"]', BOTH])
+def test_a_project_of_links(tmp_path: Path, methods: str) -> None:
+    """A deployment can have links to the sources in a folder with the name `site-packages`."""
+    sources = tmp_path / "src"
+    sources.mkdir()
+    model = "from rates import inc\n" + NUMBER + "return inc(x)"
+    project = make(tmp_path / "vendor/site-packages", NUMBER + "return x + 1", model, methods)
+    (project / "rates.py").write_text("def inc(x: int) -> int:\n    return x + 1\n")
+    for file in project.glob("*.py"):
+        file.rename(sources / file.name)
+        file.symlink_to(Path("../../../src", file.name))
+    commit(tmp_path)
+    (sources / "rates.py").write_text("def inc(x: int) -> int:\n    return x + 2\n")
+    (sources / "implementation.py").write_text(NUMBER + "return x + 2")
+    number, summary, details = compared(project)
+    assert (number, summary) == (3, "MODEL CHANGED")
+    assert details[-1].endswith("src/rates.py")
 
 
 def test_an_incomplete_run_has_no_comparison(text: Path) -> None:

@@ -38,15 +38,8 @@ from pyfv import gate, inputs
 from pyfv import replay as module
 from pyfv.config import Case
 from pyfv.inputs import Input, InputError, Source, key_of, save
-from pyfv.outcome import (
-    OutcomeError,
-    check_outcome,
-    is_comparable,
-    is_different,
-    raised,
-    returned,
-    shown,
-)
+from pyfv.outcome import check_outcome, is_comparable, is_different, is_same, shown
+from pyfv.plain import Data, OutcomeError, raised, returned
 from pyfv.proving import Report
 from pyfv.replay import (
     Answer,
@@ -408,15 +401,46 @@ def test_code_with_a_missing_import(tmp_path: Path) -> None:
     """py-fv itself loads `urllib.parse`. In production, the code must do this itself."""
     code = "import urllib\n\n\ndef f(x: int) -> int:\n    return x if urllib.parse else 0\n"
     item = run_code(tmp_path / "project", code)
-    assert (item.outcome, item.code) == ("different", raised(AttributeError()))
+    reason = "the code returns 1, but without py-fv it raises AttributeError"
+    assert (item.outcome, item.reason) == ("unstable", reason)
     item = run_code(tmp_path / "next", code.replace("import urllib", "import urllib.parse"))
     assert item.outcome == "equal"
+
+
+UNKNOWN: Data = {"type": "other", "class": "m.A"}
+KNOWN: Data = {"type": "record", "class": "m.A", "fields": {"x": {"type": "bool", "value": True}}}
+
+
+@pytest.mark.parametrize(
+    ("checked", "plain", "expected"),
+    [
+        (KNOWN, KNOWN, True),
+        (UNKNOWN, KNOWN, True),  # the checked process does not know this class
+        (KNOWN, UNKNOWN, False),
+        ({**UNKNOWN, "class": "m.B"}, KNOWN, False),
+        ({**KNOWN, "class": "m.B"}, KNOWN, False),
+        ({**KNOWN, "fields": {}}, KNOWN, False),
+        ({**KNOWN, "fields": {"x": UNKNOWN}}, {**KNOWN, "fields": {"x": KNOWN}}, True),
+        ({**KNOWN, "fields": {"x": UNKNOWN}}, KNOWN, False),
+        (UNKNOWN, {"type": "bool", "value": True}, False),
+        ({"type": "int", "value": "1"}, {"type": "bool", "value": True}, False),
+    ],
+)
+def test_the_same_outcome_without_pyfv(checked: Data, plain: Data, expected: bool) -> None:
+    assert is_same({"returned": checked}, {"returned": plain}) is expected
+    assert not is_same({"returned": checked}, {"raised": "builtins.KeyError"})
+    assert not is_same({"raised": "builtins.KeyError"}, {"returned": plain})
+
+
+def test_a_thread_without_an_end(tmp_path: Path) -> None:
+    start = "import threading, time\nthreading.Thread(target=time.sleep, args=(60,)).start()\n"
+    assert run_code(tmp_path / "project", start + CODE.format("x"), seconds=10).outcome == "equal"
 
 
 def test_a_module_that_needs_pyfv(tmp_path: Path) -> None:
     code = "import sys\n\nif 'pyfv' not in sys.modules:\n    raise ImportError('alone')\n\n\n"
     item = run_code(tmp_path / "project", code + CODE.format("x"))
-    reason = "the code: Cannot import implementation without py-fv: ImportError: alone"
+    reason = "the code, without py-fv: its process stops with the exit code 1: ImportError: alone"
     assert (item.outcome, item.reason) == ("failed", reason)
 
 
@@ -493,8 +517,7 @@ def test_a_process_that_stops_after_its_answer(
         module, "command_for", lambda _tree, _name, *files: [sys.executable, "-c", program, *files]
     )
     monkeypatch.setenv("PYTHONPATH", str(Path(module.__file__).parents[1]))
-    nothing = {module.MODEL: frozenset[str](), module.CODE: frozenset[str]()}
-    monkeypatch.setattr(module, "available_modules", lambda *_: nothing)
+    monkeypatch.setattr(module, "run_without_pyfv", lambda *_: Answer([ONE], {}))
     tree = Tree(Path(), Path(), frozenset(), (), Path())
     given = Input("file", "f", HASH, None, CASE, (X_IS_1,))
     [item] = replay(tree, Case("a:f", "b:f"), Identity(HASH, None, (X,)), [given])
@@ -519,7 +542,7 @@ def test_equal_arguments_run_only_once(tmp_path: Path) -> None:
     identity = Identity(HASH, HASH, (X,), files)
     items = replay(tree, Case("implementation:f", "reference:f"), identity, given)
     assert [(item.outcome, item.confirms_goal) for item in items] == [("different", True)] * 2
-    assert (project / "runs").read_text() == "xx", "the code runs two times"
+    assert (project / "runs").read_text() == "xxx", "the code runs three times"
     sources = [source("file", OLD), source("another file", OLD)]
     items = module.save_differences(tmp_path / "saved", {}, CASE, identity, items, sources)
     [file] = (tmp_path / "saved").iterdir()

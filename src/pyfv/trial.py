@@ -14,14 +14,14 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from types import CodeType, ModuleType
+from types import CodeType
 from typing import Any
 
-from pyfv.config import ProgramError, check_names, import_modules, own_parts, without
+from pyfv.config import ProgramError, import_modules
 from pyfv.domain import Question, domain_of
 from pyfv.isolation import GENERATED, Untranslatable, all_code, find_generated, one_proof
 from pyfv.limits import limit_resources
-from pyfv.outcome import Data, raised, returned
+from pyfv.plain import Data, raised, returned
 from pyfv.snapshot import Tree, enter, is_library
 from pyfv.source import Module, class_node, function_node, load, read
 from pyfv.witness import Argument, as_call
@@ -43,7 +43,6 @@ class Trial:
     inputs: tuple[tuple[Argument, ...], ...]
     files: Digests  # the files that the checker knows
     seconds: int
-    available: frozenset[str]  # see `own_parts`
     # All modules of the case, in the order of the proof. If it is empty, this process imports only
     # the module of the function.
     first: tuple[str, ...] = ()
@@ -77,16 +76,13 @@ def main(request: str, answer: str) -> None:
 
 def run(trial: Trial, begin: int) -> dict[str, Any]:
     units = note_units(trial.tree)
-    check_names(trial.tree.project)
-    own = own_parts(trial.available)
     if trial.first:
-        with without(own):
-            import_modules(trial.tree.project, [*trial.first])
-    with watch() as at_import, without(own):
+        import_modules(trial.tree.project, [*trial.first])
+    with watch() as at_import:
         if not trial.first:  # this import must not use the other function
             import_modules(trial.tree.project, [trial.function.partition(":")[0]])
     with watch() as at_call:
-        outcomes = outcomes_of(trial, own)
+        outcomes = outcomes_of(trial)
     if any(is_function(code, trial.other) for code in (*at_import, *at_call)):
         raise Untranslatable("it uses the other function of the case, so this shows nothing")
     return {"outcomes": outcomes, "used": used_code(trial.tree, at_call, units, begin)}
@@ -191,26 +187,22 @@ def is_same_file(first: str, second: str) -> bool:
     return False
 
 
-def outcomes_of(trial: Trial, own: dict[str, ModuleType]) -> list[Data]:
+def outcomes_of(trial: Trial) -> list[Data]:
     function = checked_function(trial)
     before = {name: dict(Module(name).names) for name in trial.files.keys() & sys.modules.keys()}
 
     def is_known(cls: type) -> bool:
         return is_from_source(cls, trial.files, before)
 
-    return [outcome_of(function, arguments, is_known, own) for arguments in trial.inputs]
+    return [outcome_of(function, arguments, is_known) for arguments in trial.inputs]
 
 
 def outcome_of(
-    function: Any,
-    arguments: tuple[Argument, ...],
-    is_known: Callable[[type], bool],
-    own: dict[str, ModuleType],
+    function: Any, arguments: tuple[Argument, ...], is_known: Callable[[type], bool]
 ) -> Data:
     positions, names = as_call(arguments)
     try:
-        with without(own):
-            value = function(*positions, **names)
+        value = function(*positions, **names)
     except BaseException as error:
         is_limit = isinstance(error, OSError) and error.errno in LIMIT_ERRORS
         if is_limit or isinstance(error, MemoryError):

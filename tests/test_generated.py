@@ -5,17 +5,17 @@ import json
 import random
 import subprocess
 import sys
-import xml.etree.ElementTree
 from collections.abc import Sequence
+from os import utime
 from pathlib import Path
-from types import ModuleType
+from py_compile import compile as compile_file
 from typing import Any
 
 import pytest
 from projects import BILLING, CASE, DEFECT, edit, pyfv, report_of, write_case
 
 from pyfv import gate, testing
-from pyfv.config import own_parts, read_cases, without
+from pyfv.config import read_cases
 from pyfv.gate import Action, Evidence, Facts, Obligation, Reason
 from pyfv.generator import (
     LONGEST,
@@ -30,11 +30,11 @@ from pyfv.generator import (
     weight,
 )
 from pyfv.inputs import Input, read_inputs
-from pyfv.replay import TrialError, run_trial
+from pyfv.limits import LARGEST_FILE
+from pyfv.replay import TrialError, run_without_pyfv
 from pyfv.reporting import generated_as_json
 from pyfv.snapshot import Tree
 from pyfv.testing import GeneratedRun, run_tests
-from pyfv.trial import Trial
 from pyfv.witness import Argument, Parameter, arguments_in
 
 WAY = "positional_or_keyword"
@@ -389,33 +389,53 @@ def test_each_reason_stays(tmp_path: Path) -> None:
     assert len(found.sample.rows) < 99
 
 
-# --- The modules that a function can use -----------------------------------------------------
+# --- A run without py-fv ---------------------------------------------------------------------
 
 TEXT = "def f(text: str) -> str:\n    return "
 QUOTED = f"from urllib.parse import quote\n{TEXT}quote(text)"
+WITHOUT_ATTRIBUTE = "but without py-fv it raises AttributeError"
 
 
 @pytest.mark.parametrize(
     ("code", "outcome", "reason"),
     [
-        (f"import urllib\n{TEXT}urllib.parse.quote(text)", "MISMATCH", "the code raises Attri"),
+        (f"import urllib\n{TEXT}urllib.parse.quote(text)", "MISMATCH", WITHOUT_ATTRIBUTE),
         (
             f"def g(text):\n    import urllib\n    return urllib.parse.quote(text)\n{TEXT}g(text)",
             "MISMATCH",
-            "the code raises AttributeError",
+            WITHOUT_ATTRIBUTE,
         ),
         (
             f"import urllib\nquote = urllib.parse.quote\n{TEXT}quote(text)",
             "ERROR",
-            "the code: Cannot import implementation without py-fv: AttributeError",
+            "the code, without py-fv: its process stops with the exit code 1: AttributeError",
         ),
     ],
 )
 def test_a_missing_import(tmp_path: Path, code: str, outcome: str, reason: str) -> None:
     """py-fv itself loads `urllib.parse`, and the model does it too. The code must do it itself."""
     found = run_case(tmp_path / "project", code, QUOTED)
-    assert found.outcomes == (outcome,)
+    assert (found.outcomes, found.ok) == ((outcome,), False)
     assert reason in found.findings[0].reason
+
+
+LATE = 'import urllib\nparse = getattr(urllib, "parse", None)\nimport urllib.parse\n'
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        f"import sys\n{TEXT}text if 'ssl' in sys.modules else ''",  # py-fv loads this module
+        f"{LATE}{TEXT}text if parse else ''",  # the last import comes too late
+    ],
+)
+def test_a_result_that_only_exists_with_pyfv(tmp_path: Path, code: str) -> None:
+    found = run_case(tmp_path / "project", code, f"{TEXT}text", Plan(samples=5))
+    assert (found.outcomes, found.replay) == (("MISMATCH",), "unstable")
+    assert "but without py-fv it returns ''" in found.findings[0].reason
+    turned = run_case(tmp_path / "turned", f"{TEXT}text", code, Plan(samples=5))
+    assert turned.outcomes == ("MISMATCH",)
+    assert turned.findings[0].reason.startswith("the model returns")
 
 
 @pytest.mark.parametrize(
@@ -423,78 +443,84 @@ def test_a_missing_import(tmp_path: Path, code: str, outcome: str, reason: str) 
     [
         "import urllib.parse",
         "import urllib, urllib.request",  # it loads `urllib.parse` too
-        "import typing, urllib.parse\nimport collections\ncollections.abc.Mapping",
         "import inspect, urllib.parse\nimport importlib\nimportlib.machinery.ModuleSpec",
+        # In Python 3.12, `typing` needs `collections.abc`, and only its own import loads it.
+        "import collections, urllib.parse\ndef g():\n    import typing\n"
+        "    assert typing.get_args(list[int]) == (int,)",
     ],
 )
 def test_an_import_in_another_module(tmp_path: Path, start: str) -> None:
     """The module that the code needs is there, because another `import` loads it."""
-    code = f"{start}\n{TEXT}urllib.parse.quote(text)"
+    call = "g() or " if "def g" in start else ""
+    code = f"{start}\n{TEXT}{call}urllib.parse.quote(text)"
     assert run_case(tmp_path / "project", code, QUOTED).outcomes == ("TESTED",)
 
 
-def test_a_module_that_looks_for_a_part(tmp_path: Path) -> None:
-    """In production, `urllib` has no attribute `parse` here. So the import finds nothing."""
-    start = 'import urllib\nparse = getattr(urllib, "parse", None)\n'
-    code = f"{start}{TEXT}'found' if parse else text"
-    found = run_case(tmp_path / "project", code, f"{TEXT}text")
+def test_old_bytecode(tmp_path: Path) -> None:
+    """Python uses the file in `__pycache__` if the source has the same size and time."""
+    project = write_case(tmp_path, f"{TEXT}'old'", f"{TEXT}'new'")
+    file = project / "implementation.py"
+    time = file.stat().st_mtime
+    compile_file(str(file))
+    file.write_text(f"{TEXT}'new'")
+    utime(file, (time, time))
+    assert printed(project, "implementation.f('')") == "old"
+    assert run_tests(tree_of(project), CASE, SMALL).outcomes == ("TESTED",)
+
+
+def test_each_process_has_limits(tmp_path: Path) -> None:
+    limits = tmp_path / "limits"
+    code = "import resource\nkinds = resource.RLIMIT_FSIZE, resource.RLIMIT_CORE\n"
+    code += f"with open({str(limits)!r}, 'a') as file:\n"
+    code += "    print(*(resource.getrlimit(kind)[0] for kind in kinds), file=file)\n"
+    found = run_case(tmp_path / "project", f"{code}{TEXT}text", f"{TEXT}text")
     assert found.outcomes == ("TESTED",)
+    # Three processes for the code, one that reads the types, and one of the model.
+    assert limits.read_text().splitlines() == [f"{LARGEST_FILE} 0"] * 5
+
+
+def printed(project: Path, value: str) -> str:
+    """Return a value from a usual start of Python."""
+    (project / "main.py").write_text(f"import implementation\nprint({value}, end='')\n")
+    command = [sys.executable, "-B", str(project / "main.py")]
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+
+def test_the_process_without_pyfv_loads_nothing_more(tmp_path: Path) -> None:
+    """If it loaded only one more module, then a missing `import` of it could work."""
+    code = f"import sys\nmodules, path = sorted(sys.modules), [*sys.path]\n{TEXT}"
+    code += "repr(path if text else modules)"
+    tree = tree_of(write_case(tmp_path, code, code))
+    rows = [(Argument("text", WAY, value),) for value in ("", "path")]
+    modules, path = (
+        outcome["returned"]["value"]
+        for outcome in run_without_pyfv(tree, CASE.code, rows, 20).outcomes
+    )
+    assert modules == printed(tmp_path, "implementation.f('')")
+    assert path == repr([*tree.search_path])
+
+
+def test_the_reason_names_the_correct_run(tmp_path: Path) -> None:
+    """The second run already had another outcome, and it was a run with py-fv."""
+    code = f"import sys\n{COUNTER}{NUMBER}return next_one() if 'pyfv' in sys.modules else -1"
+    [finding] = run_case(tmp_path, code, NUMBER + "return 0", Plan(samples=2)).findings
+    assert (finding.outcome, finding.is_unstable) == ("MISMATCH", True)
+    assert "and then it returns" in finding.reason
+
+
+def test_a_class_that_pyfv_does_not_know(tmp_path: Path) -> None:
+    """Only a process with py-fv checks the classes. This is not another result."""
+    start = "from dataclasses import make_dataclass\nResult = make_dataclass('Result', ['x'])\n"
+    model = f"{start}def f(x: int) -> int:\n    return Result(x)"
+    [finding] = run_case(tmp_path, NUMBER + "return x", model).findings
+    assert (finding.outcome, finding.is_unstable) == ("MODEL_ERROR", False)
 
 
 def test_an_import_that_only_ends_with_pyfv(tmp_path: Path) -> None:
     code = "import sys, time\nif 'pyfv' not in sys.modules:\n    time.sleep(20)\n"
     found = run_case(tmp_path, f"{code}{TEXT}text", f"{TEXT}text", Plan(samples=5, seconds=3))
     assert found.outcomes == ("ERROR",)
-    assert found.findings[0].reason.startswith("the code: no import after")
-
-
-def test_a_file_that_hides_a_module_of_pyfv(tmp_path: Path) -> None:
-    """Each process looks for such a file, because py-fv has already loaded its own module."""
-    tree = tree_of(write_case(tmp_path, f"{TEXT}text", f"{TEXT}text"))
-    (tmp_path / "tomllib.py").write_text("")
-    reason = "These files hide an installed module: tomllib.py"
-    [finding] = run_tests(tree, CASE, SMALL).findings
-    assert finding.reason == reason
-    with pytest.raises(TrialError, match=reason):
-        run_trial(Trial("1", tree, CASE.code, (), {}, 20, frozenset()), show=False)
-
-
-def printed(program: str) -> list[str]:
-    command = [sys.executable, "-P", "-B", "-c", f"import sys\n{program}\nprint(*names)"]
-    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.split()
-
-
-@pytest.mark.parametrize("package", ["collections", "email", "importlib", "json", "xml"])
-def test_a_function_sees_the_same_parts_as_without_pyfv(package: str) -> None:
-    clean = printed(f"import {package}\nnames = sys.modules")
-    hide = "import pyfv.trial\nfrom pyfv.config import own_parts, without\n"
-    hide += f"block = without(own_parts(frozenset({clean})))\nblock.__enter__()\n"
-    parts = f"names = [n for n in dir({package}) if type(getattr({package}, n)) is type(sys)]\n"
-    parts += f"names += [n for n in sys.modules if n.startswith('{package}.')]"
-    parts = f"import {package}\n{parts}"
-    assert sorted(printed(hide + parts)) == sorted(printed(parts))
-
-
-def test_pyfv_gets_its_own_modules_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A new `import` for its next check could run a hook of the project."""
-    first, second = xml.etree.ElementTree, xml.etree
-    parts = own_parts(frozenset(sys.modules) - {"xml.etree", "xml.etree.ElementTree"})
-    assert parts == {"xml.etree": second, "xml.etree.ElementTree": first}
-    with pytest.raises(ZeroDivisionError), without(parts):
-        assert not hasattr(xml, "etree")
-        assert not parts.keys() & sys.modules.keys()
-        raise ZeroDivisionError
-    assert (xml.etree, xml.etree.ElementTree) == (second, first)
-    assert sys.modules["xml.etree.ElementTree"] is first
-    made = ModuleType("xml.etree")  # the project loads it in the block, and then it stays
-    monkeypatch.setitem(sys.modules, "xml.etree", second)
-    monkeypatch.setattr(xml, "etree", second)
-    with without(parts):
-        sys.modules["xml.etree"] = made
-        setattr(xml, "etree", made)  # noqa: B010 (mypy knows the type of this module)
-    assert (sys.modules["xml.etree"], vars(xml)["etree"]) == (made, made)
-    with without(parts):
-        assert (sys.modules["xml.etree"], vars(xml)["etree"]) == (made, made)
+    assert found.findings[0].reason.startswith("the code, without py-fv: no answer after")
 
 
 # --- A run that is not complete --------------------------------------------------------------

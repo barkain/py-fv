@@ -279,7 +279,7 @@ def repository_file(tree: Tree, module: str, file: Path) -> Path | None:
     package = installed_copies(checked.root, checked.tracked).get(path)
     if path.is_relative_to(tree.root) and not package:
         inside = path.relative_to(tree.root)
-        ignored = is_installed(path, inside) and inside.as_posix() not in tree.tracked
+        ignored = is_installed(path, inside) and not is_in_git(inside, tree.tracked)
         return None if ignored else path
     if not package and (is_installed(path, path) or is_installed(file, file)):
         return None
@@ -302,17 +302,16 @@ def is_installed(path: Path, folders: Path) -> bool:
     return is_package or any(path.is_relative_to(folder) for folder in STANDARD)
 
 
-def is_library(file: str, tree: Tree | None = None) -> bool:
+def is_library(file: str, tree: Tree) -> bool:
     """Return True for a file from Python, py-fv or an installed package.
 
-    With a tree, a file in git or in a submodule is never a library. A link can give it the path
-    of a package.
+    A file in git or in a submodule is never a library. A link can give it the path of a package.
     """
     if file.startswith(FROZEN) or is_trusted(file):
         return True
     real = Path(file).resolve()
-    is_inside = tree and real.is_relative_to(tree.root)
-    if tree and is_inside and is_in_git(real.relative_to(tree.root), tree.tracked):
+    is_inside = real.is_relative_to(tree.root)
+    if is_inside and is_in_git(real.relative_to(tree.root), tree.tracked):
         return False
     return is_installed(real, Path(file))
 

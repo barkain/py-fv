@@ -8,6 +8,7 @@ a new process (`trial`), and two times for each input. A replay has one input fo
 generated tests (`testing`) have many.
 """
 
+import marshal
 import pickle
 import platform
 import sys
@@ -16,31 +17,34 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+from pyfv import plain
 from pyfv.config import Case
 from pyfv.domain import Question
 from pyfv.git import environment
 from pyfv.inputs import Input, Source, Unused, save
-from pyfv.limits import SECONDS, run_limited
+from pyfv.limits import SECONDS, limits_for, run_limited
 from pyfv.outcome import (
-    Data,
-    OutcomeError,
     check_classes,
     check_outcome,
     is_comparable,
     is_different,
+    is_same,
     shown,
 )
+from pyfv.plain import Data, OutcomeError
 from pyfv.snapshot import Tree
 from pyfv.strict_json import decode, read_as
 from pyfv.trial import Trial
-from pyfv.witness import Argument, WitnessError, arguments_as_data, check_arguments
+from pyfv.witness import Argument, WitnessError, arguments_as_data, as_call, check_arguments
 from pyfv.worker import Identity, command_for
 
 LONGEST_ANSWER = 1_000_000  # bytes
 MODEL, CODE = "the model", "the code"
+WITHOUT = "but without py-fv it"  # for an outcome that depends on the modules of py-fv
 
 
 class Outcome(StrEnum):
@@ -125,6 +129,7 @@ class Runs:
     problem: tuple[Outcome, str] | None = None
 
 
+type Pair = tuple[Data, Data]  # the outcomes of the model and of the code
 type Difference = tuple[str, tuple[str, ...]]  # a file, and a field of the result
 
 
@@ -153,20 +158,13 @@ def replay(
     facts = facts_in(inputs, others, identity)
     prepared = [prepare(given, identity) for given in inputs]
     known: dict[tuple[Argument, ...], Runs] = {}
-    available: Available = {}
     items = []
     for given, ready in zip(inputs, prepared, strict=True):
         if isinstance(ready, Item):
             items.append(ready)
             continue
         if ready not in known:
-            try:
-                available = available or available_modules(tree, case, lambda: seconds)
-                [known[ready]] = run_twice(
-                    tree, case, identity, available, [ready], lambda: seconds
-                )
-            except TrialError as error:
-                known[ready] = Runs(problem=(Outcome.FAILED, str(error)))
+            [known[ready]] = run_twice(tree, case, identity, [ready], lambda: seconds)
         items.append(judge(given, ready, known[ready], identity, facts))
     return items
 
@@ -203,8 +201,6 @@ def prepare(given: Input, identity: Identity) -> tuple[Argument, ...] | Item:
         return Item(given, Outcome.FAILED, f"the arguments are not valid: {error}")
 
 
-# The name of the function -> all modules that its own import loads in a Python without py-fv.
-type Available = dict[str, frozenset[str]]
 # Gets each answer when it arrives: the name of the function, the inputs and the answer.
 type Seen = Callable[[str, Sequence[tuple[Argument, ...]], Answer], None]
 
@@ -213,29 +209,28 @@ def run_twice(
     tree: Tree,
     case: Case,
     identity: Identity,
-    available: Available,
     inputs: Sequence[tuple[Argument, ...]],
     seconds: Callable[[], int],
     seen: Seen | None = None,
 ) -> list[Runs]:
-    """Run the model and the code in new processes, two times each. Return one item for each input.
+    """Run the model and the code in new processes, three times each. Return one item per input.
 
     Only the second process of each function also imports the other functions, in the order of the
     proof. So the first one shows what the function does alone. The second one shows if another
     module changes a value, or if it loads a class again. It has the inputs in the opposite order,
-    so it also shows if an earlier call changes a later one.
+    so it also shows if an earlier call changes a later one. The third one does not load py-fv.
     """
     modules = tuple(reference.partition(":")[0] for reference in case.references)
     try:
-        known = (tree, case, identity, available)
-        first = run_both(*known, inputs, seconds, seen, show=True)
-        second = run_both(*known, inputs[::-1], seconds, seen, first=modules)
+        first = run_both(tree, case, identity, inputs, seconds, seen, show=True)
+        second = run_both(tree, case, identity, inputs[::-1], seconds, seen, first=modules)
+        third = run_plain(tree, case, inputs, seconds, first, seen)
     except TrialError as error:
         return [Runs(problem=(Outcome.FAILED, str(error)))] * len(inputs)
-    return [compare_runs(*pair) for pair in zip(first, second[::-1], strict=True)]
+    return [compare_runs(*runs) for runs in zip(first, second[::-1], third, strict=True)]
 
 
-def compare_runs(first: tuple[Data, Data], second: tuple[Data, Data]) -> Runs:
+def compare_runs(first: Pair, second: Pair, third: Pair) -> Runs:
     both = [*zip((MODEL, CODE), first, second, strict=True)]
     try:
         for _, before, after in both:
@@ -247,6 +242,11 @@ def compare_runs(first: tuple[Data, Data], second: tuple[Data, Data]) -> Runs:
         for name, before, after in both
         if is_different(before, after)
     ]
+    problems += [
+        (Outcome.UNSTABLE, f"{name} {shown(before)}, {WITHOUT} {shown(alone)}")
+        for name, before, alone in zip((MODEL, CODE), first, third, strict=True)
+        if before != alone
+    ]
     return Runs(*first, next(iter(problems), None))
 
 
@@ -254,28 +254,54 @@ def run_both(
     tree: Tree,
     case: Case,
     identity: Identity,
-    available: Available,
     inputs: Sequence[tuple[Argument, ...]],
     seconds: Callable[[], int],
     seen: Seen | None = None,
     *,
     first: tuple[str, ...] = (),
     show: bool = False,
-) -> list[tuple[Data, Data]]:
+) -> list[Pair]:
     """Return what the model and the code did for each input."""
     functions = {MODEL: (case.model, case.code), CODE: (case.code, case.model)}
     outcomes = []
     for name, (function, other) in functions.items():
         place = identity.functions.get(other)
-        loaded = available[MODEL] | available[CODE] if first else available[name]
         try:
             request = (uuid.uuid4().hex, tree, function, tuple(inputs), identity.files, seconds())
-            answer = run_trial(Trial(*request, loaded, first=first, other=place), show=show)
+            answer = run_trial(Trial(*request, first=first, other=place), show=show)
         except TrialError as error:
             raise type(error)(f"{name}: {error}") from error
         outcomes.append(answer.outcomes)
         if seen is not None:
             seen(name, inputs, answer)
+    return [*zip(*outcomes, strict=True)]
+
+
+def run_plain(
+    tree: Tree,
+    case: Case,
+    inputs: Sequence[tuple[Argument, ...]],
+    seconds: Callable[[], int],
+    checked: Sequence[Pair],
+    seen: Seen | None = None,
+) -> list[Pair]:
+    """Return what both functions do in a process without py-fv, as in production.
+
+    py-fv loads many modules of Python, and a function can depend on them. For example, it can work
+    without an `import` that it needs. No list of modules can show this, so the function runs.
+    `checked` has the outcomes of the first processes. An equal outcome is the same object.
+    """
+    outcomes = []
+    for side, (name, reference) in enumerate(((MODEL, case.model), (CODE, case.code))):
+        try:
+            answer = run_without_pyfv(tree, reference, inputs, seconds())
+        except TrialError as error:
+            raise TrialError(f"{name}, without py-fv: {error}") from error
+        same = [pair[side] for pair in checked]
+        found = [a if is_same(a, b) else b for a, b in zip(same, answer.outcomes, strict=True)]
+        outcomes.append(found)
+        if seen is not None:
+            seen(name, inputs, replace(answer, outcomes=found, is_plain=True))
     return [*zip(*outcomes, strict=True)]
 
 
@@ -372,64 +398,71 @@ def save_differences(
 class Answer:
     outcomes: list[Data]  # in the order of the inputs
     used: dict[str, str]  # each function of the project that started, and a text for a person
+    is_plain: bool = False  # from a process without py-fv
 
 
 def run_trial(trial: Trial, *, show: bool) -> Answer:
     """Run one function in a new process, and stop everything that it started."""
-    content = ask(trial, show=show, longest=LONGEST_ANSWER * max(1, len(trial.inputs)))
+    number = len(trial.inputs)
+    return answer_in(ask(trial, show=show, longest=longest_for(number)), number)
+
+
+def run_without_pyfv(
+    tree: Tree, reference: str, inputs: Sequence[tuple[Argument, ...]], seconds: int
+) -> Answer:
+    number, (module, _, name) = uuid.uuid4().hex, reference.partition(":")
+    calls = [as_call(arguments) for arguments in inputs]
+    request = (number, [*tree.search_path], limits_for(seconds), module, name, calls)
+
+    def command(*files: str) -> list[str]:
+        return [sys.executable, *tree.options, "-P", "-B", plain.__file__, *files]
+
+    longest = longest_for(len(inputs))
+    content = marshal.dumps(request)
+    found = answer_of(command, content, number, tree.folder, seconds, longest, show=False)
+    return answer_in(found, len(inputs))
+
+
+def longest_for(number: int) -> int:
+    return LONGEST_ANSWER * max(1, number)
+
+
+def answer_in(content: dict[str, Any], number: int) -> Answer:
     try:
-        return read_trial(content, len(trial.inputs))
+        return read_trial(content, number)
     except ValueError as error:
         raise TrialError(f"its answer is not valid: {error}") from error
 
 
-CLEAN = """
-import sys
-sys.argv[:] = ["pyfv"]
-sys.path[:] = {path!r}
-__import__({module!r})
-with open({answer!r}, "w", encoding="utf-8", errors="replace") as file:
-    file.write("\\n".join(sys.modules))
-__import__("os")._exit(0)
-"""
-
-
-def available_modules(tree: Tree, case: Case, seconds: Callable[[], int]) -> Available:
-    """Import each function alone, in a Python without py-fv, and return all loaded modules.
-
-    Only these modules are there in production, if no other part of the program loads more.
-    """
-    found = {}
-    for name, reference in ((MODEL, case.model), (CODE, case.code)):
-        with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
-            answer, module = Path(directory, "answer"), reference.partition(":")[0]
-            code = CLEAN.format(path=[*tree.search_path], module=module, answer=str(answer))
-            command = [sys.executable, *tree.options, "-P", "-B", "-c", code]
-            left = seconds()
-            status, text = run_limited(command, tree.folder, environment(), left, show=False)
-            if status is None:
-                raise TimeOver(f"{name}: no import after {left} seconds")
-            if status != 0 or not answer.exists():
-                reason = text.splitlines()[-1] if text else f"the exit code is {status}"
-                raise TrialError(f"{name}: Cannot import {module} without py-fv: {reason}")
-            found[name] = frozenset(answer.read_text("utf-8").splitlines())
-    return found
-
-
 def ask(asked: Trial | Question, *, show: bool, longest: int = LONGEST_ANSWER) -> Any:
+    tree, command = asked.tree, partial(command_for, asked.tree, "trial")
+    content = pickle.dumps(asked)
+    return answer_of(command, content, asked.number, tree.folder, asked.seconds, longest, show=show)
+
+
+def answer_of(
+    command: Callable[[str, str], list[str]],
+    content: bytes,
+    number: str,
+    folder: Path,
+    seconds: int,
+    longest: int,
+    *,
+    show: bool,
+) -> dict[str, Any]:
+    """Start a process that reads a file with a request, and writes another one with its answer."""
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         request, answer = Path(directory, "ask"), Path(directory, "answer")
-        request.write_bytes(pickle.dumps(asked))
-        command = command_for(asked.tree, "trial", str(request), str(answer))
-        folder, seconds = asked.tree.folder, asked.seconds
-        status, text = run_limited(command, folder, environment(), seconds, show=show)
+        request.write_bytes(content)
+        started = command(str(request), str(answer))
+        status, text = run_limited(started, folder, environment(), seconds, show=show)
         if status is None:
             raise TimeOver(f"no answer after {seconds} seconds")
         if status != 0 or not answer.exists():
             lines = text.splitlines()
             reason = f": {lines[-1]}" if lines else ""
             raise TrialError(f"its process stops with the exit code {status}{reason}")
-        return read_answer(answer, asked.number, longest)
+        return read_answer(answer, number, longest)
 
 
 def read_answer(file: Path, number: str, longest: int = LONGEST_ANSWER) -> dict[str, Any]:

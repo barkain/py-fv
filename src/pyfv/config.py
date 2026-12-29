@@ -5,11 +5,8 @@ import re
 import sys
 import tomllib
 import traceback
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 from pyfv.gate import METHODS
@@ -154,54 +151,16 @@ def hidden_modules(project: Path) -> list[str]:
     return sorted(file for file in files if (project / file).exists())
 
 
-def own_parts(available: frozenset[str]) -> dict[str, ModuleType]:
-    """Return the parts of Python that only py-fv loaded.
-
-    `available` has all modules that the program loads in a Python without py-fv.
-    """
-    packages = {n for n in sys.stdlib_module_names if hasattr(sys.modules.get(n), "__path__")}
-    names = {name for name in sys.modules if name.partition(".")[0] in packages}
-    return {name: sys.modules[name] for name in sorted(names - available)}
-
-
-@contextmanager
-def without(parts: dict[str, ModuleType]) -> Iterator[None]:
-    """Hide these modules in this block. The program must import them itself.
-
-    `import urllib` alone does not give `urllib.parse`. But if py-fv loaded this part, a program
-    without the correct `import` would work here, and not in production. Outside of the block,
-    py-fv needs its modules, because a new `import` could run a hook of the project.
-    """
-    for name, module in parts.items():  # each package comes before its parts
-        if sys.modules.get(name) is module:
-            del sys.modules[name]
-        package, _, part = name.rpartition(".")
-        if (parent := sys.modules.get(package)) and vars(parent).get(part) is module:
-            delattr(parent, part)
-    try:
-        yield
-    finally:
-        for name, module in parts.items():
-            sys.modules.setdefault(name, module)
-            package, _, part = name.rpartition(".")
-            if parent := sys.modules.get(package):
-                vars(parent).setdefault(part, module)
-
-
 def import_program(project: Path, cases: dict[str, Case], systems: dict[str, System]) -> None:
     """Import all modules before any check, because one module can change another one."""
     references = [reference for case in cases.values() for reference in case.references]
     references += [reference for item in systems.values() for reference in item.operators.values()]
-    check_names(project)
     import_modules(project, [reference.partition(":")[0] for reference in references])
 
 
-def check_names(project: Path) -> None:
+def import_modules(project: Path, modules: list[str]) -> None:
     if hidden := hidden_modules(project):
         raise ProgramError(f"These files hide an installed module: {', '.join(hidden)}")
-
-
-def import_modules(project: Path, modules: list[str]) -> None:
     for module in modules:
         try:
             importlib.import_module(module)

@@ -16,17 +16,17 @@ from pyfv.domain import Domain, Question
 from pyfv.generator import GeneratorError, Plan, Row, Sample, generate, smaller, weight
 from pyfv.inputs import Input
 from pyfv.limits import SECONDS
-from pyfv.outcome import RAISED, RETURNED, Data, is_comparable, is_different, shown
+from pyfv.outcome import is_comparable, is_different, shown
+from pyfv.plain import RAISED, RETURNED, Data
 from pyfv.replay import (
     CODE,
     MODEL,
+    WITHOUT,
     Answer,
-    Available,
     Outcome,
     TimeOver,
     TrialError,
     ask,
-    available_modules,
     run_both,
     run_twice,
 )
@@ -107,30 +107,32 @@ class Subject:
     case: Case
     domain: Domain
     saved: dict[Row, list[Input]]
-    available: Available
     # For the model and for the code: the different outcomes of each input, and all functions of the
     # project that ran.
     outcomes: dict[str, dict[Row, list[Data]]] = field(
         default_factory=lambda: {MODEL: {}, CODE: {}}
     )
     used: dict[str, dict[str, str]] = field(default_factory=lambda: {MODEL: {}, CODE: {}})
+    # The functions and inputs for which only a process without py-fv had another outcome.
+    plain: set[tuple[str, Row]] = field(default_factory=set)
     failures: list[Finding] = field(default_factory=list)  # runs without an answer
 
     @property
-    def place(self) -> tuple[Tree, Case, Identity, Available]:
-        identity = Identity(files=self.domain.files, functions=self.domain.functions)
-        return self.tree, self.case, identity, self.available
+    def identity(self) -> Identity:
+        return Identity(files=self.domain.files, functions=self.domain.functions)
 
     def add(self, name: str, rows: Sequence[Row], answer: Answer) -> None:
         self.used[name] |= answer.used
         for row, outcome in zip(rows, answer.outcomes, strict=True):
             known = self.outcomes[name].setdefault(row, [])
             if outcome not in known:
+                if answer.is_plain and len(known) == 1:
+                    self.plain.add((name, row))
                 known.append(outcome)
 
     def run_twice(self, rows: Sequence[Row], seconds: Callable[[], int]) -> bool:
         """Return True if all answers arrived."""
-        runs = run_twice(*self.place, rows, seconds, self.add)
+        runs = run_twice(self.tree, self.case, self.identity, rows, seconds, self.add)
         problems = (ran.problem for ran in runs if ran.problem)
         reason = next((text for outcome, text in problems if outcome is Outcome.FAILED), None)
         if reason is not None:
@@ -138,7 +140,7 @@ class Subject:
         return reason is None
 
     def run_once(self, rows: Sequence[Row], seconds: Callable[[], int]) -> None:
-        run_both(*self.place, rows, seconds, self.add)
+        run_both(self.tree, self.case, self.identity, rows, seconds, self.add)
 
     def fail(self, reason: str, rows: Sequence[Row] = ()) -> None:
         self.failures.append(Finding(ERROR, reason, rows[0] if len(rows) == 1 else None))
@@ -168,7 +170,8 @@ class Subject:
         found = []
         for name, outcomes in ((MODEL, models), (CODE, codes)):
             if len(outcomes) > 1:  # at least one of them is not the correct one
-                reason = f"{name} {shown(outcomes[0])}, and then it {shown(outcomes[1])}"
+                then = WITHOUT if (name, row) in self.plain else "and then it"
+                reason = f"{name} {shown(outcomes[0])}, {then} {shown(outcomes[1])}"
                 found.append(Finding(MISMATCH, reason, row, model, code, is_unstable=True))
         for outcome in models:
             if problem := self.problem_with_model(row, outcome):
@@ -211,11 +214,10 @@ def run_tests(
         domain = with_files(read_domain(tree, case, left()), files or {})
         sample = generate(domain.parameters, plan)
         known = regressions_in(saved, specification, domain.parameters)
-        available = available_modules(tree, case, left)
     except (RunError, TrialError, GeneratorError) as error:
         return GeneratedRun(plan, (Finding(ERROR, str(error)),))
 
-    subject = Subject(tree, case, domain, known, available)
+    subject = Subject(tree, case, domain, known)
     subject.run_twice([*dict.fromkeys([*known, *sample.rows])], left)
     if is_over(left):  # the last process can have a little more time than the case
         subject.fail(f"the time of {plan.seconds} seconds is over")

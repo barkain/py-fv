@@ -66,6 +66,8 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
     start = (tuple([str(project), *search_path]), Path.cwd(), tuple(options_of_python))
     tree = Tree(project, project, frozenset(), *start)
     has_base = options.base is not None
+    if any(TEST in case.require for case in cases.values()):
+        tree = with_files_in_git(tree)
     try:
         tree = in_repository(tree) if has_base else tree
         used = systems if options.tla else {}
@@ -222,7 +224,7 @@ def test_one_case(subject: Subject, case: Case, tree: Tree, identity: Identity) 
         reason = "the generated tests need Linux or macOS"
         return [Issue("tool_error", f"Cannot test {name}: {reason}", (subject,))]
     try:
-        tested = run_tests(with_files_in_git(tree), case, case.testing, files=identity.files)
+        tested = run_tests(tree, case, case.testing, files=identity.files)
         subject.tested = tested
     except OSError as error:
         return [Issue("tool_error", f"Cannot test {name}: {error}", (subject,))]
@@ -233,9 +235,9 @@ def test_one_case(subject: Subject, case: Case, tree: Tree, identity: Identity) 
 
 
 def with_files_in_git(tree: Tree) -> Tree:
-    """Let the test find a file of the project that has the path of an installed package."""
+    """Let a test find a file of the project that has the path of an installed package."""
     with suppress(GitError, OSError):  # a test does not need a repository
-        return tree if tree.tracked else in_repository(tree)
+        return in_repository(tree)
     return tree
 
 

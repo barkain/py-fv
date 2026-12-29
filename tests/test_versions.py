@@ -225,6 +225,20 @@ def test_a_changed_submodule(with_submodule: Repository) -> None:
     assert "vendor/prices.py" in repository.changed()
 
 
+def test_a_submodule_with_the_name_of_a_folder_for_packages(make: Make) -> None:
+    prices = make({"prices.py": extra(1)}, name="prices")
+    prices.commit()
+    start = "import sys\nsys.path.append('site-packages')\n"
+    repository = make({"policy.py": start + uses("prices")})
+    repository.git("submodule", "add", "-q", str(prices.root), "site-packages")
+    repository.commit()
+    repository.unchanged()
+    (repository.root / "site-packages/prices.py").write_text(extra(2))
+    repository.git("commit", "-qam", "new price", cwd=repository.root / "site-packages")
+    repository.add({"impl.py": charge(2)})
+    assert "site-packages/prices.py" in repository.changed()
+
+
 def test_a_removed_submodule(with_submodule: Repository) -> None:
     """The old files are not available, so nobody knows the old meaning of the model."""
     repository = with_submodule

@@ -249,7 +249,7 @@ def answer_for(
     translations, identities = {}, {}
     for name, case in cases.items():
         if PROVE not in case.require:
-            identities[name] = asdict(identity_for_tests(case))
+            identities[name] = asdict(identity_for_tests(tree, case))
             continue
         translation, modules = translate_case(tree, case)
         translations[name] = asdict(translation)
@@ -304,11 +304,11 @@ def identity_of(case: Case, translation: Translation, modules: set[str]) -> Iden
         return Identity(problem=f"py-fv cannot read {case.model}: {reason_for(error)}")
 
 
-def identity_for_tests(case: Case) -> Identity:
+def identity_for_tests(tree: Tree, case: Case) -> Identity:
     """Hash all files that the import of the model loads. py-fv does not read their meaning."""
     try:
-        modules = [name for name in imported_with(case.model) if not is_from_library(name)]
-        files = {name: digest_of(name) for name in modules}
+        modules = imported_with(tree, case.model)
+        files = {name: digest_of(name) for name in modules if not is_from_library(tree, name)}
         texts = {name: (digest, package_of(Module(name))) for name, (_, digest) in files.items()}
         return Identity(hash_of([[case.model], texts]), files=files)
     except Exception as error:
@@ -406,7 +406,7 @@ def description_of(
     except Untranslatable as error:  # the guard stopped a function of the project
         problem = str(error)
     if is_only_tested and problem is None:
-        modules = set().union(*map(imported_with, references))
+        modules = set().union(*(imported_with(tree, reference) for reference in references))
         used_outside = uses_outside(tree, modules)
     if code and not is_only_tested:  # its problem is a part of the verdict
         with suppress(Untranslatable), one_proof() as proof:
