@@ -404,6 +404,22 @@ def test_code_that_py_fv_cannot_translate(tmp_path: Path) -> None:
     assert outcomes(report_of(project, "--only", "f", "--replay", "saved")) == ["equal"]
 
 
+def test_code_with_a_missing_import(tmp_path: Path) -> None:
+    """py-fv itself loads `urllib.parse`. In production, the code must do this itself."""
+    code = "import urllib\n\n\ndef f(x: int) -> int:\n    return x if urllib.parse else 0\n"
+    item = run_code(tmp_path / "project", code)
+    assert (item.outcome, item.code) == ("different", raised(AttributeError()))
+    item = run_code(tmp_path / "next", code.replace("import urllib", "import urllib.parse"))
+    assert item.outcome == "equal"
+
+
+def test_a_module_that_needs_pyfv(tmp_path: Path) -> None:
+    code = "import sys\n\nif 'pyfv' not in sys.modules:\n    raise ImportError('alone')\n\n\n"
+    item = run_code(tmp_path / "project", code + CODE.format("x"))
+    reason = "the code: Cannot import implementation without py-fv: ImportError: alone"
+    assert (item.outcome, item.reason) == ("failed", reason)
+
+
 def test_an_import_hook(tmp_path: Path) -> None:
     """Each environment of `uv` and `virtualenv` has one. py-fv must not stop because of it."""
     code = (
@@ -477,6 +493,8 @@ def test_a_process_that_stops_after_its_answer(
         module, "command_for", lambda _tree, _name, *files: [sys.executable, "-c", program, *files]
     )
     monkeypatch.setenv("PYTHONPATH", str(Path(module.__file__).parents[1]))
+    nothing = {module.MODEL: frozenset[str](), module.CODE: frozenset[str]()}
+    monkeypatch.setattr(module, "available_modules", lambda *_: nothing)
     tree = Tree(Path(), Path(), frozenset(), (), Path())
     given = Input("file", "f", HASH, None, CASE, (X_IS_1,))
     [item] = replay(tree, Case("a:f", "b:f"), Identity(HASH, None, (X,)), [given])

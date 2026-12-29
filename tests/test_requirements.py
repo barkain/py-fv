@@ -15,7 +15,7 @@ from projects import CASE, Json, edit, git, pyfv, report_of, validate, write_cas
 
 from pyfv import worker
 from pyfv.config import Case, ProgramError, read_cases
-from pyfv.dependencies import IMPURE, PURE, names_outside
+from pyfv.dependencies import IMPURE, IMPURE_PARTS, PURE, names_outside
 from pyfv.gate import Action, Evidence, Facts, Obligation, decide
 from pyfv.generator import Plan
 from pyfv.reports import proofs_in
@@ -324,6 +324,20 @@ def test_each_import_of_the_model_counts(tmp_path: Path, start: str, helper: str
     assert compared(project) == (3, "MODEL CHANGED", [changed])
 
 
+@pytest.mark.parametrize("listed", ['["vat"]', '("vat",)'])
+def test_a_star_import_loads_each_part(tmp_path: Path, listed: str) -> None:
+    """No text contains `import vat`, but Python loads this file."""
+    project = make(tmp_path, NUMBER + "return x", f"from load import FEE\n{NUMBER}return x * FEE")
+    (project / "rates").mkdir()
+    (project / "rates/__init__.py").write_text(f"__all__ = {listed}\n")
+    (project / "rates/vat.py").write_text("FEE = 1\n")
+    (project / "load.py").write_text("from rates import *\nFEE = vat.FEE\n")
+    commit(project)
+    assert compared(project) == (0, "MODEL UNCHANGED", [])
+    edit(project / "rates/vat.py", "1", "0 + 1")
+    assert compared(project) == (3, "MODEL CHANGED", ["rates/vat.py"])
+
+
 def test_the_package_of_a_type_counts(tmp_path: Path) -> None:
     """Python runs `__init__.py` before the module, so it can change the meaning of the model."""
     model = "from shop.types import Score\n\ndef f(x: Score) -> int:\n    return x"
@@ -348,13 +362,12 @@ START = {
     "from urllib.parse import quote\npattern = re.compile('a')\n",
     "types": "from __future__ import annotations\nfrom typing import TYPE_CHECKING\n"
     "if TYPE_CHECKING:\n    from collections.abc import Iterable\n",
-    "a function with the name of another one": "def open(x):\n    return x\nfee = open(3)\n",
-    "a field with the name of a function": "class Form:\n    input = 1\n"
-    "    def compile(self):\n        return self.input\n",
+    "a name inside a class or a function": "class Form:\n    input = 1\n"
+    "    def compile(self, open):\n        return self.input + open\n",
     "a folder without a file": "import tools.fees as own\nfrom tools import fees\n"
     "from tools.fees import FEE\n",
-    "a package": "import pack.sub\nfrom pack import thing\nfrom pack.sub import other\n",
-    "a file with the name of a Python module": "import colorsys\nfrom colorsys import OWN\n",
+    "a package": "import pack.sub\nfrom pack import thing\nfrom pack.sub import other\n"
+    "def g():\n    from pack import later\n",
 }
 
 
@@ -363,16 +376,16 @@ def with_files(tmp_path: Path, start: str) -> Path:
     texts = {
         "tools/fees.py": "FEE = 1\n",
         "tools/late.py": "",
-        "pack/__init__.py": "thing = 1\n",
+        "pack/__init__.py": "thing, later = 1, None\n",
         "pack/sub.py": "from . import thing\nfrom .more import *\n",
         "pack/more.py": "other = 1\n",
+        "pack/later.py": "FEE = 1\n",
         "late.py": "FEE = 1\n",
         "reads.py": "import os\n",
         "star.py": "from os.path import *\n",
+        "names.py": "from typing import *\n",
         "broken.py": "FEE = = 1\n",
     }
-    if "OWN" in start:
-        texts["colorsys.py"] = "OWN = 1\n"
     for name, content in texts.items():
         (project / name).parent.mkdir(exist_ok=True)
         (project / name).write_text(content)
@@ -390,16 +403,24 @@ OUTSIDE_USES = {  # the start of the model, and what the message names
     "from pathlib import Path": "`pathlib` in reference.py",
     "import sys": "`sys` in reference.py",  # it has no file
     "from star import join": "`os.path` in star.py",
+    "from warnings import formatwarning": "`warnings` in reference.py",  # it shows a line of a file
+    "from zoneinfo import ZoneInfo": "`zoneinfo` in reference.py",
     "import urllib.request": "`urllib.request` in reference.py",
     "import pytest": "`pytest` in reference.py",  # an installed package
     "import reads": "`os` in reads.py",
     "def g():\n    return open('fee')": "`open` in reference.py",
     "g = [lambda use=open: use]": "`open` in reference.py",
+    "from functools import partial\nopen = partial(open)": "`open` in reference.py",
+    "from typing import get_type_hints as g": "`get_type_hints` in reference.py",
+    "import typing\ng = typing.ForwardRef": "`ForwardRef` in reference.py",
     "class A:\n    fee = eval('1')": "`eval` in reference.py",
     "fee = __loader__": "`__loader__` in reference.py",
     "late = __import__('late')": "`__import__` in reference.py",
     "def g():\n    from late import FEE": "`late` in reference.py",
     "import tools\n\ndef g():\n    from tools import late": "`tools.late` in reference.py",
+    # The package already has another value with this name, but this `import` loads the file.
+    "import pack\n\ndef g():\n    import pack.later": "`pack.later` in reference.py",
+    "import names": "`typing.*` in names.py",
     "try:\n    import broken\nexcept SyntaxError:\n    pass": "`broken` in reference.py",
 }
 
@@ -411,10 +432,27 @@ def test_a_model_that_uses_something_else(tmp_path: Path, start: str, name: str)
     assert compared(project) == (3, "MODEL NOT COMPARED", [OUTSIDE, name])
 
 
+@pytest.mark.parametrize("versions", [(False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("start", ["import difflib", "from collections import Counter"])
+def test_a_file_with_the_name_of_a_python_module(
+    tmp_path: Path, start: str, versions: tuple[bool, bool]
+) -> None:
+    """`difflib` imports `heapq` at its start, and `Counter` imports it only in a call."""
+    project = make(tmp_path, NUMBER + "return x", f"{start}\n\n{NUMBER}return x")
+    for has_file in versions:
+        (project / "heapq.py").unlink(missing_ok=True)
+        if has_file:
+            (project / "heapq.py").write_text("def nlargest(n, values):\n    return values[:n]\n")
+        if not (project / ".git").exists():
+            commit(project)
+    details = [OUTSIDE, "heapq.py takes the place of a Python module"]
+    assert compared(project) == (3, "MODEL NOT COMPARED", details)
+
+
 def test_the_document_names_each_module() -> None:
     text = (Path(__file__).parents[1] / "docs/TESTS.md").read_text()
     section = text.partition("### Python modules for a model")[2].partition("\n## ")[0]
-    assert {*re.findall(r"`(\w[\w.]*)`", section)} == PURE | IMPURE
+    assert {*re.findall(r"`(\w[\w.]*)`", section)} == PURE | IMPURE | IMPURE_PARTS
 
 
 def test_a_module_that_is_not_a_text(tmp_path: Path) -> None:
@@ -443,6 +481,19 @@ def test_a_proof_can_use_other_modules(tmp_path: Path) -> None:
     project = make(tmp_path, NUMBER + "return x", f"import os\n\n{NUMBER}return x", BOTH)
     commit(project)
     assert compared(project) == (0, "MODEL UNCHANGED", [])
+
+
+def test_a_model_that_needs_no_other_part_any_more(tmp_path: Path) -> None:
+    """The correct way: the data is now in a Python file, and git shows each change of it."""
+    start = "from pathlib import Path\n\nFEE = int(Path(__file__).with_name('fee').read_text())\n"
+    project = make(tmp_path, NUMBER + "return x + 1", f"{start}{NUMBER}return x + FEE")
+    (project / "fee").write_text("1")
+    commit(project)
+    (project / "reference.py").write_text(f"from data import FEE\n\n{NUMBER}return x + FEE")
+    (project / "data.py").write_text("FEE = 1\n")
+    number, summary, details = compared(project)
+    assert (number, summary) == (3, "MODEL CHANGED")
+    assert details[-2:] == ["data.py", "reference.py"]  # the first one is the file of `pathlib`
 
 
 def test_the_comparison_never_runs_a_model(tmp_path: Path) -> None:
@@ -516,15 +567,22 @@ def test_a_case_that_did_not_run(text: Path) -> None:
     assert (second["summary"], report["exit_code"]) == ("MODEL UNCHANGED", 3)
 
 
+@pytest.mark.parametrize("is_submodule", [False, True])
 @pytest.mark.parametrize("place", ["vendor/site-packages", "lib"])
-def test_a_shared_file_with_the_path_of_a_package(tmp_path: Path, place: str) -> None:
+def test_a_shared_file_with_the_path_of_a_package(
+    tmp_path: Path, place: str, is_submodule: bool
+) -> None:
     """The link has the path of an installed package, but the file is in git."""
     start = "import sys\nfrom pathlib import Path\n"
     start += f'sys.path.insert(0, str(Path(__file__).parent / "{place}"))\nimport helper\n\n'
     project = make(tmp_path, *[start + NUMBER + "return helper.inc(x)"] * 2)
-    (project / "helper.py").write_text("def inc(x: int) -> int:\n    return x + 1\n")
+    shared = project / "shared"
+    shared.mkdir()
+    (shared / "helper.py").write_text("def inc(x: int) -> int:\n    return x + 1\n")
+    if is_submodule:  # git then lists only the folder
+        commit(shared)
     (project / place).mkdir(parents=True)
-    (project / place / "helper.py").symlink_to(project / "helper.py")
+    (project / place / "helper.py").symlink_to(shared / "helper.py")
     commit(project)
     report = report_of(project)
     assert report["exit_code"] == 2

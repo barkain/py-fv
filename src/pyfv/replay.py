@@ -10,6 +10,7 @@ generated tests (`testing`) have many.
 
 import pickle
 import platform
+import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Sequence
@@ -152,13 +153,20 @@ def replay(
     facts = facts_in(inputs, others, identity)
     prepared = [prepare(given, identity) for given in inputs]
     known: dict[tuple[Argument, ...], Runs] = {}
+    available: Available = {}
     items = []
     for given, ready in zip(inputs, prepared, strict=True):
         if isinstance(ready, Item):
             items.append(ready)
             continue
         if ready not in known:
-            [known[ready]] = run_twice(tree, case, identity, [ready], lambda: seconds)
+            try:
+                available = available or available_modules(tree, case, lambda: seconds)
+                [known[ready]] = run_twice(
+                    tree, case, identity, available, [ready], lambda: seconds
+                )
+            except TrialError as error:
+                known[ready] = Runs(problem=(Outcome.FAILED, str(error)))
         items.append(judge(given, ready, known[ready], identity, facts))
     return items
 
@@ -195,6 +203,8 @@ def prepare(given: Input, identity: Identity) -> tuple[Argument, ...] | Item:
         return Item(given, Outcome.FAILED, f"the arguments are not valid: {error}")
 
 
+# The name of the function -> all modules that its own import loads in a Python without py-fv.
+type Available = dict[str, frozenset[str]]
 # Gets each answer when it arrives: the name of the function, the inputs and the answer.
 type Seen = Callable[[str, Sequence[tuple[Argument, ...]], Answer], None]
 
@@ -203,6 +213,7 @@ def run_twice(
     tree: Tree,
     case: Case,
     identity: Identity,
+    available: Available,
     inputs: Sequence[tuple[Argument, ...]],
     seconds: Callable[[], int],
     seen: Seen | None = None,
@@ -216,8 +227,9 @@ def run_twice(
     """
     modules = tuple(reference.partition(":")[0] for reference in case.references)
     try:
-        first = run_both(tree, case, identity, inputs, seconds, seen, show=True)
-        second = run_both(tree, case, identity, inputs[::-1], seconds, seen, first=modules)
+        known = (tree, case, identity, available)
+        first = run_both(*known, inputs, seconds, seen, show=True)
+        second = run_both(*known, inputs[::-1], seconds, seen, first=modules)
     except TrialError as error:
         return [Runs(problem=(Outcome.FAILED, str(error)))] * len(inputs)
     return [compare_runs(*pair) for pair in zip(first, second[::-1], strict=True)]
@@ -242,6 +254,7 @@ def run_both(
     tree: Tree,
     case: Case,
     identity: Identity,
+    available: Available,
     inputs: Sequence[tuple[Argument, ...]],
     seconds: Callable[[], int],
     seen: Seen | None = None,
@@ -254,9 +267,10 @@ def run_both(
     outcomes = []
     for name, (function, other) in functions.items():
         place = identity.functions.get(other)
+        loaded = available[MODEL] | available[CODE] if first else available[name]
         try:
             request = (uuid.uuid4().hex, tree, function, tuple(inputs), identity.files, seconds())
-            answer = run_trial(Trial(*request, first=first, other=place), show=show)
+            answer = run_trial(Trial(*request, loaded, first=first, other=place), show=show)
         except TrialError as error:
             raise type(error)(f"{name}: {error}") from error
         outcomes.append(answer.outcomes)
@@ -367,6 +381,39 @@ def run_trial(trial: Trial, *, show: bool) -> Answer:
         return read_trial(content, len(trial.inputs))
     except ValueError as error:
         raise TrialError(f"its answer is not valid: {error}") from error
+
+
+CLEAN = """
+import sys
+sys.argv[:] = ["pyfv"]
+sys.path[:] = {path!r}
+__import__({module!r})
+with open({answer!r}, "w", encoding="utf-8", errors="replace") as file:
+    file.write("\\n".join(sys.modules))
+__import__("os")._exit(0)
+"""
+
+
+def available_modules(tree: Tree, case: Case, seconds: Callable[[], int]) -> Available:
+    """Import each function alone, in a Python without py-fv, and return all loaded modules.
+
+    Only these modules are there in production, if no other part of the program loads more.
+    """
+    found = {}
+    for name, reference in ((MODEL, case.model), (CODE, case.code)):
+        with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
+            answer, module = Path(directory, "answer"), reference.partition(":")[0]
+            code = CLEAN.format(path=[*tree.search_path], module=module, answer=str(answer))
+            command = [sys.executable, *tree.options, "-P", "-B", "-c", code]
+            left = seconds()
+            status, text = run_limited(command, tree.folder, environment(), left, show=False)
+            if status is None:
+                raise TimeOver(f"{name}: no import after {left} seconds")
+            if status != 0 or not answer.exists():
+                reason = text.splitlines()[-1] if text else f"the exit code is {status}"
+                raise TrialError(f"{name}: Cannot import {module} without py-fv: {reason}")
+            found[name] = frozenset(answer.read_text("utf-8").splitlines())
+    return found
 
 
 def ask(asked: Trial | Question, *, show: bool, longest: int = LONGEST_ANSWER) -> Any:

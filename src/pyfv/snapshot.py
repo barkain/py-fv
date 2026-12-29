@@ -305,13 +305,14 @@ def is_installed(path: Path, folders: Path) -> bool:
 def is_library(file: str, tree: Tree | None = None) -> bool:
     """Return True for a file from Python, py-fv or an installed package.
 
-    With a tree, a file in git is never a library. A link can give it the path of a package.
+    With a tree, a file in git or in a submodule is never a library. A link can give it the path
+    of a package.
     """
     if file.startswith(FROZEN) or is_trusted(file):
         return True
     real = Path(file).resolve()
     is_inside = tree and real.is_relative_to(tree.root)
-    if tree and is_inside and real.relative_to(tree.root).as_posix() in tree.tracked:
+    if tree and is_inside and is_in_git(real.relative_to(tree.root), tree.tracked):
         return False
     return is_installed(real, Path(file))
 

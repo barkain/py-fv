@@ -64,13 +64,14 @@ The table `testing` can change the plan:
 
 1. A process reads the types and the hashes of the files. It does not translate anything.
 2. py-fv generates the inputs.
-3. The model and the code run in different processes with the same inputs.
-4. Both run again in new processes, with the inputs in the opposite order. So py-fv often notices a function that depends on an earlier call.
-5. py-fv compares the results with their exact types. `True` and `1` are different.
-6. After a difference, py-fv looks for a simpler input with the same kind of failure, for at most 10 seconds. Then it runs this input again alone, two times in new processes. If the results are not exactly the same again, the function is not stable. Then py-fv keeps the original input.
-7. py-fv keeps each answer of each process, also from this search. All answers for one input must be equal. If the model raises an error for a simpler input, the result is `MISMATCH` and `MODEL_ERROR`. If a process stops itself, the result is `MISMATCH` and `ERROR`. Only a process that py-fv stops after the 10 seconds has no meaning.
+3. Python imports the model and the code, each one in its own process, and without py-fv. So py-fv knows which modules each of them really loads. For example, `import urllib` alone does not load `urllib.parse`. A function without the correct `import` then also fails in the test.
+4. The model and the code run in different processes with the same inputs.
+5. Both run again in new processes, with the inputs in the opposite order. So py-fv often notices a function that depends on an earlier call.
+6. py-fv compares the results with their exact types. `True` and `1` are different.
+7. After a difference, py-fv looks for a simpler input with the same kind of failure, for at most 10 seconds. Then it runs this input again alone, two times in new processes. If the results are not exactly the same again, the function is not stable. Then py-fv keeps the original input.
+8. py-fv keeps each answer of each process, also from this search. All answers for one input must be equal. If the model raises an error for a simpler input, the result is `MISMATCH` and `MODEL_ERROR`. If a process stops itself, the result is `MISMATCH` and `ERROR`. Only a process that py-fv stops after the 10 seconds has no meaning.
 
-A case without a difference needs five processes. For the billing example with 1000 inputs, this takes about 1.2 seconds.
+A case without a difference needs seven processes. For the billing example with 1000 inputs, this takes about 1.5 seconds.
 
 ## The results
 
@@ -92,7 +93,7 @@ The option [`--base`](CI.md#what-py-fv-compares) compares the registration and t
 
 - **The registration.** Each change of `require` or of the plan needs an approval. The message also says what the new version does not require any more.
 - **The model.** A proof reads the text of the model, but a test cannot know which part of a file is important. So py-fv compares each file of the repository that the import of the model loads. This includes the `__init__.py` of each package.
-- **Everything else.** An equal text has an equal meaning only if the model uses nothing outside these files. So the model can use other modules of your project and [a list of Python modules](#python-modules-for-a-model). If it uses anything else, the message is always `MODEL NOT COMPARED`, and it names this part. For example, this happens for `pathlib`, `os`, `open`, an installed package, or an `import` in a function if nothing loads this module before the test. Put the data into a Python file, and import it at the top of the module.
+- **Everything else.** An equal text has an equal meaning only if the model uses nothing outside these files. So the model can use other modules of your project and [a list of Python modules](#python-modules-for-a-model). If it uses anything else, the message is always `MODEL NOT COMPARED`, and it names this part. For example, this happens for `pathlib`, `os`, `open`, an installed package, or an `import` in a function if nothing loads this module before the test. It also happens if a file of your project takes the place of a Python module, for example `heapq.py`, because Python itself can import this file. Put the data into a Python file, and import it at the top of the module.
 
 This rule reads the text of the model, and it does not depend on the inputs of the test. The comparison never runs the model of the base version. It also works for a case that `--only` leaves out.
 
@@ -104,9 +105,9 @@ py-fv does not run the new code with the old model for a case without a proof.
 
 These modules only calculate with their arguments:
 
-`__future__`, `abc`, `annotated_types`, `array`, `base64`, `binascii`, `bisect`, `calendar`, `cmath`, `collections`, `collections.abc`, `colorsys`, `contextlib`, `copy`, `csv`, `dataclasses`, `datetime`, `decimal`, `difflib`, `enum`, `fractions`, `functools`, `graphlib`, `hashlib`, `heapq`, `hmac`, `html`, `html.entities`, `http`, `ipaddress`, `itertools`, `json`, `keyword`, `math`, `numbers`, `operator`, `random`, `re`, `statistics`, `string`, `struct`, `textwrap`, `tomllib`, `types`, `typing`, `typing_extensions`, `unicodedata`, `urllib`, `urllib.parse`, `uuid`, `warnings`, `weakref`, `zlib`, `zoneinfo`
+`__future__`, `abc`, `annotated_types`, `array`, `base64`, `binascii`, `bisect`, `calendar`, `cmath`, `collections`, `collections.abc`, `colorsys`, `contextlib`, `copy`, `csv`, `dataclasses`, `datetime`, `decimal`, `difflib`, `enum`, `fractions`, `functools`, `graphlib`, `hashlib`, `heapq`, `hmac`, `html`, `html.entities`, `http`, `ipaddress`, `itertools`, `json`, `keyword`, `math`, `numbers`, `operator`, `random`, `re`, `statistics`, `string`, `struct`, `textwrap`, `tomllib`, `types`, `typing`, `typing_extensions`, `unicodedata`, `urllib`, `urllib.parse`, `uuid`, `weakref`, `zlib`
 
-These functions of Python can use other files or other code: `open`, `input`, `eval`, `exec`, `compile`, `breakpoint` and `__import__`. The same is true for the names `__builtins__`, `__loader__` and `__spec__`.
+These functions of Python can use other files or other code: `open`, `input`, `eval`, `exec`, `compile`, `breakpoint` and `__import__`. The same is true for the names `__builtins__`, `__loader__` and `__spec__`, and for `ForwardRef`, `evaluate_forward_ref`, `get_annotations` and `get_type_hints`, because they run a text. A function of your project with one of these names counts too. A parameter or a field does not.
 
 ## Limits
 
@@ -121,5 +122,5 @@ These functions of Python can use other files or other code: `open`, `input`, `e
 - **The same limits as a replay.** Each process has [limits](REPLAY.md#how-it-works) for its memory and its output. A process is not a sandbox.
 - **Saved inputs.** The command does not run [saved inputs](REPLAY.md#saved-inputs) as a part of the tests yet, and `--save` does not save the input of a failed test. But the same plan gives the same inputs again.
 - **The model alone.** The comparison is about the text of the model and of its modules. If another module of the project changes something for the model during the import, the comparison does not notice it. Examples are a name in one of these modules, or the precision of `decimal`.
-- **The environment.** The comparison with the base version does not contain the version of Python and the installed packages. Also, a model can use the present time or the list of time zones. [CI.md](CI.md#shared-code-in-a-monorepo) lists the files that need a review.
+- **The environment.** The comparison with the base version does not contain the version of Python and the installed packages. Also, a model can use the present time or the time zone of the computer. [CI.md](CI.md#shared-code-in-a-monorepo) lists the files that need a review.
 - **Side effects.** Each function runs at least two times for each input. Nothing stops it from writing a file or using the network.

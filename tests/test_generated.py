@@ -3,16 +3,19 @@
 import hashlib
 import json
 import random
+import subprocess
 import sys
+import xml.etree.ElementTree
 from collections.abc import Sequence
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
 from projects import BILLING, CASE, DEFECT, edit, pyfv, report_of, write_case
 
 from pyfv import gate, testing
-from pyfv.config import read_cases
+from pyfv.config import own_parts, read_cases, without
 from pyfv.gate import Action, Evidence, Facts, Obligation, Reason
 from pyfv.generator import (
     LONGEST,
@@ -27,10 +30,11 @@ from pyfv.generator import (
     weight,
 )
 from pyfv.inputs import Input, read_inputs
-from pyfv.replay import TrialError
+from pyfv.replay import TrialError, run_trial
 from pyfv.reporting import generated_as_json
 from pyfv.snapshot import Tree
 from pyfv.testing import GeneratedRun, run_tests
+from pyfv.trial import Trial
 from pyfv.witness import Argument, Parameter, arguments_in
 
 WAY = "positional_or_keyword"
@@ -383,6 +387,114 @@ def test_each_reason_stays(tmp_path: Path) -> None:
     assert {*found.outcomes} == {"MISMATCH", "MODEL_ERROR", "EXHAUSTED"}
     assert found.sample is not None
     assert len(found.sample.rows) < 99
+
+
+# --- The modules that a function can use -----------------------------------------------------
+
+TEXT = "def f(text: str) -> str:\n    return "
+QUOTED = f"from urllib.parse import quote\n{TEXT}quote(text)"
+
+
+@pytest.mark.parametrize(
+    ("code", "outcome", "reason"),
+    [
+        (f"import urllib\n{TEXT}urllib.parse.quote(text)", "MISMATCH", "the code raises Attri"),
+        (
+            f"def g(text):\n    import urllib\n    return urllib.parse.quote(text)\n{TEXT}g(text)",
+            "MISMATCH",
+            "the code raises AttributeError",
+        ),
+        (
+            f"import urllib\nquote = urllib.parse.quote\n{TEXT}quote(text)",
+            "ERROR",
+            "the code: Cannot import implementation without py-fv: AttributeError",
+        ),
+    ],
+)
+def test_a_missing_import(tmp_path: Path, code: str, outcome: str, reason: str) -> None:
+    """py-fv itself loads `urllib.parse`, and the model does it too. The code must do it itself."""
+    found = run_case(tmp_path / "project", code, QUOTED)
+    assert found.outcomes == (outcome,)
+    assert reason in found.findings[0].reason
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        "import urllib.parse",
+        "import urllib, urllib.request",  # it loads `urllib.parse` too
+        "import typing, urllib.parse\nimport collections\ncollections.abc.Mapping",
+        "import inspect, urllib.parse\nimport importlib\nimportlib.machinery.ModuleSpec",
+    ],
+)
+def test_an_import_in_another_module(tmp_path: Path, start: str) -> None:
+    """The module that the code needs is there, because another `import` loads it."""
+    code = f"{start}\n{TEXT}urllib.parse.quote(text)"
+    assert run_case(tmp_path / "project", code, QUOTED).outcomes == ("TESTED",)
+
+
+def test_a_module_that_looks_for_a_part(tmp_path: Path) -> None:
+    """In production, `urllib` has no attribute `parse` here. So the import finds nothing."""
+    start = 'import urllib\nparse = getattr(urllib, "parse", None)\n'
+    code = f"{start}{TEXT}'found' if parse else text"
+    found = run_case(tmp_path / "project", code, f"{TEXT}text")
+    assert found.outcomes == ("TESTED",)
+
+
+def test_an_import_that_only_ends_with_pyfv(tmp_path: Path) -> None:
+    code = "import sys, time\nif 'pyfv' not in sys.modules:\n    time.sleep(20)\n"
+    found = run_case(tmp_path, f"{code}{TEXT}text", f"{TEXT}text", Plan(samples=5, seconds=3))
+    assert found.outcomes == ("ERROR",)
+    assert found.findings[0].reason.startswith("the code: no import after")
+
+
+def test_a_file_that_hides_a_module_of_pyfv(tmp_path: Path) -> None:
+    """Each process looks for such a file, because py-fv has already loaded its own module."""
+    tree = tree_of(write_case(tmp_path, f"{TEXT}text", f"{TEXT}text"))
+    (tmp_path / "tomllib.py").write_text("")
+    reason = "These files hide an installed module: tomllib.py"
+    [finding] = run_tests(tree, CASE, SMALL).findings
+    assert finding.reason == reason
+    with pytest.raises(TrialError, match=reason):
+        run_trial(Trial("1", tree, CASE.code, (), {}, 20, frozenset()), show=False)
+
+
+def printed(program: str) -> list[str]:
+    command = [sys.executable, "-P", "-B", "-c", f"import sys\n{program}\nprint(*names)"]
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.split()
+
+
+@pytest.mark.parametrize("package", ["collections", "email", "importlib", "json", "xml"])
+def test_a_function_sees_the_same_parts_as_without_pyfv(package: str) -> None:
+    clean = printed(f"import {package}\nnames = sys.modules")
+    hide = "import pyfv.trial\nfrom pyfv.config import own_parts, without\n"
+    hide += f"block = without(own_parts(frozenset({clean})))\nblock.__enter__()\n"
+    parts = f"names = [n for n in dir({package}) if type(getattr({package}, n)) is type(sys)]\n"
+    parts += f"names += [n for n in sys.modules if n.startswith('{package}.')]"
+    parts = f"import {package}\n{parts}"
+    assert sorted(printed(hide + parts)) == sorted(printed(parts))
+
+
+def test_pyfv_gets_its_own_modules_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new `import` for its next check could run a hook of the project."""
+    first, second = xml.etree.ElementTree, xml.etree
+    parts = own_parts(frozenset(sys.modules) - {"xml.etree", "xml.etree.ElementTree"})
+    assert parts == {"xml.etree": second, "xml.etree.ElementTree": first}
+    with pytest.raises(ZeroDivisionError), without(parts):
+        assert not hasattr(xml, "etree")
+        assert not parts.keys() & sys.modules.keys()
+        raise ZeroDivisionError
+    assert (xml.etree, xml.etree.ElementTree) == (second, first)
+    assert sys.modules["xml.etree.ElementTree"] is first
+    made = ModuleType("xml.etree")  # the project loads it in the block, and then it stays
+    monkeypatch.setitem(sys.modules, "xml.etree", second)
+    monkeypatch.setattr(xml, "etree", second)
+    with without(parts):
+        sys.modules["xml.etree"] = made
+        setattr(xml, "etree", made)  # noqa: B010 (mypy knows the type of this module)
+    assert (sys.modules["xml.etree"], vars(xml)["etree"]) == (made, made)
+    with without(parts):
+        assert (sys.modules["xml.etree"], vars(xml)["etree"]) == (made, made)
 
 
 # --- A run that is not complete --------------------------------------------------------------

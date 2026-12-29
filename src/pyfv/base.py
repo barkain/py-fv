@@ -283,11 +283,14 @@ def compare_case(
     found = compare_model(name, old, new, before, after, base, tree)
     changes = changed_requirement(old, new) if old else []
     summary = found.summary
-    if after.outside and summary is not Summary.MODEL_DEPENDS_ON_THE_CODE:
+    outside = after.outside
+    if summary is Summary.MODEL_UNCHANGED and not outside and not isinstance(before, str):
+        outside = before[f"case {name}"].outside  # for example, a file that does not exist now
+    if outside and summary is not Summary.MODEL_DEPENDS_ON_THE_CODE:
         summary = Summary.MODEL_NOT_COMPARED
     elif changes and summary is Summary.MODEL_UNCHANGED:
         summary = Summary.MODEL_CHANGED
-    return replace(found, summary=summary, details=(*found.details, *after.outside, *changes))
+    return replace(found, summary=summary, details=(*found.details, *outside, *changes))
 
 
 def compare_model(

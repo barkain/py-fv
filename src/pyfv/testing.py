@@ -17,7 +17,19 @@ from pyfv.generator import GeneratorError, Plan, Row, Sample, generate, smaller,
 from pyfv.inputs import Input
 from pyfv.limits import SECONDS
 from pyfv.outcome import RAISED, RETURNED, Data, is_comparable, is_different, shown
-from pyfv.replay import CODE, MODEL, Answer, Outcome, TimeOver, TrialError, ask, run_both, run_twice
+from pyfv.replay import (
+    CODE,
+    MODEL,
+    Answer,
+    Available,
+    Outcome,
+    TimeOver,
+    TrialError,
+    ask,
+    available_modules,
+    run_both,
+    run_twice,
+)
 from pyfv.snapshot import Tree
 from pyfv.strict_json import read_as
 from pyfv.trial import UNKNOWN
@@ -95,6 +107,7 @@ class Subject:
     case: Case
     domain: Domain
     saved: dict[Row, list[Input]]
+    available: Available
     # For the model and for the code: the different outcomes of each input, and all functions of the
     # project that ran.
     outcomes: dict[str, dict[Row, list[Data]]] = field(
@@ -104,8 +117,9 @@ class Subject:
     failures: list[Finding] = field(default_factory=list)  # runs without an answer
 
     @property
-    def identity(self) -> Identity:
-        return Identity(files=self.domain.files, functions=self.domain.functions)
+    def place(self) -> tuple[Tree, Case, Identity, Available]:
+        identity = Identity(files=self.domain.files, functions=self.domain.functions)
+        return self.tree, self.case, identity, self.available
 
     def add(self, name: str, rows: Sequence[Row], answer: Answer) -> None:
         self.used[name] |= answer.used
@@ -116,7 +130,7 @@ class Subject:
 
     def run_twice(self, rows: Sequence[Row], seconds: Callable[[], int]) -> bool:
         """Return True if all answers arrived."""
-        runs = run_twice(self.tree, self.case, self.identity, rows, seconds, self.add)
+        runs = run_twice(*self.place, rows, seconds, self.add)
         problems = (ran.problem for ran in runs if ran.problem)
         reason = next((text for outcome, text in problems if outcome is Outcome.FAILED), None)
         if reason is not None:
@@ -124,7 +138,7 @@ class Subject:
         return reason is None
 
     def run_once(self, rows: Sequence[Row], seconds: Callable[[], int]) -> None:
-        run_both(self.tree, self.case, self.identity, rows, seconds, self.add)
+        run_both(*self.place, rows, seconds, self.add)
 
     def fail(self, reason: str, rows: Sequence[Row] = ()) -> None:
         self.failures.append(Finding(ERROR, reason, rows[0] if len(rows) == 1 else None))
@@ -197,10 +211,11 @@ def run_tests(
         domain = with_files(read_domain(tree, case, left()), files or {})
         sample = generate(domain.parameters, plan)
         known = regressions_in(saved, specification, domain.parameters)
+        available = available_modules(tree, case, left)
     except (RunError, TrialError, GeneratorError) as error:
         return GeneratedRun(plan, (Finding(ERROR, str(error)),))
 
-    subject = Subject(tree, case, domain, known)
+    subject = Subject(tree, case, domain, known, available)
     subject.run_twice([*dict.fromkeys([*known, *sample.rows])], left)
     if is_over(left):  # the last process can have a little more time than the case
         subject.fail(f"the time of {plan.seconds} seconds is over")

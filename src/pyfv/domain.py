@@ -8,7 +8,7 @@ with or without limits, `bool`, `str`, and `Literal` with texts.
 from dataclasses import dataclass
 from typing import Any, Literal, get_args, get_origin
 
-from pyfv.config import Case, import_modules
+from pyfv.config import Case, check_names, import_modules
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.outcome import is_text
 from pyfv.proving import exact_type, parameters, require_equal_signatures
@@ -38,6 +38,7 @@ class Domain:
 
 def domain_of(question: Question) -> Domain:
     case = question.case
+    check_names(question.tree.project)
     import_modules(question.tree.project, [name.partition(":")[0] for name in case.references])
     with one_proof() as proof:
         proof.names["str"] = str  # only here, because a proof does not support it
