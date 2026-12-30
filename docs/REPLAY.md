@@ -179,6 +179,7 @@ The job must have a fixed plan: the project, all required cases and systems with
 - **An input that does not run.** If no other input has the same arguments, py-fv cannot know if the two results in this file are correct. It only compares them with the other files, and the arguments with the goals. The output shows how many inputs did not run.
 - **A saved input without its report.** A saved input names each report only with its hash. Without the report, py-fv cannot check an entry about another program than the present one.
 - **Other cases in a report.** py-fv compares a proof of another case only in the ways that [How it works](#how-it-works) describes. It does not check what such a proof says about functions that the selected case does not have. Two cases with the same functions but other rules have different hashes. Without a report about both, a saved input of one of them says nothing about the other one.
+- **The recursion limit.** The two runs permit a different number of calls. So most results that depend on the limit are `unstable`, but not all of them. For example, a function can catch `RecursionError` two times. The import of a module always has the normal limit.
 - **The start of a program.** `sys.argv` and `__main__` are not the ones of your program. If a function reads a file next to its start file, the replay uses another folder. Use `__file__` of the module, or a parameter.
 - **Two equal runs** do not show that a function is always stable.
 - **No rules.** A replay compares only the results. It does not check the rules of the case.

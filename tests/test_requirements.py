@@ -12,7 +12,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-from projects import CASE, Json, edit, git, pyfv, report_of, validate, write_case
+from projects import CASE, NOT_READ, Json, edit, git, pyfv, report_of, validate, write_case
 
 from pyfv import worker
 from pyfv.config import Case, ProgramError, read_cases
@@ -213,13 +213,13 @@ def test_the_proof_and_the_test_use_the_same_files(tmp_path: Path) -> None:
     assert "helper is not the file that py-fv checked" in finding.reason
 
 
-SECOND_IMPORT = r"""
+THIRD_IMPORT = r"""
 from pathlib import Path
 
 folder = Path(__file__).parent
 if (folder / "imported").exists():
     (folder / "helper.py").write_text("def step(x: int) -> int:\n    return x + 1\n")
-(folder / "imported").touch()
+(folder / ("imported" if (folder / "once").exists() else "once")).touch()
 from helper import step
 
 """
@@ -228,13 +228,24 @@ from helper import step
 def test_a_file_that_changes_after_the_proof(tmp_path: Path) -> None:
     """The proof is about `x`, and all processes of the test see `x + 1`."""
     model = NUMBER + "return x"
-    project = make(tmp_path, SECOND_IMPORT + NUMBER + "return step(x)", model, BOTH)
+    project = make(tmp_path, THIRD_IMPORT + NUMBER + "return step(x)", model, BOTH)
     (project / "helper.py").write_text("def step(x: int) -> int:\n    return x\n")
     report = report_of(project)
     assert method(report, "prove")["summary"] == "PROVED"
     [finding] = method(report, "test")["findings"]
     assert "helper is not the file that py-fv checked" in finding["reason"]
     assert (method(report, "test")["summary"], report["exit_code"]) == ("NOT TESTED", 2)
+
+
+@pytest.mark.parametrize("way", NOT_READ)
+@pytest.mark.parametrize("is_code", [True, False], ids=["code", "model"])
+def test_a_refused_function_does_not_run(tmp_path: Path, way: str, is_code: bool) -> None:
+    texts = (NOT_READ[way], NUMBER + "return x")
+    project = make(tmp_path, *(texts if is_code else texts[::-1]))
+    report = report_of(project)
+    [finding] = method(report, "test")["findings"]
+    assert finding["outcome"] == "ERROR"
+    assert not [*tmp_path.rglob("runs")]
 
 
 def test_a_replay_needs_a_proof(text: Path) -> None:
@@ -574,7 +585,7 @@ def test_the_limit_is_only_for_the_import(
 
 def test_the_mark_after_the_import(tmp_path: Path) -> None:
     tree = Tree(tmp_path, tmp_path, frozenset(), (str(tmp_path),), tmp_path)
-    worker.answer_for(tree, {}, {}, compare=False, imported=tmp_path / "imported")
+    worker.answer_for(tree, {}, {}, tmp_path / "imported")
     assert (tmp_path / "imported").exists()
 
 

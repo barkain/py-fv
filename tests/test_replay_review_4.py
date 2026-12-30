@@ -353,7 +353,7 @@ def answer(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Json]:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(worker, "decode", keep)
         worker.run(tree, read_cases(project), {"s": system}, compare=False)
-    [found] = content
+    found, _ = content  # the second process gives the same answer
     failed_report(project, *F)
     return project, found
 

@@ -283,7 +283,7 @@ A program can read the same results as JSON with `--format json`. The [report gu
 - **Two solvers.** [z3](https://github.com/Z3Prover/z3) and [cvc5](https://cvc5.github.io/) are different programs. py-fv accepts a goal only if both prove it.
 - **Protected model.** The option `--base` finds each change to the model, its rules and its types.
 - **No silent skip.** py-fv stops if it finds Python that it does not support.
-- **Separate verdict.** Your project runs in a process of its own, which only translates. Another process runs the solvers and prints the results.
+- **Separate verdict.** Your project runs in processes of its own, which only translate. Another process runs the solvers and prints the results.
 - **No calls.** A check imports your modules, but it never calls your functions. There are two exceptions: the option `--replay`, and a case that requires generated tests.
 - **Tested translation.** The tests compare the translation with real Python on random inputs.
 
@@ -292,6 +292,7 @@ A program can read the same results as JSON with `--format json`. The [report gu
 - **An incorrect model.** py-fv proves that the code agrees with the model. People must review the model.
 - **An error in the translation.** Both solvers use the same translation from Python. It is tested, but it is not proved.
 - **Invalid inputs.** Python does not check limits such as `Cents` when it runs. Validate the data before you call the function.
+- **Another import.** A module can do something else if your program loaded other modules before it. py-fv imports the project in two different ways, but not in each possible way.
 - **Other code.** Databases, external services and callers are not in the proof. A TLA+ specification describes how a lock must work, but it does not test your SQL. Continue to test these parts.
 
 > **Warning:** py-fv imports the modules that it checks. Do not use it on code that you do not trust.

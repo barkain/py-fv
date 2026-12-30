@@ -1,9 +1,10 @@
-"""Run one function of the project in a process of its own, as a program in production does.
+"""Import the project in a process of its own, as a program in production does.
 
-It is the only place where py-fv calls a function of the project. For its own work, py-fv loads many
-modules of Python. So an `import` that is missing in the project can work in a process of py-fv, and
-nobody notices it. This file only uses modules that Python always loads at its start. It loads py-fv
-after the last call, and then `trial.py` checks everything that happened.
+It is also the only place where py-fv calls a function of the project. For its own work, py-fv loads
+many modules of Python. So an `import` that is missing in the project can work in a process of
+py-fv, and nobody notices it. This file only uses modules that Python always loads at its start. It
+loads py-fv after the last call, and then `trial.py` checks everything that happened. For a proof,
+there is no call, and `worker.py` translates the project.
 
 Other parts of py-fv can import this file.
 """
@@ -152,31 +153,35 @@ def main(request: str, answer: str) -> None:
     with open(request, "rb") as file:
         asked = marshal.load(file)
     run, process = Run(), os.getpid()
-    note_units(run)
     sys.argv[:] = ["pyfv"]
     if not asked["is_alone"]:
         load_pyfv(asked["own_path"])
-    set_limits(asked["limits"])
-    hooks, prefix, limit = [*sys.meta_path], sys.pycache_prefix, sys.getrecursionlimit()
+    if asked["limits"]:
+        set_limits(asked["limits"])
+    finders, hooks = [*sys.meta_path], [*sys.path_hooks]
+    prefix, limit = sys.pycache_prefix, sys.getrecursionlimit()
     sys.path[:] = asked["path"]
-    # Python does not notice each change of a file, so it can use old bytecode. This folder is new,
-    # so Python compiles the source of each module again.
-    sys.pycache_prefix = f"{request}.cache"
     try:
-        run_project(run, asked)
+        if asked["function"] is None:
+            import_all(run, asked["modules"])
+        else:
+            # Python does not notice each change of a file, so it can use old bytecode. This folder
+            # is new, so Python compiles the source of each module again.
+            sys.pycache_prefix = f"{request}.cache"
+            note_units(run)
+            run_project(run, asked)
     except OutcomeError as error:
         run.failure = str(error)
     if os.getpid() != process:  # `os.fork` made a second process
         os._exit(1)
     # From here, the project does not run any more. It could change these values. For example, some
-    # tools change the code of each module during its import.
-    sys.meta_path[:], sys.pycache_prefix = hooks, prefix
+    # tools change the code of each module during its import, and py-fv must stay the same.
+    sys.meta_path[:], sys.path_hooks[:], sys.pycache_prefix = finders, hooks, prefix
+    sys.path_importer_cache.clear()
     sys.setrecursionlimit(limit)
     load_pyfv(asked["own_path"])
-    from pyfv.trial import check
-
     sys.path[:] = asked["path"]
-    check(run, asked["trial"], request, answer)
+    sys.modules[asked["check"]].check(run, asked["content"], request, answer)
 
 
 def load_pyfv(path: list[str]) -> None:
@@ -191,7 +196,7 @@ def load_pyfv(path: list[str]) -> None:
     assert spec and spec.loader
     sys.modules["pyfv"] = module_from_spec(spec)
     spec.loader.exec_module(sys.modules["pyfv"])
-    __import__("pyfv.trial")
+    __import__("pyfv.trial")  # it also loads `worker.py`
 
 
 def note_units(run: Run) -> None:

@@ -233,16 +233,18 @@ pyfv ─▶ checker ─▶ worker: imports the project, translates it ─▶ goa
 - **The command `pyfv`** only starts the checker, in the isolated mode of Python (`python -I`). This mode ignores the current folder and `PYTHONPATH`. So a file of the project with the name of a library, such as `tomllib.py`, cannot take the place of this library. The command itself uses only modules that are a part of the interpreter.
 - **The checker** reads the registration and starts the workers. It runs both solvers and TLC, compares the versions, and prints the results as text or as [JSON](REPORT.md).
 - **A worker** imports one version, translates its cases, and describes the files of the specification. Each worker starts with the same folder, environment and search path, so one version cannot change the other one. It writes its answer to a file as its last step.
+- **Two workers translate the checked version.** The import of a project can depend on the modules that Python already loaded. For example, a package uses another file if `urllib.parse` is not there. py-fv loads many modules, and your program does not. So the first worker loads py-fv before the project. The second one is a new Python: it imports the project first, and the functions of the program before the models. Both answers must be exactly equal. If they are not, the case is `NOT TRANSLATABLE`.
 - The checker accepts only a complete answer: each field must exist and have the correct type. The worker must also stop with the exit code 0. If the project stops the worker, also after its answer, the exit code of `pyfv` is 2.
 - An error in one case does not change the verdicts of the other cases.
 - The standard output contains only the results of the checker. The output of the project goes to the standard error.
 
 `tests/test_process.py` tests these rules. One test looks at the loaded modules of the checker after a run. The other tests contain projects that change their process on purpose.
 
-Three limits stay:
+Four limits stay:
 
 - A proof is about the files that Python loads. py-fv rejects a production function from an installed package. It also rejects each file from an installed copy of the project. But the code can use functions of another installed package, and its version belongs to the environment.
 - Python itself can load files before py-fv starts, for example `sitecustomize.py` and the `.pth` files of installed packages. These files belong to the environment.
+- Your program can load other modules than both workers before it imports a function. If this changes the import, for example with another file or another constant, the proof says nothing about it. In the second worker, the functions of the other cases also come before. Write each `import` of a project in a way that always does the same.
 - The Python function `prove` has no other process, because its caller has already imported the program. In CI, use the command.
 
 ### 5.4 Only a replay and a generated test run a function
@@ -368,7 +370,7 @@ The checker imports the modules that it checks, so their top-level code runs. Wi
 | D8 | TLA+ operators are generated from the Python models for each run. | A state machine that people write two times can become different. A generated file in the repository can become outdated. |
 | D9 | TLC runs only with `--tla`. | TLC needs Java. Without the option, the output says `NOT CHECKED`. |
 | D10 | py-fv compares the source of each function with the code that Python compiled. | A proof about source text is worthless if Python runs something else. |
-| D11 | The process that imports the project only translates. | Code of the project could otherwise change the verdict or its output. The cost is one more start of Python for each run. |
+| D11 | The process that imports the project only translates. | Code of the project could otherwise change the verdict or its output. The cost is two more starts of Python for each run. |
 | D12 | The text and the JSON report come from the same objects. | Nobody has to read a verdict from printed text. Text of the project could look like a verdict. |
 | D13 | The decision about a merge is a [pure function](GATE.md), separate from the checks. | Its rules can then be tested without a project or a solver. An approval is a fact for the decision, and never changes a result. |
 | D14 | An exact input is separate from the text for a person, and py-fv calculates the goal again with it. | A program must never read a printed value as code. The source of a value is then not important: z3 gives no value for a parameter that does not change the failure. |

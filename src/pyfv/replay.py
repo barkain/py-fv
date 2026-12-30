@@ -10,7 +10,6 @@ generated tests (`testing`) have many.
 
 import pickle
 import platform
-import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Sequence
@@ -20,7 +19,6 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from pyfv import plain
 from pyfv.config import Case
 from pyfv.domain import Question
 from pyfv.git import environment
@@ -38,7 +36,7 @@ from pyfv.snapshot import Tree
 from pyfv.strict_json import decode, read_as
 from pyfv.trial import Trial, request_for
 from pyfv.witness import Argument, WitnessError, arguments_as_data, check_arguments
-from pyfv.worker import Identity, command_for
+from pyfv.worker import Identity, command_for, plain_command
 
 LONGEST_ANSWER = 1_000_000  # bytes
 MODEL, CODE = "the model", "the code"
@@ -253,6 +251,9 @@ def run_both(
 ) -> list[tuple[Data, Data]]:
     """Return what the model and the code did for each input."""
     functions = {MODEL: (case.model, case.code), CODE: (case.code, case.model)}
+    for name, (function, _) in functions.items():
+        if function in identity.refused:
+            raise TrialError(f"{name}: {identity.refused[function]}")
     outcomes = []
     for name, (function, other) in functions.items():
         place = identity.functions.get(other)
@@ -367,7 +368,7 @@ def run_trial(trial: Trial, *, show: bool) -> Answer:
     number, tree = len(trial.inputs), trial.tree
 
     def command(*files: str) -> list[str]:
-        return [sys.executable, *tree.options, "-P", "-B", plain.__file__, *files]
+        return plain_command(tree, *files)
 
     longest = LONGEST_ANSWER * max(1, number)
     content = answer_of(trial, request_for(trial), command, longest, show=show)

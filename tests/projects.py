@@ -69,6 +69,13 @@ def write_case(folder: Path, code: str, model: str) -> Path:
     return folder
 
 
+# py-fv cannot read these functions, and each call writes a file.
+WRITES = "def f(x: int) -> int:\n    open('runs', 'a').write('x')\n"
+NOT_READ = {
+    "a decorator": f"from functools import cache\n\n@cache\n{WRITES}    return x\n",
+    "a local name": f"{WRITES}    from math import floor\n    return floor(x)\n",
+}
+
 DEFECT = replace("shop/billing.py", "price - paid if", "price if")
 BILLING = ("--only", "billing")
 

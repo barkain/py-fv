@@ -7,7 +7,6 @@ outcome means.
 
 import errno
 import inspect
-import marshal
 import os
 import pickle
 import sys
@@ -22,13 +21,13 @@ from typing import Any, NoReturn
 from pyfv.config import ProgramError, import_problem
 from pyfv.domain import Question, domain_of
 from pyfv.isolation import GENERATED, Untranslatable, all_code, one_proof
-from pyfv.limits import limit_resources, limits_for
+from pyfv.limits import limit_resources
 from pyfv.outcome import without_classes
 from pyfv.plain import Run
 from pyfv.snapshot import Tree, enter, is_library
 from pyfv.source import class_node, function_node, load, read
 from pyfv.witness import Argument, as_call
-from pyfv.worker import Digests, digest_of, finish, reject_copies
+from pyfv.worker import Digests, digest_of, finish, plain_request, reject_copies
 
 UNKNOWN = "unknown"  # the identity of a function, if nobody knows its source
 # These modules write methods with `exec`, and each text is their own. Other libraries can also run
@@ -81,19 +80,18 @@ def request_for(trial: Trial) -> bytes:
     """Return everything that `plain.py` needs before it loads py-fv."""
     module, _, name = trial.function.partition(":")
     calls = [as_call(arguments) for arguments in trial.inputs]
-    asked = {
-        "own_path": [*sys.path],
-        "path": [*trial.tree.search_path],
-        "limits": limits_for(trial.seconds),
-        "limit_errors": [errno.EFBIG, errno.ENOMEM],
-        "is_alone": not trial.first,
-        "modules": [*trial.first] or [module],
-        "files": [*trial.files],
-        "function": (module, name),
-        "calls": [([*positions], {**names}) for positions, names in calls],
-        "trial": pickle.dumps(trial),
-    }
-    return marshal.dumps(asked)
+    return plain_request(
+        trial.tree,
+        "pyfv.trial",
+        pickle.dumps(trial),
+        trial.seconds,
+        is_alone=not trial.first,
+        modules=[*trial.first] or [module],
+        function=(module, name),
+        files=[*trial.files],
+        calls=[([*positions], {**names}) for positions, names in calls],
+        limit_errors=[errno.EFBIG, errno.ENOMEM],
+    )
 
 
 def check(run: Run, content: bytes, request: str, answer: str) -> NoReturn:

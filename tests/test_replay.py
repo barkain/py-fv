@@ -19,6 +19,7 @@ from projects import (
     CASE,
     DEFECT,
     DOCS,
+    NOT_READ,
     ORIGIN,
     RUN,
     SAVED,
@@ -544,13 +545,27 @@ def test_an_installed_copy(tmp_path: Path) -> None:
     assert "comes from an installed package" in (item.reason or "")
 
 
+@pytest.mark.parametrize("way", NOT_READ)
+def test_a_refused_function_does_not_run(tmp_path: Path, way: str) -> None:
+    """py-fv cannot read it, so its result has no meaning. Then it must not have an effect."""
+    project = write_case(tmp_path.resolve(), NOT_READ[way], MODEL)
+    tree = Tree(project, project, frozenset(), (str(project), *sys.path), project)
+    case = Case("implementation:f", "reference:f")
+    identity = run(tree, {"f": case}, {}, compare=False).identities["f"]
+    given = Input("file", "f", identity.specification, None, CASE, (X_IS_1,), goal="a goal")
+    [item] = replay(tree, case, identity, [given])
+    assert item.outcome is Outcome.FAILED
+    assert (item.reason or "").startswith("the code: ")
+    assert not (project / "runs").exists()
+
+
 @pytest.mark.parametrize(("status", "expected"), [(0, "equal"), (3, "failed")])
 def test_a_process_that_stops_after_its_answer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, expected: str
 ) -> None:
     program = (
         "import json, marshal, pickle, sys\n"
-        "trial = pickle.loads(marshal.load(open(sys.argv[1], 'rb'))['trial'])\n"
+        "trial = pickle.loads(marshal.load(open(sys.argv[1], 'rb'))['content'])\n"
         f"answer = {{'trial': trial.number, 'outcomes': [{ONE}], 'used': {{}}}}\n"
         "json.dump(answer, open(sys.argv[2], 'w'))\n"
         f"sys.exit({status})\n"
