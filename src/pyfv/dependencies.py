@@ -11,7 +11,6 @@ import dis
 import re
 import sys
 from collections.abc import Iterator
-from importlib.util import find_spec
 from pathlib import Path
 
 from pyfv.snapshot import Tree, is_library, shown
@@ -130,10 +129,12 @@ def is_name(imported: str, statement: ast.AST) -> bool:
 def python_files(tree: Tree) -> Iterator[str]:
     """Return the files of the project that take the place of a module of Python.
 
-    A pure module can import such a file too, and it can do this later in a call.
+    A pure module can import such a file too, and it can do this later in a call. py-fv has already
+    loaded many modules, and `importlib.util.find_spec` finds only these. So ask each finder.
     """
+    finders = [find for hook in sys.meta_path if (find := getattr(hook, "find_spec", None))]
     for name in sys.stdlib_module_names:
-        found = find_spec(name)
+        found = next((spec for find in finders if (spec := find(name, None))), None)
         file = found.origin if found and found.has_location else None
         if file and not is_library(file, tree):
             yield shown(tree, Path(file).resolve())

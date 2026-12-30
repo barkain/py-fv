@@ -31,11 +31,12 @@ from pyfv.generator import (
 )
 from pyfv.inputs import Input, read_inputs
 from pyfv.limits import LARGEST_FILE
-from pyfv.replay import TrialError, run_without_pyfv
+from pyfv.replay import TrialError, run_both
 from pyfv.reporting import generated_as_json
 from pyfv.snapshot import Tree
 from pyfv.testing import GeneratedRun, run_tests
 from pyfv.witness import Argument, Parameter, arguments_in
+from pyfv.worker import Identity
 
 WAY = "positional_or_keyword"
 DIGEST = "0d2c45fe23827918ff4d210a214bdd2033d87fcca26209997566a136d7e9eefa"
@@ -389,26 +390,25 @@ def test_each_reason_stays(tmp_path: Path) -> None:
     assert len(found.sample.rows) < 99
 
 
-# --- A run without py-fv ---------------------------------------------------------------------
+# --- A run as in production ------------------------------------------------------------------
 
 TEXT = "def f(text: str) -> str:\n    return "
 QUOTED = f"from urllib.parse import quote\n{TEXT}quote(text)"
-WITHOUT_ATTRIBUTE = "but without py-fv it raises AttributeError"
 
 
 @pytest.mark.parametrize(
     ("code", "outcome", "reason"),
     [
-        (f"import urllib\n{TEXT}urllib.parse.quote(text)", "MISMATCH", WITHOUT_ATTRIBUTE),
+        (f"import urllib\n{TEXT}urllib.parse.quote(text)", "MISMATCH", "raises AttributeError"),
         (
             f"def g(text):\n    import urllib\n    return urllib.parse.quote(text)\n{TEXT}g(text)",
             "MISMATCH",
-            WITHOUT_ATTRIBUTE,
+            "raises AttributeError",
         ),
         (
             f"import urllib\nquote = urllib.parse.quote\n{TEXT}quote(text)",
             "ERROR",
-            "the code, without py-fv: its process stops with the exit code 1: AttributeError",
+            "Cannot import implementation: AttributeError",
         ),
     ],
 )
@@ -432,10 +432,18 @@ LATE = 'import urllib\nparse = getattr(urllib, "parse", None)\nimport urllib.par
 def test_a_result_that_only_exists_with_pyfv(tmp_path: Path, code: str) -> None:
     found = run_case(tmp_path / "project", code, f"{TEXT}text", Plan(samples=5))
     assert (found.outcomes, found.replay) == (("MISMATCH",), "unstable")
-    assert "but without py-fv it returns ''" in found.findings[0].reason
+    assert found.findings[0].reason.startswith("the code returns '', and then it returns")
     turned = run_case(tmp_path / "turned", f"{TEXT}text", code, Plan(samples=5))
     assert turned.outcomes == ("MISMATCH",)
-    assert turned.findings[0].reason.startswith("the model returns")
+    assert turned.findings[0].reason.startswith("the model returns ''")
+
+
+def test_code_that_calls_the_model_only_in_production(tmp_path: Path) -> None:
+    code = f"import urllib\nfrom reference import f as other\n{TEXT}"
+    code += "text if hasattr(urllib, 'parse') else other(text)"
+    found = run_case(tmp_path, code, f"{TEXT}text")
+    assert found.outcomes == ("ERROR",)
+    assert "it uses the other function" in found.findings[0].reason
 
 
 @pytest.mark.parametrize(
@@ -475,8 +483,8 @@ def test_each_process_has_limits(tmp_path: Path) -> None:
     code += "    print(*(resource.getrlimit(kind)[0] for kind in kinds), file=file)\n"
     found = run_case(tmp_path / "project", f"{code}{TEXT}text", f"{TEXT}text")
     assert found.outcomes == ("TESTED",)
-    # Three processes for the code, one that reads the types, and one of the model.
-    assert limits.read_text().splitlines() == [f"{LARGEST_FILE} 0"] * 5
+    # Two processes for the code, one that reads the types, and one of the model.
+    assert limits.read_text().splitlines() == [f"{LARGEST_FILE} 0"] * 4
 
 
 def printed(project: Path, value: str) -> str:
@@ -486,41 +494,26 @@ def printed(project: Path, value: str) -> str:
     return subprocess.run(command, check=True, capture_output=True, text=True).stdout
 
 
-def test_the_process_without_pyfv_loads_nothing_more(tmp_path: Path) -> None:
+def test_the_first_process_is_like_production(tmp_path: Path) -> None:
     """If it loaded only one more module, then a missing `import` of it could work."""
     code = f"import sys\nmodules, path = sorted(sys.modules), [*sys.path]\n{TEXT}"
-    code += "repr(path if text else modules)"
+    code += "repr({'': modules, 'path': path, 'later': sorted(sys.modules)}[text])"
     tree = tree_of(write_case(tmp_path, code, code))
-    rows = [(Argument("text", WAY, value),) for value in ("", "path")]
-    modules, path = (
-        outcome["returned"]["value"]
-        for outcome in run_without_pyfv(tree, CASE.code, rows, 20).outcomes
-    )
+    domain = testing.read_domain(tree, CASE, 20)
+    rows = [(Argument("text", WAY, value),) for value in ("", "path", "later")]
+    identity = Identity(files=domain.files, functions=domain.functions)
+    first = run_both(tree, CASE, identity, rows, lambda: 20)
+    modules, path, later = (code["returned"]["value"] for _, code in first)
     assert modules == printed(tmp_path, "implementation.f('')")
     assert path == repr([*tree.search_path])
-
-
-def test_the_reason_names_the_correct_run(tmp_path: Path) -> None:
-    """The second run already had another outcome, and it was a run with py-fv."""
-    code = f"import sys\n{COUNTER}{NUMBER}return next_one() if 'pyfv' in sys.modules else -1"
-    [finding] = run_case(tmp_path, code, NUMBER + "return 0", Plan(samples=2)).findings
-    assert (finding.outcome, finding.is_unstable) == ("MISMATCH", True)
-    assert "and then it returns" in finding.reason
+    assert later == modules
 
 
 def test_a_class_that_pyfv_does_not_know(tmp_path: Path) -> None:
-    """Only a process with py-fv checks the classes. This is not another result."""
     start = "from dataclasses import make_dataclass\nResult = make_dataclass('Result', ['x'])\n"
     model = f"{start}def f(x: int) -> int:\n    return Result(x)"
     [finding] = run_case(tmp_path, NUMBER + "return x", model).findings
     assert (finding.outcome, finding.is_unstable) == ("MODEL_ERROR", False)
-
-
-def test_an_import_that_only_ends_with_pyfv(tmp_path: Path) -> None:
-    code = "import sys, time\nif 'pyfv' not in sys.modules:\n    time.sleep(20)\n"
-    found = run_case(tmp_path, f"{code}{TEXT}text", f"{TEXT}text", Plan(samples=5, seconds=3))
-    assert found.outcomes == ("ERROR",)
-    assert found.findings[0].reason.startswith("the code, without py-fv: no answer after")
 
 
 # --- A run that is not complete --------------------------------------------------------------

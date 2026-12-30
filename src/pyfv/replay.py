@@ -8,7 +8,6 @@ a new process (`trial`), and two times for each input. A replay has one input fo
 generated tests (`testing`) have many.
 """
 
-import marshal
 import pickle
 import platform
 import sys
@@ -26,25 +25,23 @@ from pyfv.config import Case
 from pyfv.domain import Question
 from pyfv.git import environment
 from pyfv.inputs import Input, Source, Unused, save
-from pyfv.limits import SECONDS, limits_for, run_limited
+from pyfv.limits import SECONDS, run_limited
 from pyfv.outcome import (
     check_classes,
     check_outcome,
     is_comparable,
     is_different,
-    is_same,
     shown,
 )
 from pyfv.plain import Data, OutcomeError
 from pyfv.snapshot import Tree
 from pyfv.strict_json import decode, read_as
-from pyfv.trial import Trial
-from pyfv.witness import Argument, WitnessError, arguments_as_data, as_call, check_arguments
+from pyfv.trial import Trial, request_for
+from pyfv.witness import Argument, WitnessError, arguments_as_data, check_arguments
 from pyfv.worker import Identity, command_for
 
 LONGEST_ANSWER = 1_000_000  # bytes
 MODEL, CODE = "the model", "the code"
-WITHOUT = "but without py-fv it"  # for an outcome that depends on the modules of py-fv
 
 
 class Outcome(StrEnum):
@@ -129,7 +126,6 @@ class Runs:
     problem: tuple[Outcome, str] | None = None
 
 
-type Pair = tuple[Data, Data]  # the outcomes of the model and of the code
 type Difference = tuple[str, tuple[str, ...]]  # a file, and a field of the result
 
 
@@ -213,24 +209,23 @@ def run_twice(
     seconds: Callable[[], int],
     seen: Seen | None = None,
 ) -> list[Runs]:
-    """Run the model and the code in new processes, three times each. Return one item per input.
+    """Run the model and the code in new processes, two times each. Return one item for each input.
 
     Only the second process of each function also imports the other functions, in the order of the
     proof. So the first one shows what the function does alone. The second one shows if another
     module changes a value, or if it loads a class again. It has the inputs in the opposite order,
-    so it also shows if an earlier call changes a later one. The third one does not load py-fv.
+    so it also shows if an earlier call changes a later one.
     """
     modules = tuple(reference.partition(":")[0] for reference in case.references)
     try:
         first = run_both(tree, case, identity, inputs, seconds, seen, show=True)
         second = run_both(tree, case, identity, inputs[::-1], seconds, seen, first=modules)
-        third = run_plain(tree, case, inputs, seconds, first, seen)
     except TrialError as error:
         return [Runs(problem=(Outcome.FAILED, str(error)))] * len(inputs)
-    return [compare_runs(*runs) for runs in zip(first, second[::-1], third, strict=True)]
+    return [compare_runs(*pair) for pair in zip(first, second[::-1], strict=True)]
 
 
-def compare_runs(first: Pair, second: Pair, third: Pair) -> Runs:
+def compare_runs(first: tuple[Data, Data], second: tuple[Data, Data]) -> Runs:
     both = [*zip((MODEL, CODE), first, second, strict=True)]
     try:
         for _, before, after in both:
@@ -241,11 +236,6 @@ def compare_runs(first: Pair, second: Pair, third: Pair) -> Runs:
         (Outcome.UNSTABLE, f"{name} {shown(before)}, and then it {shown(after)}")
         for name, before, after in both
         if is_different(before, after)
-    ]
-    problems += [
-        (Outcome.UNSTABLE, f"{name} {shown(before)}, {WITHOUT} {shown(alone)}")
-        for name, before, alone in zip((MODEL, CODE), first, third, strict=True)
-        if before != alone
     ]
     return Runs(*first, next(iter(problems), None))
 
@@ -260,7 +250,7 @@ def run_both(
     *,
     first: tuple[str, ...] = (),
     show: bool = False,
-) -> list[Pair]:
+) -> list[tuple[Data, Data]]:
     """Return what the model and the code did for each input."""
     functions = {MODEL: (case.model, case.code), CODE: (case.code, case.model)}
     outcomes = []
@@ -274,34 +264,6 @@ def run_both(
         outcomes.append(answer.outcomes)
         if seen is not None:
             seen(name, inputs, answer)
-    return [*zip(*outcomes, strict=True)]
-
-
-def run_plain(
-    tree: Tree,
-    case: Case,
-    inputs: Sequence[tuple[Argument, ...]],
-    seconds: Callable[[], int],
-    checked: Sequence[Pair],
-    seen: Seen | None = None,
-) -> list[Pair]:
-    """Return what both functions do in a process without py-fv, as in production.
-
-    py-fv loads many modules of Python, and a function can depend on them. For example, it can work
-    without an `import` that it needs. No list of modules can show this, so the function runs.
-    `checked` has the outcomes of the first processes. An equal outcome is the same object.
-    """
-    outcomes = []
-    for side, (name, reference) in enumerate(((MODEL, case.model), (CODE, case.code))):
-        try:
-            answer = run_without_pyfv(tree, reference, inputs, seconds())
-        except TrialError as error:
-            raise TrialError(f"{name}, without py-fv: {error}") from error
-        same = [pair[side] for pair in checked]
-        found = [a if is_same(a, b) else b for a, b in zip(same, answer.outcomes, strict=True)]
-        outcomes.append(found)
-        if seen is not None:
-            seen(name, inputs, replace(answer, outcomes=found, is_plain=True))
     return [*zip(*outcomes, strict=True)]
 
 
@@ -398,54 +360,32 @@ def save_differences(
 class Answer:
     outcomes: list[Data]  # in the order of the inputs
     used: dict[str, str]  # each function of the project that started, and a text for a person
-    is_plain: bool = False  # from a process without py-fv
 
 
 def run_trial(trial: Trial, *, show: bool) -> Answer:
     """Run one function in a new process, and stop everything that it started."""
-    number = len(trial.inputs)
-    return answer_in(ask(trial, show=show, longest=longest_for(number)), number)
-
-
-def run_without_pyfv(
-    tree: Tree, reference: str, inputs: Sequence[tuple[Argument, ...]], seconds: int
-) -> Answer:
-    number, (module, _, name) = uuid.uuid4().hex, reference.partition(":")
-    calls = [as_call(arguments) for arguments in inputs]
-    request = (number, [*tree.search_path], limits_for(seconds), module, name, calls)
+    number, tree = len(trial.inputs), trial.tree
 
     def command(*files: str) -> list[str]:
         return [sys.executable, *tree.options, "-P", "-B", plain.__file__, *files]
 
-    longest = longest_for(len(inputs))
-    content = marshal.dumps(request)
-    found = answer_of(command, content, number, tree.folder, seconds, longest, show=False)
-    return answer_in(found, len(inputs))
-
-
-def longest_for(number: int) -> int:
-    return LONGEST_ANSWER * max(1, number)
-
-
-def answer_in(content: dict[str, Any], number: int) -> Answer:
+    longest = LONGEST_ANSWER * max(1, number)
+    content = answer_of(trial, request_for(trial), command, longest, show=show)
     try:
         return read_trial(content, number)
     except ValueError as error:
         raise TrialError(f"its answer is not valid: {error}") from error
 
 
-def ask(asked: Trial | Question, *, show: bool, longest: int = LONGEST_ANSWER) -> Any:
-    tree, command = asked.tree, partial(command_for, asked.tree, "trial")
-    content = pickle.dumps(asked)
-    return answer_of(command, content, asked.number, tree.folder, asked.seconds, longest, show=show)
+def ask(asked: Question) -> Any:
+    command = partial(command_for, asked.tree, "trial")
+    return answer_of(asked, pickle.dumps(asked), command, LONGEST_ANSWER, show=True)
 
 
 def answer_of(
-    command: Callable[[str, str], list[str]],
+    asked: Trial | Question,
     content: bytes,
-    number: str,
-    folder: Path,
-    seconds: int,
+    command: Callable[[str, str], list[str]],
     longest: int,
     *,
     show: bool,
@@ -455,6 +395,7 @@ def answer_of(
         request, answer = Path(directory, "ask"), Path(directory, "answer")
         request.write_bytes(content)
         started = command(str(request), str(answer))
+        folder, seconds = asked.tree.folder, asked.seconds
         status, text = run_limited(started, folder, environment(), seconds, show=show)
         if status is None:
             raise TimeOver(f"no answer after {seconds} seconds")
@@ -462,7 +403,7 @@ def answer_of(
             lines = text.splitlines()
             reason = f": {lines[-1]}" if lines else ""
             raise TrialError(f"its process stops with the exit code {status}{reason}")
-        return read_answer(answer, number, longest)
+        return read_answer(answer, asked.number, longest)
 
 
 def read_answer(file: Path, number: str, longest: int = LONGEST_ANSWER) -> dict[str, Any]:

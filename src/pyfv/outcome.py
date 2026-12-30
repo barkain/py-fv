@@ -81,25 +81,17 @@ def check_classes(model: Data, code: Data) -> None:
         check(model[RETURNED], code[RETURNED])
 
 
-def is_same(checked: Data, plain: Data) -> bool:
-    """Return True if a process without py-fv had the same outcome.
+def without_classes(outcome: Data, unknown: set[str]) -> Data:
+    """Return the same outcome, but py-fv cannot compare a value of an unknown class."""
 
-    Such a process does not know if a class is exactly the one in its source file. So for a class
-    that the checked process does not know, only the names can be equal.
-    """
+    def without(value: Data) -> Data:
+        if value["type"] != "record":
+            return value
+        if value["class"] in unknown:
+            return {"type": OTHER, "class": value["class"]}
+        return {**value, "fields": {name: without(part) for name, part in value["fields"].items()}}
 
-    def same(first: Data, second: Data) -> bool:
-        if first["type"] == OTHER:
-            return bool(first["class"] == second.get("class"))
-        if first["type"] != "record" or second["type"] != "record":
-            return first == second
-        old, new = first["fields"], second["fields"]
-        is_class = first["class"] == second["class"] and old.keys() == new.keys()
-        return is_class and all(same(old[name], new[name]) for name in old)
-
-    if RETURNED in checked and RETURNED in plain:
-        return same(checked[RETURNED], plain[RETURNED])
-    return checked == plain
+    return {RETURNED: without(outcome[RETURNED])} if RETURNED in outcome else outcome
 
 
 def is_different(model: Data, code: Data, path: Sequence[str] = ()) -> bool:

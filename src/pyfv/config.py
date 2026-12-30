@@ -164,15 +164,19 @@ def import_modules(project: Path, modules: list[str]) -> None:
     for module in modules:
         try:
             importlib.import_module(module)
-        except SystemExit as error:  # its exit code 0 would look like a successful check
-            raise ProgramError(f"The import of {module} stops the interpreter") from error
-        except Exception as error:
-            traceback.print_exception(error)
-            reason = f"{type(error).__name__}: {error}"
-            raise ProgramError(f"Cannot import {module}: {reason}") from error
+        except (SystemExit, Exception) as error:
+            if not isinstance(error, SystemExit):
+                traceback.print_exception(error)
+            raise import_problem(module, error) from error
     for module in modules:
         places = (project / f"{module.replace('.', '/')}{end}" for end in ("/__init__.py", ".py"))
         expected = next((file for file in places if file.is_file()), None)
         loaded = getattr(sys.modules.get(module), "__file__", None)
         if expected and (type(loaded) is not str or Path(loaded).resolve() != expected.resolve()):
             raise ProgramError(f"Python imports {module} from {loaded}, and not from {expected}")
+
+
+def import_problem(module: str, error: BaseException) -> ProgramError:
+    if isinstance(error, SystemExit):  # its exit code 0 would look like a successful check
+        return ProgramError(f"The import of {module} stops the interpreter")
+    return ProgramError(f"Cannot import {module}: {type(error).__name__}: {error}")

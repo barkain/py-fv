@@ -18,18 +18,7 @@ from pyfv.inputs import Input
 from pyfv.limits import SECONDS
 from pyfv.outcome import is_comparable, is_different, shown
 from pyfv.plain import RAISED, RETURNED, Data
-from pyfv.replay import (
-    CODE,
-    MODEL,
-    WITHOUT,
-    Answer,
-    Outcome,
-    TimeOver,
-    TrialError,
-    ask,
-    run_both,
-    run_twice,
-)
+from pyfv.replay import CODE, MODEL, Answer, Outcome, TimeOver, TrialError, ask, run_both, run_twice
 from pyfv.snapshot import Tree
 from pyfv.strict_json import read_as
 from pyfv.trial import UNKNOWN
@@ -113,8 +102,6 @@ class Subject:
         default_factory=lambda: {MODEL: {}, CODE: {}}
     )
     used: dict[str, dict[str, str]] = field(default_factory=lambda: {MODEL: {}, CODE: {}})
-    # The functions and inputs for which only a process without py-fv had another outcome.
-    plain: set[tuple[str, Row]] = field(default_factory=set)
     failures: list[Finding] = field(default_factory=list)  # runs without an answer
 
     @property
@@ -126,8 +113,6 @@ class Subject:
         for row, outcome in zip(rows, answer.outcomes, strict=True):
             known = self.outcomes[name].setdefault(row, [])
             if outcome not in known:
-                if answer.is_plain and len(known) == 1:
-                    self.plain.add((name, row))
                 known.append(outcome)
 
     def run_twice(self, rows: Sequence[Row], seconds: Callable[[], int]) -> bool:
@@ -170,8 +155,7 @@ class Subject:
         found = []
         for name, outcomes in ((MODEL, models), (CODE, codes)):
             if len(outcomes) > 1:  # at least one of them is not the correct one
-                then = WITHOUT if (name, row) in self.plain else "and then it"
-                reason = f"{name} {shown(outcomes[0])}, {then} {shown(outcomes[1])}"
+                reason = f"{name} {shown(outcomes[0])}, and then it {shown(outcomes[1])}"
                 found.append(Finding(MISMATCH, reason, row, model, code, is_unstable=True))
         for outcome in models:
             if problem := self.problem_with_model(row, outcome):
@@ -268,7 +252,7 @@ def is_over(left: Callable[[], int]) -> bool:
 def read_domain(tree: Tree, case: Case, seconds: int) -> Domain:
     if case.rules is not None:  # a test without them would look like a check of the rules
         raise RunError("the generated tests cannot check the rules of a case yet")
-    content = ask(Question(uuid.uuid4().hex, tree, case, seconds), show=True)
+    content = ask(Question(uuid.uuid4().hex, tree, case, seconds))
     try:
         found: Domain = read_as(Domain, content.get("domain"))
     except ValueError as error:

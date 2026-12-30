@@ -28,10 +28,9 @@ from test_replay import CODE, MODEL, NUMBER, ONE, run_code
 
 from pyfv import checker, inputs
 from pyfv.config import Case
-from pyfv.isolation import Untranslatable
+from pyfv.plain import OutcomeError, Watch
 from pyfv.replay import Replay
 from pyfv.strict_json import decode, encode
-from pyfv.trial import watch
 
 F = ("--only", "f")
 HEAD = "from typing import Annotated\nfrom annotated_types import Ge\n"
@@ -343,7 +342,7 @@ def test_no_place_for_the_monitor() -> None:
     for number in free:
         sys.monitoring.use_tool_id(number, "test")
     try:
-        with pytest.raises(Untranslatable, match="all places"), watch():
+        with pytest.raises(OutcomeError, match="all places"), Watch([]):
             pass
     finally:
         for number in free:

@@ -1,6 +1,7 @@
 """`pyproject.toml` says which methods a case needs. No change can make this weaker unnoticed."""
 
 import json
+import os
 import re
 import signal
 import subprocess
@@ -450,6 +451,25 @@ def test_a_file_with_the_name_of_a_python_module(
         if not (project / ".git").exists():
             commit(project)
     details = [OUTSIDE, "heapq.py takes the place of a Python module"]
+    assert compared(project) == (3, "MODEL NOT COMPARED", details)
+
+
+@pytest.mark.parametrize("versions", [(False, True), (True, False)])
+def test_a_file_in_another_folder_of_the_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, versions: tuple[bool, bool]
+) -> None:
+    """py-fv has already loaded `ipaddress` of Python. This does not hide the file."""
+    project = make(tmp_path, NUMBER + "return x", f"import urllib.parse\n\n{NUMBER}return x")
+    (project / "src").mkdir()
+    (project / "src/keep.txt").touch()
+    for has_file in versions:
+        (project / "src/ipaddress.py").unlink(missing_ok=True)
+        if has_file:
+            (project / "src/ipaddress.py").write_text("def ip_address(text):\n    return text\n")
+        if not (project / ".git").exists():
+            commit(project)
+    monkeypatch.setenv("PYTHONPATH", str(project / "src"), prepend=os.pathsep)
+    details = [OUTSIDE, "src/ipaddress.py takes the place of a Python module"]
     assert compared(project) == (3, "MODEL NOT COMPARED", details)
 
 

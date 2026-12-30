@@ -66,12 +66,13 @@ The table `testing` can change the plan:
 2. py-fv generates the inputs.
 3. The model and the code run in different processes with the same inputs.
 4. Both run again in new processes, with the inputs in the opposite order. So py-fv often notices a function that depends on an earlier call.
-5. Both run a third time, in processes without py-fv. For its own work, py-fv loads many modules of Python, for example `urllib.parse`. A program with only `import urllib` works then, but it fails in production. The third run shows this. The message contains the words "without py-fv".
-6. py-fv compares the results with their exact types. `True` and `1` are different.
-7. After a difference, py-fv looks for a simpler input with the same kind of failure, for at most 10 seconds. Then it runs this input again alone, three times in new processes. If the results are not exactly the same again, the function is not stable. Then py-fv keeps the original input.
-8. py-fv keeps each answer of each process, also from this search. All answers for one input must be equal. If the model raises an error for a simpler input, the result is `MISMATCH` and `MODEL_ERROR`. If a process stops itself, the result is `MISMATCH` and `ERROR`. Only a process that py-fv stops after the 10 seconds has no meaning.
+5. py-fv compares the results with their exact types. `True` and `1` are different.
+6. After a difference, py-fv looks for a simpler input with the same kind of failure, for at most 10 seconds. Then it runs this input again alone, two times in new processes. If the results are not exactly the same again, the function is not stable. Then py-fv keeps the original input.
+7. py-fv keeps each answer of each process, also from this search. All answers for one input must be equal. If the model raises an error for a simpler input, the result is `MISMATCH` and `MODEL_ERROR`. If a process stops itself, the result is `MISMATCH` and `ERROR`. Only a process that py-fv stops after the 10 seconds has no meaning.
 
-A case without a difference needs seven processes. For the billing example with 1000 inputs, this takes about 1.5 seconds.
+The two processes of a function are different on purpose. [The first one is like production](REPLAY.md#how-it-works), and the second one has more modules. So a missing `import` gives two results, and the function is not stable.
+
+A case without a difference needs five processes. For the billing example with 1000 inputs, this takes about 1.4 seconds.
 
 ## The results
 
@@ -125,4 +126,6 @@ Some parts of the modules above also use something else. `chdir` needs a folder.
 - **Saved inputs.** The command does not run [saved inputs](REPLAY.md#saved-inputs) as a part of the tests yet, and `--save` does not save the input of a failed test. But the same plan gives the same inputs again.
 - **The model alone.** The comparison is about the text of the model and of its modules. If another module of the project changes something for the model during the import, the comparison does not notice it. Examples are a name in one of these modules, or the precision of `decimal`.
 - **The environment.** The comparison with the base version does not contain the version of Python and the installed packages. Also, a model can use the present time or the time zone of the computer. [CI.md](CI.md#shared-code-in-a-monorepo) lists the files that need a review.
-- **Side effects.** Each function runs at least three times for each input. Nothing stops it from writing a file or using the network.
+- **An earlier input.** A process runs all inputs. If the first input loads a module, the module is there for all later ones. So a missing `import` can stay unnoticed.
+- **The start of a program.** `sys.argv` and `__main__` are not the ones of your program. If a function reads a file next to its start file, the test uses another folder. Use `__file__` of the module, or a parameter.
+- **Side effects.** Each function runs at least two times for each input. Nothing stops it from writing a file or using the network.
