@@ -126,6 +126,7 @@ If py-fv cannot do the check, the exit code is 2:
 | `The code and the model must be independent` | The model or a rule uses the production function, or this function uses the model. Write both independently. Otherwise the proof is trivial. |
 | `the program stops its process` | The import of the project ends Python, for example with `os._exit`. Remove this from the import. |
 | `the import of the project needs more than 300 seconds` | py-fv imports all registered modules of a version together. Perhaps one of them waits for another program. Remove this from the import. |
+| `the import of the project does something else in a new Python that only imports X` | X means something else, or its import fails, if Python did not load another module of your project before. Add the missing `import` to X, or remove the dependence. |
 | `Python imports X from Y, and not from Z` | Another package has the same name as a folder of your project. Rename the folder, or add `__init__.py` to it. This rule is also for the helpers and types of a model. |
 | `py-fv cannot read X` | The model or one of its types is outside the supported subset. For example, a limit comes from a data file or from an environment variable. Write the limit in the Python file. |
 

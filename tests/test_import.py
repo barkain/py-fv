@@ -4,6 +4,9 @@ py-fv loads many modules for its own work, and it starts Python with its own set
 production does not have them. So for a verdict, a second process is exactly the Python of the
 caller, and it imports the project before py-fv. Many examples use `urllib.parse`: py-fv loads it,
 but `import urllib` does not.
+
+One module of a project can also change what another one means. So there is a third kind of process,
+which only imports the module of the code, or only the one of the model.
 """
 
 import json
@@ -11,6 +14,7 @@ import os
 import py_compile
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +23,10 @@ from projects import git
 from test_process import run, write
 
 from pyfv import worker
-from pyfv.cli import FLAGS
+from pyfv.cli import options_of
 from pyfv.config import System, read_cases
 from pyfv.snapshot import Tree
-from pyfv.worker import Answer, Identity, without_differences
+from pyfv.worker import Answer, Identity, differences, without
 
 CASE = '[tool.pyfv.cases.{0}]\ncode = "{1}:f"\nmodel = "{2}:f"\n'
 HEAD = "def f(x: int) -> int:\n    return "
@@ -91,6 +95,19 @@ def test_a_system_with_another_operator(tmp_path: Path) -> None:
     tree = Tree(tmp_path, tmp_path, frozenset(), (str(tmp_path), *sys.path), tmp_path)
     systems = {name: System("s.tla", {"F": f"{name}:f"}) for name in ("impl", "policy")}
     found = worker.run(tree, {}, systems, compare=False).systems
+    assert found["impl"].untranslatable == f"{worker.DEPENDS} that only imports impl"
+    assert found["policy"].untranslatable is None
+
+
+def test_an_operator_after_another_one(tmp_path: Path) -> None:
+    """Only a new Python with both modules shows the difference."""
+    both = CODE.replace("if not", "if 'policy' in sys.modules and not")
+    write(
+        tmp_path, {**FILES, "impl.py": both, "s.tla": "---- MODULE s ----\nCONSTANT F(_)\n====\n"}
+    )
+    tree = Tree(tmp_path, tmp_path, frozenset(), (str(tmp_path), *sys.path), tmp_path)
+    systems = {name: System("s.tla", {"F": f"{name}:f"}) for name in ("policy", "impl")}
+    found = worker.run(tree, {}, systems, compare=False).systems
     assert found["impl"].untranslatable == worker.DEPENDS
     assert found["policy"].untranslatable is None
 
@@ -111,10 +128,10 @@ def test_a_difference_removes_the_result(tmp_path: Path, part: str) -> None:
     write(tmp_path, {**FILES, "impl.py": f"{HEAD}x\n"})
     tree = Tree(tmp_path, tmp_path, frozenset(), (str(tmp_path), *sys.path), tmp_path)
     found = worker.run(tree, read_cases(tmp_path), {}, compare=False)
-    assert without_differences(found, found) == found
-    parts = {"cases": found.cases, "identities": found.identities, "systems": {}}
+    assert differences(found, found) == {}
+    parts = {"cases": found.cases, "identities": found.identities, "systems": {}, "meanings": {}}
     other = Answer(**{**parts, part: {}}, described={})  # type: ignore[arg-type]
-    after = without_differences(found, other)
+    after = without(found, differences(found, other))
     assert after.cases["c"].untranslatable == worker.DEPENDS
     files = found.identities["c"].files
     assert after.identities["c"] == Identity(files=files, problem=worker.DEPENDS)
@@ -162,6 +179,8 @@ SETTINGS = {
     "a variable for git": "os.getenv('GIT_LFS_SKIP_SMUDGE')",
     "a safe path": "sys.flags.safe_path",
     "no bytecode": "sys.dont_write_bytecode",
+    "a folder for bytecode": "sys.pycache_prefix",
+    "a file for bytecode": "(not __cached__.startswith(os.path.dirname(__file__)))",
 }
 
 
@@ -172,7 +191,9 @@ def test_a_setting_of_pyfv_changes_the_import(tmp_path: Path, setting: str, meth
     cases = f'{FILES["pyproject.toml"]}require = ["{method}"]\n'
     write(tmp_path, {**FILES, "impl.py": code, "pyproject.toml": cases})
     status, output = start("-m", "pyfv.cli", str(tmp_path))
-    assert ("c: NOT TRANSLATABLE" if method == "prove" else "c: FAILED (generated") in output
+    # Without a difference between the two processes, the solvers find the wrong result.
+    seen = "FAILED (0/1" if setting.endswith("for bytecode") else "NOT TRANSLATABLE"
+    assert (f"c: {seen}" if method == "prove" else "c: FAILED (generated") in output
     assert status == 1
 
 
@@ -185,18 +206,52 @@ def test_the_options_of_the_caller(tmp_path: Path) -> None:
     assert status == 0
 
 
-SEEN = f"""
+@pytest.mark.parametrize(
+    ("command", "options"),
+    [
+        ("python -m pyfv.cli . -O", ""),
+        ("python -um pyfv.cli . -O", "-u"),
+        ("python -B -c code -O", "-B"),
+        ("python -Bqc code -O", "-Bq"),
+        ("python -BWerror -Xdev -uWignore -m pyfv.cli", "-BWerror -Xdev -uWignore"),
+        ("python -W error -BX dev -m pyfv.cli", "-W error -BX dev"),
+        ("python --check-hash-based-pycs never -S a.py -O", "--check-hash-based-pycs never -S"),
+        ("python -E - -O", "-E"),
+        ("python", ""),
+    ],
+)
+def test_the_options_in_a_command(command: str, options: str) -> None:
+    assert options_of(command.split()) == options.split()
+
+
+@pytest.mark.parametrize("variables", [{}, {"PYTHONINSPECT": "1"}])
+def test_an_interactive_python(tmp_path: Path, variables: dict[str, str]) -> None:
+    """After an error, such a process would wait for a person."""
+    write(tmp_path, FILES)
+    options = [] if variables else ["-i"]
+    code = f"from pyfv.cli import main; import os; os._exit(main([{str(tmp_path)!r}]))"
+    status, output = start(*options, "-c", code, **variables)
+    assert "py-fv does not support the option -i of Python" in output
+    assert status == 2
+
+
+SEEN = """
 import sys
-FLAGS = {[*FLAGS]}
-"""
-SEEN += """
 names = sorted(sys.modules)
+def deepest(n=1):
+    try:
+        return deepest(n + 1)
+    except RecursionError:
+        return n
+depth = deepest()
 import json, os, threading
 from pathlib import Path
-flags = {name: getattr(sys.flags, name) for name in FLAGS}
 seen = {
     "modules": names,
-    "flags": flags,
+    "depth": depth,
+    "flags": str(sys.flags),
+    "buffers": [file.write_through for file in (sys.stdout, sys.stderr)],
+    "cache": [sys.pycache_prefix, __cached__, __spec__.cached],
     "variables": dict(os.environ),
     "bytecode": sys.dont_write_bytecode,
     "hooks": [len(sys.meta_path), len(sys.path_hooks)],
@@ -210,17 +265,31 @@ with (Path(__file__).parent / "seen").open("a") as file:
 """
 
 
-@pytest.mark.parametrize("options", [(), ("-X", "dev"), ("-I",), ("-O", "-b", "-W", "error")])
+@pytest.mark.parametrize(
+    "options",
+    [
+        (),
+        ("-X", "dev"),
+        ("-I",),
+        ("-S",),
+        ("-uqO", "-b", "-W", "error"),
+        ("-X", "pycache_prefix=cache", "-B"),
+    ],
+)
 def test_the_second_process_is_the_python_of_the_caller(
     tmp_path: Path, options: tuple[str, ...]
 ) -> None:
     """The start file is different. Everything else that a module sees is the same."""
     main = f"import sys\nsys.path.insert(0, {str(tmp_path)!r})\nimport impl\n"
     write(tmp_path, {**FILES, "impl.py": f"{SEEN}\n{HEAD}x\n", "main.py": main})
-    assert start(*options, str(tmp_path / "main.py"), OWN="1") == (0, "")
-    assert start(*options, "-m", "pyfv.cli", str(tmp_path), OWN="1")[0] == 0
-    alone, first, second = map(json.loads, (tmp_path / "seen").read_text().splitlines())
-    assert second == alone
+    # With `-S`, Python does not find py-fv, so the path contains it.
+    places = os.pathsep.join(path for path in sys.path if path.endswith(("src", "-packages")))
+    own = {"OWN": "1"} | ({"PYTHONPATH": places} if "-S" in options else {})
+    assert start(*options, str(tmp_path / "main.py"), **own) == (0, "")
+    status, output = start(*options, "-m", "pyfv.cli", str(tmp_path), **own)
+    assert status == 0, output
+    alone, first, *others = map(json.loads, (tmp_path / "seen").read_text().splitlines())
+    assert others == [alone, alone]
     assert first != alone
 
 
@@ -304,3 +373,130 @@ def test_an_import_hook_and_the_old_model(tmp_path: Path, monkeypatch: pytest.Mo
     old = {"impl.py": f"{HEAD}x\n", "policy.py": model, file: f"{RATES}\n"}
     found = old_model(project, old, {file: f"{RATES} + 1\n"})
     assert found["agrees"] is True, found
+
+
+# --- Each side alone -------------------------------------------------------------------------
+
+
+# With this code, `rates.py` hides the file that the model uses alone. Only the model is correct.
+HIDDEN = {
+    "impl.py": f"from rates import adjust\n\n{HEAD}adjust(x)\n",
+    "policy.py": f"import os, sys\n{OTHER_FOLDER}from rates import adjust\n\n{HEAD}adjust(x)\n",
+}
+
+
+@pytest.mark.parametrize("method", ["prove", "test"])
+def test_the_code_hides_a_file_of_the_model(tmp_path: Path, method: str) -> None:
+    cases = f'{FILES["pyproject.toml"]}require = ["{method}"]\n'
+    write(tmp_path, {**FILES, **HIDDEN, "pyproject.toml": cases})
+    code, output = run(tmp_path)
+    file = tmp_path.resolve() / "legacy" / "rates.py"
+    if method == "prove":
+        assert f"{worker.DEPENDS} that only imports policy; rates is then {file}" in output
+    else:
+        assert "the model: rates is not the file that py-fv checked" in output
+    assert "PROVED" not in output
+    assert "c: TESTED" not in output
+    assert code != 0
+
+
+@pytest.mark.parametrize("part", ["f", "rule"])
+def test_the_code_changes_a_function_of_the_model(tmp_path: Path, part: str) -> None:
+    """All files are the same. Only the goals show the difference."""
+    steps = "".join(
+        f"def {name}(x: int) -> int:\n    return x + {n}\n\n"
+        for name, n in {"f": 1, "rule": 1, "other": 2}.items()
+    )
+    change = f"import sys, steps\nif 'impl' not in sys.modules:\n    steps.{part} = steps.other\n"
+    names = "from steps import f as step, rule as limit\n"
+    rule = "def rule(y: int, x: int) -> bool:\n    return y <= limit(x)\n"
+    files = {**FILES, "impl.py": f"{HEAD}x + 1\n", "steps.py": steps}
+    files["policy.py"] = f"{change}{names}\n{HEAD}step(x)\n\n{rule}"
+    files["pyproject.toml"] += 'rules = "policy:rule"\n'
+    write(tmp_path, files)
+    code, output = run(tmp_path)
+    assert f"c: NOT TRANSLATABLE\n  {worker.DEPENDS} that only imports policy" in output
+    assert code == 1
+
+
+def test_a_model_hides_a_file_of_the_code(tmp_path: Path) -> None:
+    """An operator of a system is a side too."""
+    write(tmp_path, {**FILES, "impl.py": HIDDEN["policy.py"], "policy.py": HIDDEN["impl.py"]})
+    write(tmp_path, {"s.tla": "---- MODULE s ----\nCONSTANT F(_), G(_)\n====\n"})
+    tree = Tree(tmp_path, tmp_path, frozenset(), (str(tmp_path), *sys.path), tmp_path)
+    systems = {
+        "both": System("s.tla", {"F": "policy:f", "G": "impl:f"}),
+        "one": System("s.tla", {"F": "policy:f"}),
+    }
+    found = worker.run(tree, {}, systems, compare=False).systems
+    assert found["one"].untranslatable is None
+    assert f"{worker.DEPENDS} that only imports impl" in str(found["both"].untranslatable)
+
+
+def test_a_case_hides_a_file_of_another_case(tmp_path: Path) -> None:
+    cases = CASE.format("a", "a", "a_policy") + FILES["pyproject.toml"]
+    files = {**FILES, "a.py": HIDDEN["impl.py"], "impl.py": HIDDEN["policy.py"]}
+    write(tmp_path, {**files, "pyproject.toml": cases, "a_policy.py": f"{HEAD}x\n"})
+    code, output = run(tmp_path)
+    assert "a: PROVED" in output
+    assert f"c: NOT TRANSLATABLE\n  {worker.DEPENDS} that only imports impl; rates is" in output
+    assert code == 1
+
+
+def test_two_cases_with_different_texts(tmp_path: Path) -> None:
+    """py-fv gives a number to each text. It must not depend on the other cases."""
+    files = {"pyproject.toml": ""}
+    for name in ("a", "b"):
+        files["pyproject.toml"] += CASE.format(name, name, f"{name}_policy")
+        kind = f"from typing import Literal\n\ndef f(x: Literal['no', '{name}']) -> bool:\n"
+        text = f"{kind}    return x == '{name}'\n"
+        files |= {f"{name}.py": text, f"{name}_policy.py": text}
+    write(tmp_path, files)
+    code, output = run(tmp_path)
+    assert output == "a: PROVED (1/1 goals)\nb: PROVED (1/1 goals)\n"
+    assert code == 0
+
+
+def test_a_module_in_a_zip_file(tmp_path: Path) -> None:
+    """py-fv cannot read this module. The other case keeps its result."""
+    cases = CASE.format("a", "a", "policy") + FILES["pyproject.toml"]
+    code = OTHER_FOLDER.replace("legacy", "code.zip")
+    code = f"import os, sys\n{code}from zipped import adjust\n\n{HEAD}adjust(x)\n"
+    write(tmp_path, {**FILES, "pyproject.toml": cases, "a.py": f"{HEAD}x\n", "impl.py": code})
+    with zipfile.ZipFile(tmp_path / "code.zip", "w") as archive:
+        archive.writestr("zipped.py", RATES)
+    status, output = start("-B", "-m", "pyfv.cli", str(tmp_path))
+    assert "a: PROVED" in output
+    assert "c: NOT TRANSLATABLE" in output
+    assert status == 1
+
+
+def test_a_model_that_needs_the_code(tmp_path: Path) -> None:
+    code = f"import os, sys\n{OTHER_FOLDER}{HEAD}x + 1\n"
+    files = {**FILES, "impl.py": code, "policy.py": HIDDEN["impl.py"]}
+    del files["rates.py"]
+    write(tmp_path, files)
+    status, output = run(tmp_path)
+    assert "that only imports policy; Cannot import policy: ModuleNotFoundError" in output
+    assert status == 1
+
+
+def test_a_link_in_the_old_model(tmp_path: Path) -> None:
+    """Only links change. The old model needs its old link, and the code needs its new one."""
+    for name, end in {"a": "", "b": " + 1", "c": "", "d": " + 1"}.items():
+        write(tmp_path, {f"lib/{name}.py": f"{RATES}{end}\n"})
+    texts = {name: f"from {name} import adjust\n\n{HEAD}adjust(x)\n" for name in ("rates", "fees")}
+    write(tmp_path, {**FILES, "impl.py": texts["fees"], "policy.py": texts["rates"]})
+    links = {tmp_path / "rates.py": ("lib/a.py", "lib/b.py")}
+    links |= {tmp_path / "fees.py": ("lib/c.py", "lib/d.py")}
+    for version in (0, 1):
+        for link, targets in links.items():
+            link.unlink(missing_ok=True)
+            link.symlink_to(targets[version])
+        if version == 0:
+            for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
+                git(tmp_path, *command)
+    status, output = run(tmp_path, "--base", "main")
+    assert "c: PROVED" in output
+    assert "The new code does not agree with the old specification" in output
+    assert status == 3

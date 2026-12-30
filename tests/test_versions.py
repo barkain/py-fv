@@ -158,7 +158,7 @@ def test_the_same_file_in_another_package(make: Make, extra: str) -> None:
 
 
 @pytest.mark.parametrize("part", ["helper", "type"])
-def test_the_code_chooses_an_installed_file(make: Make, tmp_path: Path, part: str) -> None:
+def test_the_project_chooses_an_installed_file(make: Make, tmp_path: Path, part: str) -> None:
     """Both versions have the same environment, but not the same `sys.path`."""
     fee = "from typing import Annotated\nfrom annotated_types import Ge\n"
     fee += "Fee = Annotated[int, Ge({})]\ndef fee(n: int) -> int:\n    return {}\n"
@@ -167,13 +167,13 @@ def test_the_code_chooses_an_installed_file(make: Make, tmp_path: Path, part: st
         folder.mkdir(parents=True)
         (folder / "fees.py").write_text(fee.format(low, value))
     kind, call = ("int", "fee(n)") if part == "helper" else ("Fee", "n")
-    policy = f"from fees import Fee, fee\n\ndef charge(n: {kind}) -> int:\n    return {call}\n"
+    head = f"import start\nfrom fees import Fee, fee\n\ndef charge(n: {kind}) -> int:\n    return "
     path = f"import sys\nsys.path.insert(0, {str(tmp_path)!r} + '/{{}}/site-packages')\n"
-    impl = f"{path}from fees import Fee\n\ndef charge(n: {kind}) -> int:\n    return {{}}\n"
-    repository = make({"impl.py": impl.format("old", "max(n, 0)"), "policy.py": policy})
+    files = {"impl.py": f"{head}max(n, 0)\n", "start.py": path.format("old")}
+    repository = make({**files, "policy.py": f"{head}{call}\n"})
     repository.commit()
     repository.unchanged()
-    repository.add({"impl.py": impl.format("new", "n")})
+    repository.add({"impl.py": f"{head}n\n", "start.py": path.format("new")})
     code, output = repository.check()
     assert code == 3, output
     assert "c: PROVED" in output

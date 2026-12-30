@@ -174,7 +174,8 @@ def test_compare_real_imports_in_both_trees(tmp_path: Path, mode: str) -> None:
     models.mkdir(parents=True)
     register(app, "impl:charge", "models.policy:charge")
     (models / "policy.py").write_text(
-        "from prices import charge as price\ndef charge(n: int) -> int: return price(n)\n"
+        ("import start\n" if mode == "implementation" else "")
+        + "from prices import charge as price\ndef charge(n: int) -> int: return price(n)\n"
     )
     for i, sub in enumerate(("a", "b"), 1):
         (tmp_path / sub).mkdir()
@@ -189,12 +190,14 @@ def test_compare_real_imports_in_both_trees(tmp_path: Path, mode: str) -> None:
             (app / "prices.py").write_text(price(extra))
         else:
             package = mode == "package"
-            target = models / "__init__.py" if package else app / "impl.py"
+            target = models / "__init__.py" if package else app / "start.py"
             target.write_text(
                 "import sys\nfrom pathlib import Path\n"
                 f"sys.path.insert(0, str(Path(__file__).resolve().parents[{2 if package else 1}]"
-                f" / '{sub}'))\n" + ("" if package else price(extra))
+                f" / '{sub}'))\n"
             )
+            if not package:
+                (app / "impl.py").write_text(f"import start\n{price(extra)}")
 
     impl = app / "impl.py"
     impl.write_text(price(1))

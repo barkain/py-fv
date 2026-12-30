@@ -9,11 +9,14 @@ there is no call, and `worker.py` translates the project.
 Other parts of py-fv can import this file.
 """
 
-import _frozen_importlib as frozen
-import _frozen_importlib_external as external
-import marshal
-import os
 import sys
+
+STARTED_WITH = {*sys.modules}  # Python itself loaded these modules
+
+import _frozen_importlib as frozen  # noqa: E402
+import _frozen_importlib_external as external  # noqa: E402
+import marshal  # noqa: E402
+import os  # noqa: E402
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -97,7 +100,6 @@ def set_limits(limits: dict[int, int]) -> None:
         _, most = resource.getrlimit(kind)
         limit = limit if most == resource.RLIM_INFINITY else min(limit, most)
         resource.setrlimit(kind, (limit, limit))
-    del sys.modules["resource"]  # the project must import it itself
 
 
 # --- The files of another version ------------------------------------------------------------
@@ -227,6 +229,8 @@ class Run:
         self.module: str | None = None  # its import failed
         self.error: BaseException | None = None  # the last one
         self.failure: str | None = None  # the reason why the outcomes have no meaning
+        self.before = [*sys.meta_path], [*sys.path_hooks], sys.pycache_prefix
+        self.limit = sys.getrecursionlimit()
 
 
 class Watch:
@@ -237,10 +241,12 @@ class Watch:
     calculate the results later.
     """
 
-    def __init__(self, started: "list[CodeType]") -> None:
-        self.started = started
+    def __init__(self, started: "list[CodeType]", *, is_active: bool = True) -> None:
+        self.started, self.is_active = started, is_active
 
     def __enter__(self) -> None:
+        if not self.is_active:
+            return
         monitoring, started = sys.monitoring, self.started
         known: set[int] = set()  # equal functions of two files are not the same object
         free = [number for number in range(6) if not monitoring.get_tool(number)]
@@ -260,40 +266,64 @@ class Watch:
         monitoring.restart_events()  # an earlier block can have the same function
 
     def __exit__(self, *_: object) -> None:
+        if not self.is_active:
+            return
         sys.monitoring.set_events(self.tool, 0)
         sys.monitoring.free_tool_id(self.tool)
 
 
-def main(request: str, answer: str) -> None:
+def prepare(request: str) -> "tuple[Run, dict[str, Any]]":
+    """Do everything before the import. The project must not see any of it."""
     with open(request, "rb") as file:
         asked = marshal.load(file)
-    run, process = Run(), os.getpid()
     sys.argv[:] = ["pyfv"]
     if not asked["is_alone"]:
         load_pyfv(asked["own_path"])
     if asked["limits"]:
         set_limits(asked["limits"])
-    finders, hooks = [*sys.meta_path], [*sys.path_hooks]
-    prefix, limit = sys.pycache_prefix, sys.getrecursionlimit()
+    run = Run()
     enter(asked["path"], Copy(*asked["copy"]) if asked["copy"] else None)
-    # Python does not notice each change of a file, so it can use old bytecode. This folder is new,
-    # so Python compiles the source of each module again.
-    sys.pycache_prefix = f"{request}.cache"
-    try:
-        if asked["function"] is None:
-            import_all(run, asked["modules"])
-        else:
-            note_units(run)
-            run_project(run, asked)
-    except OutcomeError as error:
-        run.failure = str(error)
-    if os.getpid() != process:  # `os.fork` made a second process
-        os._exit(1)
-    # From here, the project does not run any more. It could change these values. For example, some
-    # tools change the code of each module during its import, and py-fv must stay the same.
-    sys.meta_path[:], sys.path_hooks[:], sys.pycache_prefix = finders, hooks, prefix
+    compile_each_source()
+    if asked["function"] is not None:
+        note_units(run)
+    if asked["is_alone"]:  # for example, Python does not load `os` with the option `-S`
+        for name in {*sys.modules} - STARTED_WITH:
+            del sys.modules[name]
+    return run, asked
+
+
+GET_CODE = external.SourceLoader.get_code
+LIBRARY = os.path.dirname(os.__file__)  # py-fv never translates a function of these files
+
+
+def compile_each_source() -> None:
+    """Never use old bytecode, and write no new one.
+
+    Python does not notice each change of a file. There are settings for this too, but the project
+    can read them.
+    """
+
+    def get_code(self: "Any", name: str) -> "CodeType | None":
+        path = self.get_filename(name)
+        own = f"{LIBRARY}/{name.replace('.', '/')}"
+        if path in (f"{own}.py", f"{own}/__init__.py"):
+            return GET_CODE(self, name)
+        code: CodeType = self.source_to_code(self.get_data(path), path)
+        return code
+
+    external.SourceLoader.get_code = get_code  # type: ignore[method-assign, assignment]
+
+
+def finish(run: Run, asked: "dict[str, Any]", request: str, answer: str) -> None:
+    """Load py-fv, and check what happened. From here, the project does not run any more.
+
+    It could change these values. For example, some tools change the code of each module during its
+    import, and py-fv must stay the same.
+    """
+    sys.meta_path[:], sys.path_hooks[:], sys.pycache_prefix = run.before
+    external.SourceLoader.get_code = GET_CODE  # type: ignore[method-assign]
     sys.path_importer_cache.clear()
-    sys.setrecursionlimit(limit)
+    sys.setrecursionlimit(run.limit)
     if asked["is_alone"]:
         load_pyfv(asked["own_path"])
     sys.path[:] = asked["path"]
@@ -329,15 +359,8 @@ def note_units(run: Run) -> None:
     sys.addaudithook(note)
 
 
-def run_project(run: Run, asked: "dict[str, Any]") -> None:
-    is_alone, (module, name) = asked["is_alone"], asked["function"]
-    if is_alone:
-        with Watch(run.at_import):
-            import_all(run, asked["modules"])
-    else:  # here, a module can call its own function during the import
-        import_all(run, asked["modules"])
-    if run.module is not None:
-        return
+def call(run: Run, asked: "dict[str, Any]") -> None:
+    module, name = asked["function"]
     run.function = getattr(sys.modules.get(module), name, None)
     if run.function is None:
         return
@@ -345,21 +368,12 @@ def run_project(run: Run, asked: "dict[str, Any]") -> None:
         if known in sys.modules:
             run.names[known] = {**getattr(sys.modules[known], "__dict__", {})}
     limit, less = sys.getrecursionlimit(), 0
-    if is_alone:
+    if asked["is_alone"]:
         sys.setrecursionlimit(limit + MORE)
     else:
         less = min(LESS, limit // 2)  # the project can have a very low limit
     with Watch(run.at_call):
         call_all(run, asked, less)
-
-
-def import_all(run: Run, modules: list[str]) -> None:
-    for module in modules:
-        try:
-            __import__(module)
-        except BaseException as error:
-            run.module, run.error = module, error
-            return
 
 
 def call_all(run: Run, asked: "dict[str, Any]", frames: int) -> None:
@@ -389,4 +403,24 @@ def outcome_of(
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    # No function starts the import. Python limits how many functions call each other, so the import
+    # must be exactly as deep as in a program.
+    request, answer = sys.argv[1:]
+    run, asked = prepare(request)
+    process, has_call = os.getpid(), asked["function"] is not None
+    try:
+        # In the second run, a module can call its own function during the import.
+        with Watch(run.at_import, is_active=has_call and asked["is_alone"]):
+            for module in asked["modules"]:
+                try:
+                    __import__(module)
+                except BaseException as error:
+                    run.module, run.error = module, error
+                    break
+        if has_call and run.module is None:
+            call(run, asked)
+    except OutcomeError as error:
+        run.failure = str(error)
+    if os.getpid() != process:  # `os.fork` made a second process
+        os._exit(1)
+    finish(run, asked, request, answer)

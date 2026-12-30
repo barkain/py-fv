@@ -10,6 +10,11 @@ module is not loaded yet, or if a variable of the environment is set. So for a v
 processes translate the project. The first one has the settings of py-fv, and it loads py-fv before
 the project. The second one is exactly the Python of the caller, and it loads py-fv after the
 project. Both answers must be equal.
+
+Both processes import all modules, and one of them can change what another one means. So there is
+also a new Python for each side of a case. It imports only the module of the code, or only the ones
+of the model. This side must have the same meaning there. Then the proof is about the program and
+the model as they are alone.
 """
 
 import hashlib
@@ -23,7 +28,7 @@ import tempfile
 import traceback
 from collections.abc import Callable, Iterable
 from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
@@ -45,7 +50,7 @@ from pyfv.dependencies import imported_with, is_from_library, uses_outside
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.limits import limit_resources, limits_for, run_limited
-from pyfv.plain import Run
+from pyfv.plain import Run, compile_each_source
 from pyfv.proving import Translation, fields_of, goals_for, parameters_of, translation_of
 from pyfv.snapshot import (
     Snapshot,
@@ -60,7 +65,7 @@ from pyfv.snapshot import (
 from pyfv.source import Module, function_node, load, package_of
 from pyfv.strict_json import decode, encode, read_as
 from pyfv.tla import Operators, operators_of
-from pyfv.translate import fresh, rules_of
+from pyfv.translate import fresh, own_texts, rules_of
 from pyfv.witness import Parameter
 
 type Cases = dict[str, Case]
@@ -86,6 +91,7 @@ type Described = dict[str, Specification]
 
 DEPENDS = "the import of the project does something else in a new Python"
 LONGEST_IMPORT = 300  # seconds, for all modules of a project together
+RUNNING = set[subprocess.Popen[bytes]]()  # the processes that other threads wait for
 type Digests = dict[str, tuple[str, str]]  # module -> its file and the hash of its text
 type Places = dict[str, tuple[str, str]]  # reference -> the file and the name of the function
 
@@ -113,10 +119,29 @@ class Identity:
 
 
 @dataclass(frozen=True, slots=True)
+class Side:
+    """One function of a case or of a system. A new Python imports only its modules."""
+
+    owner: str  # for example `case billing`
+    modules: tuple[str, ...]
+    content: Case | System  # with this function in each place
+
+
+@dataclass(frozen=True, slots=True)
+class Meaning:
+    """Everything that a proof reads for one side."""
+
+    digest: str | None = None  # of the goals which compare the function with itself
+    files: Digests = field(default_factory=dict)
+    problem: str | None = None  # why there is no meaning
+
+
+@dataclass(frozen=True, slots=True)
 class Answer:
     cases: dict[str, Translation]
     identities: dict[str, Identity]
     systems: dict[str, Operators]
+    meanings: dict[str, Meaning]
     described: Described | str  # a text says why py-fv cannot compare this version
 
 
@@ -143,52 +168,135 @@ def run(
     `compare` also describes all cases and systems that the version registers. `seconds` also sets
     the other limits of `--replay`.
     """
-    asked = pickle.dumps((tree, cases, systems, compare, seconds))
+    sides = sides_of(cases, systems)
+    asked = pickle.dumps((tree, cases, systems, sides, compare, seconds))
     command = partial(command_for, tree, "worker")
     found = translate(tree, asked, command, variables_of(tree), show=show, seconds=seconds)
     proofs = {name for name, case in cases.items() if PROVE in case.require}
     is_complete = found.cases.keys() == proofs and found.identities.keys() == {*cases}
-    if not is_complete or found.systems.keys() != {*systems}:
+    if not is_complete or found.systems.keys() != {*systems} or found.meanings.keys() != {*sides}:
         raise ProgramError("the worker did not translate all cases and systems")
     if not (cases or systems):  # then there is no verdict
         return found
-    content = pickle.dumps((tree, cases, systems))
-    modules = modules_of(cases, systems)
+    groups: dict[tuple[str, ...], dict[str, Side]] = {}
+    for name, side in sides.items():
+        groups.setdefault(side.modules, {})[name] = side
+    # Only the checker needs this. In a worker, its modules could hide a file of the project.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        modules = modules_of(cases, systems)
+        together = pool.submit(translate_plain, tree, modules, cases, systems, {}, seconds)
+        alone = pool.map(lambda part: meanings_alone(tree, part, seconds), groups.values())
+        try:
+            second = together.result()
+            meanings = {name: found for part in alone for name, found in part.items()}
+        except ProgramError as error:
+            raise ProgramError(f"In a new Python without py-fv: {error}") from error
+        finally:  # a signal can stop this, for example SIGTERM
+            pool.shutdown(wait=False, cancel_futures=True)
+            for process in [*RUNNING]:
+                process.kill()
+    return without(found, differences(found, second) | other_meanings(found, sides, meanings))
+
+
+def sides_of(cases: Cases, systems: Systems) -> dict[str, Side]:
+    """Return each function that needs a new Python of its own.
+
+    In a generated test, the first run of a function is already such a process.
+    """
+    found: dict[str, Side] = {}
+    proofs = {name: case for name, case in cases.items() if PROVE in case.require}
+    for name, case in proofs.items():
+        code = replace(case, model=case.code, rules=None)
+        model = replace(case, code=case.model)
+        for part, content in (("code", code), ("model", model)):
+            modules = modules_of({name: content}, {})
+            found[f"case {name}: {part}"] = Side(f"case {name}", modules, content)
+    for name, system in systems.items():
+        for operator, reference in system.operators.items():
+            one = replace(system, operators={operator: reference})
+            owner = f"system {name}"
+            found[f"{owner}: {operator}"] = Side(owner, modules_of({}, {name: one}), one)
+    return found
+
+
+def translate_plain(
+    tree: Tree,
+    modules: tuple[str, ...],
+    cases: Cases,
+    systems: Systems,
+    sides: dict[str, Side],
+    seconds: int | None,
+) -> Answer:
+    """Do the work in exactly the Python of the caller. It imports only these modules."""
+    content = pickle.dumps((tree, cases, systems, sides))
     asked = plain_request(
-        tree, "pyfv.worker", content, seconds, is_alone=True, modules=modules, function=None
+        tree, "pyfv.worker", content, seconds, is_alone=True, modules=[*modules], function=None
     )
+    command = partial(plain_command, tree, is_alone=True)
+    return translate(tree, asked, command, variables_of(tree, is_alone=True), seconds=seconds)
+
+
+def meanings_alone(tree: Tree, sides: dict[str, Side], seconds: int | None) -> dict[str, Meaning]:
+    """Return the meaning of sides with the same modules, in a new Python without other modules."""
+    [modules] = {side.modules for side in sides.values()}
     try:
-        command = partial(plain_command, tree, is_alone=True)
-        alone = translate(tree, asked, command, variables_of(tree, is_alone=True), seconds=seconds)
+        return translate_plain(tree, modules, {}, {}, sides, seconds).meanings
     except ProgramError as error:
-        raise ProgramError(f"In a new Python without py-fv: {error}") from error
-    return without_differences(found, alone)
+        return dict.fromkeys(sides, Meaning(problem=str(error)))
 
 
-def modules_of(cases: Cases, systems: Systems) -> list[str]:
-    """Return all modules. The code comes first, because in production nobody imports the models."""
-    found = [case.code for case in cases.values()]
-    found += [reference for case in cases.values() for reference in case.references]
+def modules_of(cases: Cases, systems: Systems) -> tuple[str, ...]:
+    found = [reference for case in cases.values() for reference in case.references]
     found += [reference for system in systems.values() for reference in system.operators.values()]
-    return [*dict.fromkeys(reference.partition(":")[0] for reference in found)]
+    return tuple(dict.fromkeys(reference.partition(":")[0] for reference in found))
 
 
-def without_differences(first: Answer, second: Answer) -> Answer:
-    """Remove each result that depends on the process."""
-    cases, identities, systems = {**first.cases}, {**first.identities}, {**first.systems}
+def differences(first: Answer, second: Answer) -> dict[str, str]:
+    """Return a reason for each case and each system that depends on the process."""
+    reasons = {}
     for name, identity in first.identities.items():
-        other, case, again = second.identities.get(name), cases.get(name), second.cases.get(name)
-        if other != identity or again != case:
-            files = other.files.items() - identity.files.items() if other else ()
-            places = [f"{module} is then {file}" for module, (file, _) in sorted(files)]
-            reason = "; ".join([DEPENDS, *places])
-            identities[name] = Identity(files=identity.files, problem=reason)
-            if case is not None:
-                cases[name] = Translation(untranslatable=reason)
+        is_same_case = second.cases.get(name) == first.cases.get(name)
+        if not is_same_case or second.identities.get(name) != identity:
+            reasons[f"case {name}"] = DEPENDS
     for name, operators in first.systems.items():
         if second.systems.get(name) != operators:
-            systems[name] = Operators(untranslatable=DEPENDS)
-    return Answer(cases, identities, systems, first.described)
+            reasons[f"system {name}"] = DEPENDS
+    return reasons
+
+
+def other_meanings(
+    first: Answer, sides: dict[str, Side], alone: dict[str, Meaning]
+) -> dict[str, str]:
+    """Return a reason for each owner of a side that depends on the modules of other sides."""
+    reasons: dict[str, str] = {}
+    for name, side in sides.items():
+        own, other = first.meanings[name], alone.get(name, Meaning())
+        if own != other:
+            files = sorted(other.files.items() - own.files.items())
+            parts = [f"{DEPENDS} that only imports {', '.join(side.modules)}"]
+            parts += [other.problem] if other.problem else []
+            parts += [f"{module} is then {file}" for module, (file, _) in files]
+            reasons.setdefault(side.owner, "; ".join(parts))
+    return reasons
+
+
+def without(answer: Answer, reasons: dict[str, str]) -> Answer:
+    """Replace each result with the reason why there is none. The files stay known.
+
+    A case that already has a reason keeps it.
+    """
+    cases, identities, systems = {**answer.cases}, {**answer.identities}, {**answer.systems}
+    for name, identity in answer.identities.items():
+        if reason := reasons.get(f"case {name}"):
+            identities[name] = Identity(files=identity.files, problem=reason)
+            if name in cases and cases[name].untranslatable is None:
+                cases[name] = Translation(untranslatable=reason)
+    for name in systems:
+        if reason := reasons.get(f"system {name}"):
+            systems[name] = Operators(untranslatable=reason)
+    return replace(answer, cases=cases, identities=identities, systems=systems)
 
 
 def translate(
@@ -225,6 +333,7 @@ def translate(
                     stdout=streams,
                     stderr=streams,
                 ) as process:
+                    RUNNING.add(process)
                     status = wait_for(process, imported_file(request))
             text = output.read_text(errors="replace")
         # Each one alone is not enough. The program can stop with `os._exit(0)` before the answer,
@@ -263,6 +372,7 @@ def wait_for(process: subprocess.Popen[bytes], imported: Path) -> int:
         raise ProgramError(reason) from None
     finally:
         process.kill()
+        RUNNING.discard(process)
 
 
 def command_for(tree: Tree, module: str, *arguments: str) -> list[str]:
@@ -303,10 +413,10 @@ def plain_request(
 def main(request: str, answer: str) -> None:
     """Do the work for `run`. The answer comes last, so it is always complete."""
     sys.argv[:] = ["pyfv"]
-    tree, cases, systems, compare, seconds = pickle.loads(Path(request).read_bytes())
+    tree, cases, systems, sides, compare, seconds = pickle.loads(Path(request).read_bytes())
     if seconds is not None:
         limit_resources(seconds)
-    sys.pycache_prefix = f"{request}.cache"  # see `plain.py`
+    compile_each_source()
     enter(tree)
     try:
         registered = read_cases(tree.project), read_systems(tree.project)
@@ -314,7 +424,7 @@ def main(request: str, answer: str) -> None:
         import_program(tree.project, *(registered if compare else (cases, systems)))
         if os.getpid() != process:  # `os.fork` made a second process, and nobody reads its answer
             os._exit(1)
-        content = answer_for(tree, cases, systems, imported_file(Path(request)))
+        content = answer_for(tree, cases, systems, sides, imported_file(Path(request)))
     except ProgramError as error:
         finish(answer, {"error": str(error)})
     try:
@@ -326,11 +436,11 @@ def main(request: str, answer: str) -> None:
 
 def check(run: Run, content: bytes, request: str, answer: str) -> NoReturn:
     """Do the same work after `plain.py` imported the project."""
-    tree, cases, systems = pickle.loads(content)
+    tree, cases, systems, sides = pickle.loads(content)
     if run.module is not None and run.error is not None:
         traceback.print_exception(run.error)
         finish(answer, {"error": str(import_problem(run.module, run.error))})
-    found = answer_for(tree, cases, systems, imported_file(Path(request)))
+    found = answer_for(tree, cases, systems, sides, imported_file(Path(request)))
     finish(answer, found | {"described": {}})
 
 
@@ -345,7 +455,9 @@ def finish(answer: str, content: dict[str, Any]) -> NoReturn:
     os._exit(0)  # do not wait for the threads of the project
 
 
-def answer_for(tree: Tree, cases: Cases, systems: Systems, imported: Path) -> dict[str, Any]:
+def answer_for(
+    tree: Tree, cases: Cases, systems: Systems, sides: dict[str, Side], imported: Path
+) -> dict[str, Any]:
     """Translate the project after its import."""
     imported.touch()
     translations, identities = {}, {}
@@ -357,7 +469,31 @@ def answer_for(tree: Tree, cases: Cases, systems: Systems, imported: Path) -> di
         translations[name] = asdict(translation)
         identities[name] = asdict(identity_of(case, translation, modules))
     operators = {name: asdict(translate_system(tree, system)) for name, system in systems.items()}
-    return {"cases": translations, "identities": identities, "systems": operators}
+    meanings = {name: asdict(meaning_of(tree, side.content)) for name, side in sides.items()}
+    return {
+        "cases": translations,
+        "identities": identities,
+        "systems": operators,
+        "meanings": meanings,
+    }
+
+
+def meaning_of(tree: Tree, content: Case | System) -> Meaning:
+    with own_texts():
+        if isinstance(content, System):
+            return Meaning(hash_of(asdict(translate_system(tree, content))))
+        translation, modules = translate_case(tree, content)
+        return Meaning(hash_of(asdict(translation)), {name: file_in(name) for name in modules})
+
+
+def file_in(module: str) -> tuple[str, str]:
+    """Return the file of a module and the hash of its bytes.
+
+    `digest_of` cannot read each file, for example in a zip file. Here, this is not an error.
+    """
+    path = Module(module).path
+    content = path.read_bytes() if path and path.is_file() else b""
+    return str(path or ""), hashlib.sha256(content).hexdigest()
 
 
 def translate_case(tree: Tree, case: Case) -> tuple[Translation, set[str]]:

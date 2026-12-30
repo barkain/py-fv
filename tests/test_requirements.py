@@ -213,13 +213,14 @@ def test_the_proof_and_the_test_use_the_same_files(tmp_path: Path) -> None:
     assert "helper is not the file that py-fv checked" in finding.reason
 
 
-THIRD_IMPORT = r"""
+LATER_IMPORT = r"""
 from pathlib import Path
 
 folder = Path(__file__).parent
-if (folder / "imported").exists():
+with (folder / "imports").open("a") as file:
+    file.write(".")
+if (folder / "imports").stat().st_size > 3:  # a proof imports the code three times
     (folder / "helper.py").write_text("def step(x: int) -> int:\n    return x + 1\n")
-(folder / ("imported" if (folder / "once").exists() else "once")).touch()
 from helper import step
 
 """
@@ -228,7 +229,7 @@ from helper import step
 def test_a_file_that_changes_after_the_proof(tmp_path: Path) -> None:
     """The proof is about `x`, and all processes of the test see `x + 1`."""
     model = NUMBER + "return x"
-    project = make(tmp_path, THIRD_IMPORT + NUMBER + "return step(x)", model, BOTH)
+    project = make(tmp_path, LATER_IMPORT + NUMBER + "return step(x)", model, BOTH)
     (project / "helper.py").write_text("def step(x: int) -> int:\n    return x\n")
     report = report_of(project)
     assert method(report, "prove")["summary"] == "PROVED"
@@ -585,7 +586,7 @@ def test_the_limit_is_only_for_the_import(
 
 def test_the_mark_after_the_import(tmp_path: Path) -> None:
     tree = Tree(tmp_path, tmp_path, frozenset(), (str(tmp_path),), tmp_path)
-    worker.answer_for(tree, {}, {}, tmp_path / "imported")
+    worker.answer_for(tree, {}, {}, {}, tmp_path / "imported")
     assert (tmp_path / "imported").exists()
 
 

@@ -115,9 +115,10 @@ def test_the_new_version_does_not_change_the_old_one(tmp_path: Path, text: str) 
     repository = Repository(tmp_path / "repository")
     files = {"old/fee.py": charge(1), "new/fee.py": charge(2), "impl.py": charge(1)}
     head = "import start\n"
-    registration = CASE.format("fee").replace("impl:", "entry:")
-    entry = f"{head}from impl import charge\n"
-    files |= {"pyproject.toml": registration, "entry.py": entry, "start.py": text.format("old")}
+    registration = CASE.format("model").replace("impl:", "entry:")
+    entry, model = (f"{head}from {name} import charge\n" for name in ("impl", "fee"))
+    files |= {"pyproject.toml": registration, "entry.py": entry, "model.py": model}
+    files["start.py"] = text.format("old")
     repository.commit(files)
     code, output = repository.check()
     assert (code, "MODEL UNCHANGED" in output) == (0, True), output
@@ -163,7 +164,7 @@ print([code, os.getpid(), [place for place in places if {str(tmp_path)!r} in pla
     assert (code, imported) == (3 if options else 0, []), result.stdout
     used = log.read_text().split()
     assert str(process) not in used
-    count = 5 if options else 2  # also: the old version, and two processes with the old model
+    count = 7 if options else 3  # also: the old version, and three processes with the old model
     assert len(used) == len(set(used)) == count
 
 
@@ -224,9 +225,11 @@ def test_a_thread_that_continues_does_not_stop_the_check(tmp_path: Path) -> None
 
 
 @pytest.mark.skipif(os.name != "posix", reason="uses signals")
-def test_a_signal_stops_the_complete_check(tmp_path: Path) -> None:
+@pytest.mark.parametrize("condition", ["True", "'pyfv' not in sys.modules"])
+def test_a_signal_stops_the_complete_check(tmp_path: Path, condition: str) -> None:
     """For example, `timeout 60 pyfv .` must not leave a process that continues to work."""
-    wait = "import os, time\nopen('started', 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+    wait = "open('started', 'w').write(str(os.getpid())), time.sleep(60)"
+    wait = f"import os, sys, time\nif {condition}: {wait}\n"
     files = {"pyproject.toml": CASE.format("policy"), "policy.py": charge(1)}
     write(tmp_path, {**files, "impl.py": wait + charge(1)})
     command = [sys.executable, "-B", "-m", "pyfv.cli", "."]

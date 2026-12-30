@@ -13,6 +13,7 @@ from test_replay_review_4 import as_proved, codes, reasons
 from test_replay_review_5 import CONTRADICTS
 
 from pyfv.witness import Argument
+from pyfv.worker import DEPENDS
 
 SAME_NAME = "it is not certain that both functions use the same pairs.Pair"
 
@@ -177,14 +178,11 @@ def test_the_module_of_the_model_loads_the_class_again(tmp_path: Path) -> None:
     (project / "implementation.py").write_text(same)
     assert replay(project, "saved")[0] == 0
     (project / "reference.py").write_text(RELOADS + same)
-    one = {"type": "int", "value": "1"}
-    values = {"type": "record", "class": "pairs.Pair", "fields": {"a": one, "b": one}}
-    save(project, 1, {"returned": values}, "again")
     [subject] = report_of(project, *F)["subjects"]
     assert "Python uses another implementation.Pair" in subject["methods"]["prove"]["reason"]
-    exit_code, _, report = replay(project, "again")
-    assert (exit_code, outcomes(report)) == (2, ["failed"])
-    assert SAME_NAME in reasons(report)
+    exit_code, output, _ = replay(project, "saved")
+    assert exit_code == 2
+    assert f"{DEPENDS} that only imports implementation" in output
 
 
 def test_the_module_of_the_model_changes_a_value(tmp_path: Path) -> None:

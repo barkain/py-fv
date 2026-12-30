@@ -23,7 +23,7 @@ from pyfv.domain import Question, domain_of
 from pyfv.isolation import GENERATED, Untranslatable, all_code, one_proof
 from pyfv.limits import limit_resources
 from pyfv.outcome import without_classes
-from pyfv.plain import Run
+from pyfv.plain import Run, compile_each_source
 from pyfv.snapshot import Tree, enter, is_library
 from pyfv.source import class_node, function_node, load, read
 from pyfv.witness import Argument, as_call
@@ -61,7 +61,7 @@ def main(request: str, answer: str) -> None:
     sys.argv[:] = ["pyfv"]
     asked: Question = pickle.loads(Path(request).read_bytes())
     limit_resources(asked.seconds)
-    sys.pycache_prefix = f"{request}.cache"  # see `plain.py`
+    compile_each_source()
     enter(asked.tree)
     write(answer, asked.number, lambda: {"domain": asdict(domain_of(asked))})
 

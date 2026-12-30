@@ -287,6 +287,15 @@ USES_THREAD = """    found = []
 AT_IMPORT = "from reference import f as ref\n\nKNOWN = {x: ref(x) for x in range(3)}\n"
 
 
+def test_a_module_that_calls_its_own_function(tmp_path: Path) -> None:
+    """The second process imports both modules. This does not mean that one uses the other one."""
+    ends = "\n\nKNOWN = f(1)\n"
+    project = write_case(tmp_path / "project", CODE.format("x") + ends, MODEL + ends)
+    save(project, 1, ONE)
+    exit_code, _, report = replay(project, "saved")
+    assert (exit_code, outcomes(report)) == (0, ["equal"])
+
+
 @pytest.mark.parametrize(
     ("head", "body"),
     [
