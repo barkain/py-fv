@@ -51,6 +51,10 @@ class Trial:
     # Then its own trial has no outcome.
     other: tuple[str, str] | None = None
 
+    @property
+    def is_alone(self) -> bool:
+        return not self.first
+
 
 def main(request: str, answer: str) -> None:
     """Answer a question about a case. This does not call a function."""
@@ -85,7 +89,7 @@ def request_for(trial: Trial) -> bytes:
         "pyfv.trial",
         pickle.dumps(trial),
         trial.seconds,
-        is_alone=not trial.first,
+        is_alone=trial.is_alone,
         modules=[*trial.first] or [module],
         function=(module, name),
         files=[*trial.files],

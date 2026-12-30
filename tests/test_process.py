@@ -163,7 +163,8 @@ print([code, os.getpid(), [place for place in places if {str(tmp_path)!r} in pla
     assert (code, imported) == (3 if options else 0, []), result.stdout
     used = log.read_text().split()
     assert str(process) not in used
-    assert len(used) == len(set(used)) == (4 if options else 2)  # also: new code, old model
+    count = 5 if options else 2  # also: the old version, and two processes with the old model
+    assert len(used) == len(set(used)) == count
 
 
 def test_an_installed_module_in_the_place_of_the_model(tmp_path: Path) -> None:

@@ -30,6 +30,19 @@ raise SystemExit(main(*{arguments!r}))
 """
 
 
+# The project can read these options of Python, so its process needs the same ones.
+FLAGS = {
+    "bytes_warning": "-b",
+    "dont_write_bytecode": "-B",
+    "ignore_environment": "-E",
+    "isolated": "-I",
+    "no_user_site": "-s",
+    "no_site": "-S",
+    "optimize": "-O",
+    "safe_path": "-P",
+}
+
+
 def folders() -> list[str]:
     """Return the folders of py-fv and its libraries.
 
@@ -53,7 +66,7 @@ def program(module: str, *arguments: object, path: list[str] | None = None) -> s
 
 
 def main(argv: list[str] | None = None) -> int:
-    options = ["-O"] * sys.flags.optimize
+    options = [option for name, option in FLAGS.items() for _ in range(getattr(sys.flags, name))]
     options += [f"-W{option}" for option in sys.warnoptions]
     options += [f"-X{k}" if v is True else f"-X{k}={v}" for k, v in sys._xoptions.items()]
     arguments = sys.argv[1:] if argv is None else argv

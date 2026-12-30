@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from pyfv.plain import path_in
+
 type Files = dict[str, str]
 
 CASE = '[tool.pyfv.cases.c]\ncode = "impl:charge"\nmodel = "{}:charge"\n'
@@ -663,6 +665,28 @@ def test_a_clone_without_all_objects(make: Make, tmp_path: Path, options: tuple[
     origin.git("clone", "-q", *options, origin.root.as_uri(), str(tmp_path / "clone"))
     origin.root = tmp_path / "clone"
     origin.changed(base="HEAD^1")
+
+
+@pytest.mark.parametrize(
+    ("path", "inside"),
+    [
+        ("root", "."),
+        ("root/a/link/x.py", "a/link/x.py"),  # another version can have another link
+        ("root/a/link/../x.py", "b/x.py"),  # the system goes back from the target of the link
+        ("root/a/../b/c/x.py", "b/c/x.py"),
+        ("other/a/x.py", "a/x.py"),
+        ("root/a/outside/x.py", None),
+        ("rooted/x.py", None),
+    ],
+)
+def test_a_path_from_the_root(tmp_path: Path, path: str, inside: str | None) -> None:
+    root = tmp_path.resolve() / "root"
+    for folder in ("a", "b/c", "../rooted"):
+        (root / folder).mkdir(parents=True)
+    (root / "a/link").symlink_to("../b/c")
+    (root / "a/outside").symlink_to(tmp_path / "rooted")
+    (tmp_path / "other").symlink_to("root")
+    assert path_in(str(root), str(tmp_path / path)) == inside
 
 
 # --- py-fv must not change other files --------------------------------------------------------

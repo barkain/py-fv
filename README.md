@@ -292,7 +292,7 @@ A program can read the same results as JSON with `--format json`. The [report gu
 - **An incorrect model.** py-fv proves that the code agrees with the model. People must review the model.
 - **An error in the translation.** Both solvers use the same translation from Python. It is tested, but it is not proved.
 - **Invalid inputs.** Python does not check limits such as `Cents` when it runs. Validate the data before you call the function.
-- **Another import.** A module can do something else if your program loaded other modules before it. py-fv imports the project in two different ways, but not in each possible way.
+- **Another import.** A module can do something else if your program loaded other modules before it, or if it has another environment. py-fv imports the project in two different ways, but not in each possible way.
 - **Other code.** Databases, external services and callers are not in the proof. A TLA+ specification describes how a lock must work, but it does not test your SQL. Continue to test these parts.
 
 > **Warning:** py-fv imports the modules that it checks. Do not use it on code that you do not trust.

@@ -13,22 +13,19 @@ import hashlib
 import json
 import os
 import re
-import sys
 import sysconfig
 import tomllib
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib import metadata
-from importlib.machinery import BuiltinImporter, FrozenImporter, ModuleSpec, PathFinder
-from importlib.util import spec_from_file_location
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from pyfv import plain
 from pyfv.isolation import is_trusted
 from pyfv.source import Module, package_of
 
@@ -90,11 +87,16 @@ class Tree:
 
         Return None for a path that is in no version, for example a virtual environment.
         """
-        inside = path_in(self.new.root, path) if self.new else None
-        if self.new is None or inside is None:
+        copy = copy_of(self)
+        found = copy.twin(str(path)) if copy else None
+        return Path(found) if found else None
+
+    @property
+    def parts_of_copy(self) -> tuple[str, str, frozenset[str]] | None:
+        """Return what `plain.py` needs to find the files of this copy."""
+        if self.new is None:
             return None
-        is_part = is_in_git(inside, self.new.tracked) or is_in_git(inside, self.tracked)
-        return self.root / inside if is_part else None
+        return str(self.root), str(self.new.root), self.tracked | self.new.tracked
 
     def environment(self, variables: dict[str, str]) -> dict[str, str]:
         """Return the environment variables for this version.
@@ -117,80 +119,29 @@ class Tree:
         return PATH.sub(lambda found: str(self.twin(Path(found[0])) or found[0]), text)
 
 
-def path_in(root: Path, path: Path) -> Path | None:
-    """Return a path from the root, or None if it is outside.
-
-    Links in the repository stay in the path, because another version can have other links.
-    """
-    path = path.absolute()
-    if ".." in path.parts:
-        end = len(path.parts) - path.parts[::-1].index("..")
-        path = Path(*path.parts[:end]).resolve().joinpath(*path.parts[end:])
-    if path.resolve().is_relative_to(root):
-        for parent in reversed([path, *path.parents]):
-            if (real := parent.resolve()).is_relative_to(root):
-                return real.relative_to(root) / path.relative_to(parent)
-    return None
+@cache
+def copy_of(tree: Tree) -> plain.Copy | None:
+    return plain.Copy(*tree.parts_of_copy) if tree.parts_of_copy else None
 
 
 def is_in_git(inside: Path, tracked: frozenset[str]) -> bool:
-    """Return True for a file in git, a folder with files in git, or a path through a link."""
-    is_through_link = any(parent.as_posix() in tracked for parent in inside.parents)
-    return is_through_link or any(inside.as_posix() in s for s in (tracked, folders(tracked)))
+    return plain.is_in_git(inside.as_posix(), tracked, folders(tracked))
 
 
 @cache
 def folders(tracked: frozenset[str]) -> frozenset[str]:
-    return frozenset(parent.as_posix() for file in tracked for parent in Path(file).parents)
+    return plain.folders_of(tracked)
 
 
-@dataclass(frozen=True, slots=True)
-class CopyFinder:
-    """Let an import hook find the files of a copy.
-
-    A hook can know only the paths of the new version. For example, this is true for a package
-    that is installed as editable, and for a link in `site-packages`.
-    """
-
-    hook: Any
-    copy: Tree
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.hook, name)  # for example `find_distributions`
-
-    def find_spec(
-        self, name: str, path: Sequence[str] | None = None, target: ModuleType | None = None
-    ) -> ModuleSpec | None:
-        if self.hook is PathFinder:  # the copy can have files that the new version does not have
-            path = [self.place(folder) for folder in (sys.path if path is None else path)]
-        spec: ModuleSpec | None = self.hook.find_spec(name, path, target)
-        if spec is None:
-            return None
-        places = spec.submodule_search_locations
-        if places is not None:
-            moved = [self.place(folder) for folder in places]
-            is_in_copy = any(Path(folder).is_relative_to(self.copy.root) for folder in moved)
-            places = moved if is_in_copy else places
-        file = self.copy.twin(Path(spec.origin)) if spec.origin else None
-        if file is None:
-            spec.submodule_search_locations = places
-            return spec
-        found = spec_from_file_location(name, file, submodule_search_locations=places)
-        return found if file.exists() else None
-
-    def place(self, folder: str) -> str:
-        return str(self.copy.twin(Path(folder)) or folder)
+def path_in(root: Path, path: Path) -> Path | None:
+    """Return a path from the root, or None if it is outside."""
+    inside = plain.path_in(str(root), str(path))
+    return None if inside is None else Path(inside)
 
 
 def enter(tree: Tree) -> None:
     """Let this process import the files of a version. It must not have imported any yet."""
-    sys.path[:] = tree.search_path
-    if tree.new is None:
-        return
-    sys.meta_path[:] = [
-        hook if hook is BuiltinImporter or hook is FrozenImporter else CopyFinder(hook, tree)
-        for hook in sys.meta_path
-    ]
+    plain.enter(tree.search_path, copy_of(tree))
 
 
 # --- Files of a specification ----------------------------------------------------------------

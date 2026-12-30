@@ -5,9 +5,11 @@ current folder, the output, and even the exit code. So the process that decides 
 verdict never imports the project. It starts a new process for each version, always in the same
 state, and it accepts only a complete answer. The answer contains the goals as text.
 
-The import of a project can depend on the modules that Python already loaded. For example, after an
-error, the project uses another file. So for a verdict, two processes translate the project: one
-loads py-fv before the project, and one loads it after the project. Both answers must be equal.
+The import of a project can depend on its process. For example, the project uses another file if a
+module is not loaded yet, or if a variable of the environment is set. So for a verdict, two
+processes translate the project. The first one has the settings of py-fv, and it loads py-fv before
+the project. The second one is exactly the Python of the caller, and it loads py-fv after the
+project. Both answers must be equal.
 """
 
 import hashlib
@@ -82,7 +84,7 @@ class Specification:
 
 type Described = dict[str, Specification]
 
-DEPENDS = "the import of the project depends on the modules that Python loaded before it"
+DEPENDS = "the import of the project does something else in a new Python"
 LONGEST_IMPORT = 300  # seconds, for all modules of a project together
 type Digests = dict[str, tuple[str, str]]  # module -> its file and the hash of its text
 type Places = dict[str, tuple[str, str]]  # reference -> the file and the name of the function
@@ -142,12 +144,13 @@ def run(
     the other limits of `--replay`.
     """
     asked = pickle.dumps((tree, cases, systems, compare, seconds))
-    found = translate(tree, asked, partial(command_for, tree, "worker"), show=show, seconds=seconds)
+    command = partial(command_for, tree, "worker")
+    found = translate(tree, asked, command, variables_of(tree), show=show, seconds=seconds)
     proofs = {name for name, case in cases.items() if PROVE in case.require}
     is_complete = found.cases.keys() == proofs and found.identities.keys() == {*cases}
     if not is_complete or found.systems.keys() != {*systems}:
         raise ProgramError("the worker did not translate all cases and systems")
-    if tree.new or not (cases or systems):  # an old version has no verdict
+    if not (cases or systems):  # then there is no verdict
         return found
     content = pickle.dumps((tree, cases, systems))
     modules = modules_of(cases, systems)
@@ -155,9 +158,10 @@ def run(
         tree, "pyfv.worker", content, seconds, is_alone=True, modules=modules, function=None
     )
     try:
-        alone = translate(tree, asked, partial(plain_command, tree), seconds=seconds)
+        command = partial(plain_command, tree, is_alone=True)
+        alone = translate(tree, asked, command, variables_of(tree, is_alone=True), seconds=seconds)
     except ProgramError as error:
-        raise ProgramError(f"In a new Python that has not loaded py-fv: {error}") from error
+        raise ProgramError(f"In a new Python without py-fv: {error}") from error
     return without_differences(found, alone)
 
 
@@ -170,7 +174,7 @@ def modules_of(cases: Cases, systems: Systems) -> list[str]:
 
 
 def without_differences(first: Answer, second: Answer) -> Answer:
-    """Remove each result that depends on the modules that Python loaded before the project."""
+    """Remove each result that depends on the process."""
     cases, identities, systems = {**first.cases}, {**first.identities}, {**first.systems}
     for name, identity in first.identities.items():
         other, case, again = second.identities.get(name), cases.get(name), second.cases.get(name)
@@ -191,6 +195,7 @@ def translate(
     tree: Tree,
     asked: bytes,
     command_of: Callable[[str, str], list[str]],
+    variables: dict[str, str],
     *,
     show: bool = False,
     seconds: int | None = None,
@@ -201,7 +206,6 @@ def translate(
         request, answer, output = (Path(directory, name) for name in ("ask", "answer", "output"))
         request.write_bytes(asked)
         command = command_of(str(request), str(answer))
-        variables = tree.environment(environment())
         sys.stdout.flush()
         if seconds is not None:
             status, text = run_limited(command, tree.folder, variables, seconds, show=show)
@@ -270,9 +274,15 @@ def command_for(tree: Tree, module: str, *arguments: str) -> list[str]:
     return [sys.executable, *tree.options, "-P", "-B", "-c", code]
 
 
-def plain_command(tree: Tree, request: str, answer: str) -> list[str]:
-    """Return the command for a new process that imports the project before py-fv."""
-    return [sys.executable, *tree.options, "-P", "-B", plain.__file__, request, answer]
+def plain_command(tree: Tree, request: str, answer: str, *, is_alone: bool) -> list[str]:
+    """Return the command for `plain.py`. A process alone has exactly the options of the caller."""
+    options = [*tree.options, *([] if is_alone else ["-P", "-B"])]
+    return [sys.executable, *options, plain.__file__, request, answer]
+
+
+def variables_of(tree: Tree, *, is_alone: bool = False) -> dict[str, str]:
+    """Return the environment. A process alone has exactly the variables of the caller."""
+    return tree.environment({**os.environ} if is_alone else environment())
 
 
 def plain_request(
@@ -283,7 +293,7 @@ def plain_request(
     `check` is the module of py-fv that then uses the content.
     """
     limits = {} if seconds is None else limits_for(seconds)
-    paths = {"own_path": [*sys.path], "path": [*tree.search_path]}
+    paths = {"own_path": [*sys.path], "path": [*tree.search_path], "copy": tree.parts_of_copy}
     return marshal.dumps({**paths, "limits": limits, "check": check, "content": content, **asked})
 
 
@@ -296,6 +306,7 @@ def main(request: str, answer: str) -> None:
     tree, cases, systems, compare, seconds = pickle.loads(Path(request).read_bytes())
     if seconds is not None:
         limit_resources(seconds)
+    sys.pycache_prefix = f"{request}.cache"  # see `plain.py`
     enter(tree)
     try:
         registered = read_cases(tree.project), read_systems(tree.project)

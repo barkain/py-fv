@@ -9,14 +9,17 @@ there is no call, and `worker.py` translates the project.
 Other parts of py-fv can import this file.
 """
 
+import _frozen_importlib as frozen
+import _frozen_importlib_external as external
 import marshal
 import os
 import sys
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from types import CodeType
+    from collections.abc import Callable, Sequence
+    from importlib.machinery import ModuleSpec
+    from types import CodeType, ModuleType
     from typing import Any
 
 type Data = dict[str, Any]
@@ -97,6 +100,118 @@ def set_limits(limits: dict[int, int]) -> None:
     del sys.modules["resource"]  # the project must import it itself
 
 
+# --- The files of another version ------------------------------------------------------------
+
+
+class Copy:
+    """A copy of the repository with other files."""
+
+    def __init__(self, root: str, new: str, tracked: "frozenset[str]") -> None:
+        self.root, self.new = root, new  # the folder of the copy, and of the checked version
+        self.tracked, self.folders = tracked, folders_of(tracked)  # of both versions
+
+    def twin(self, path: str) -> str | None:
+        """Return the place in this copy for a path of the new version.
+
+        Return None for a path that is in no version, for example a virtual environment.
+        """
+        inside = path_in(self.new, path)
+        if inside is None or not is_in_git(inside, self.tracked, self.folders):
+            return None
+        return os.path.normpath(os.path.join(self.root, inside))
+
+
+def folders_of(tracked: "frozenset[str]") -> "frozenset[str]":
+    folders = {"."}
+    for file in tracked:
+        while (file := file.rpartition("/")[0]) and file not in folders:
+            folders.add(file)
+    return frozenset(folders)
+
+
+def is_in_git(inside: str, tracked: "frozenset[str]", folders: "frozenset[str]") -> bool:
+    """Return True for a file in git, a folder with files in git, or a path through a link."""
+    name = inside.replace(os.sep, "/")
+    parts = name.split("/")
+    is_through_link = any("/".join(parts[:end]) in tracked for end in range(1, len(parts)))
+    return is_through_link or name in tracked or name in folders
+
+
+def path_in(root: str, path: str) -> str | None:
+    """Return a path from the root, or None if it is outside.
+
+    Links in the repository stay in the path, because another version can have other links.
+    """
+    parts = os.path.join(os.getcwd(), path).split(os.sep)
+    if ".." in parts:
+        end = len(parts) - parts[::-1].index("..")
+        parts = [os.path.realpath(os.sep.join(parts[:end])), *parts[end:]]
+    path = os.path.normpath(os.sep.join(parts))
+    if not is_inside(root, os.path.realpath(path)):
+        return None
+    inside, parent = ".", path
+    while True:  # the highest folder in the root counts
+        if is_inside(root, real := os.path.realpath(parent)):
+            rest = os.path.relpath(path, parent)
+            inside = os.path.normpath(os.path.join(os.path.relpath(real, root), rest))
+        if parent == os.path.dirname(parent):
+            return inside
+        parent = os.path.dirname(parent)
+
+
+def is_inside(root: str, path: str) -> bool:
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+class CopyFinder:
+    """Let an import hook find the files of a copy.
+
+    A hook can know only the paths of the new version. For example, this is true for a package
+    that is installed as editable, and for a link in `site-packages`.
+    """
+
+    def __init__(self, hook: "Any", copy: Copy) -> None:
+        self.hook, self.copy = hook, copy
+
+    def __getattr__(self, name: str) -> "Any":
+        return getattr(self.hook, name)  # for example `find_distributions`
+
+    def find_spec(
+        self,
+        name: str,
+        path: "Sequence[str] | None" = None,
+        target: "ModuleType | None" = None,
+    ) -> "ModuleSpec | None":
+        place = self.copy.twin
+        if self.hook is external.PathFinder:  # the copy can have files that the new one lacks
+            path = [place(folder) or folder for folder in (sys.path if path is None else path)]
+        spec: ModuleSpec | None = self.hook.find_spec(name, path, target)
+        if spec is None:
+            return None
+        places = spec.submodule_search_locations
+        if places is not None:
+            moved = [place(folder) or folder for folder in places]
+            places = moved if any(is_inside(self.copy.root, p) for p in moved) else places
+        file = place(spec.origin) if spec.origin else None
+        if file is None:
+            spec.submodule_search_locations = places
+            return spec
+        found = external.spec_from_file_location(name, file, submodule_search_locations=places)
+        return found if os.path.exists(file) else None
+
+
+def enter(path: "Sequence[str]", copy: "Copy | None") -> None:
+    """Let this process import the files of a version. It must not have imported any yet."""
+    sys.path[:] = path
+    if copy is not None:
+        own = (frozen.BuiltinImporter, frozen.FrozenImporter)
+        hooks = [hook if hook in own else CopyFinder(hook, copy) for hook in sys.meta_path]
+        sys.meta_path[:] = hooks
+
+
+# --- One process -----------------------------------------------------------------------------
+
+
 class Run:
     """What one process did. Only the project and this file ran until then."""
 
@@ -160,14 +275,14 @@ def main(request: str, answer: str) -> None:
         set_limits(asked["limits"])
     finders, hooks = [*sys.meta_path], [*sys.path_hooks]
     prefix, limit = sys.pycache_prefix, sys.getrecursionlimit()
-    sys.path[:] = asked["path"]
+    enter(asked["path"], Copy(*asked["copy"]) if asked["copy"] else None)
+    # Python does not notice each change of a file, so it can use old bytecode. This folder is new,
+    # so Python compiles the source of each module again.
+    sys.pycache_prefix = f"{request}.cache"
     try:
         if asked["function"] is None:
             import_all(run, asked["modules"])
         else:
-            # Python does not notice each change of a file, so it can use old bytecode. This folder
-            # is new, so Python compiles the source of each module again.
-            sys.pycache_prefix = f"{request}.cache"
             note_units(run)
             run_project(run, asked)
     except OutcomeError as error:
@@ -179,15 +294,17 @@ def main(request: str, answer: str) -> None:
     sys.meta_path[:], sys.path_hooks[:], sys.pycache_prefix = finders, hooks, prefix
     sys.path_importer_cache.clear()
     sys.setrecursionlimit(limit)
-    load_pyfv(asked["own_path"])
+    if asked["is_alone"]:
+        load_pyfv(asked["own_path"])
     sys.path[:] = asked["path"]
     sys.modules[asked["check"]].check(run, asked["content"], request, answer)
 
 
 def load_pyfv(path: list[str]) -> None:
     """Load exactly this copy of py-fv, and its libraries from the path of the checker."""
-    if "pyfv" in sys.modules:
-        return
+    for name in [*sys.modules]:  # the project can use another copy, or only a part of it
+        if name.partition(".")[0] == "pyfv":
+            del sys.modules[name]
     sys.path[:] = path
     from importlib.util import module_from_spec, spec_from_file_location
 

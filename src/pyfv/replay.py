@@ -21,7 +21,6 @@ from typing import Any
 
 from pyfv.config import Case
 from pyfv.domain import Question
-from pyfv.git import environment
 from pyfv.inputs import Input, Source, Unused, save
 from pyfv.limits import SECONDS, run_limited
 from pyfv.outcome import (
@@ -36,7 +35,7 @@ from pyfv.snapshot import Tree
 from pyfv.strict_json import decode, read_as
 from pyfv.trial import Trial, request_for
 from pyfv.witness import Argument, WitnessError, arguments_as_data, check_arguments
-from pyfv.worker import Identity, command_for, plain_command
+from pyfv.worker import Identity, command_for, plain_command, variables_of
 
 LONGEST_ANSWER = 1_000_000  # bytes
 MODEL, CODE = "the model", "the code"
@@ -365,13 +364,11 @@ class Answer:
 
 def run_trial(trial: Trial, *, show: bool) -> Answer:
     """Run one function in a new process, and stop everything that it started."""
-    number, tree = len(trial.inputs), trial.tree
-
-    def command(*files: str) -> list[str]:
-        return plain_command(tree, *files)
-
+    number = len(trial.inputs)
+    command = partial(plain_command, trial.tree, is_alone=trial.is_alone)
+    variables = variables_of(trial.tree, is_alone=trial.is_alone)
     longest = LONGEST_ANSWER * max(1, number)
-    content = answer_of(trial, request_for(trial), command, longest, show=show)
+    content = answer_of(trial, request_for(trial), command, variables, longest, show=show)
     try:
         return read_trial(content, number)
     except ValueError as error:
@@ -380,13 +377,15 @@ def run_trial(trial: Trial, *, show: bool) -> Answer:
 
 def ask(asked: Question) -> Any:
     command = partial(command_for, asked.tree, "trial")
-    return answer_of(asked, pickle.dumps(asked), command, LONGEST_ANSWER, show=True)
+    variables = variables_of(asked.tree)
+    return answer_of(asked, pickle.dumps(asked), command, variables, LONGEST_ANSWER, show=True)
 
 
 def answer_of(
     asked: Trial | Question,
     content: bytes,
     command: Callable[[str, str], list[str]],
+    variables: dict[str, str],
     longest: int,
     *,
     show: bool,
@@ -397,7 +396,7 @@ def answer_of(
         request.write_bytes(content)
         started = command(str(request), str(answer))
         folder, seconds = asked.tree.folder, asked.seconds
-        status, text = run_limited(started, folder, environment(), seconds, show=show)
+        status, text = run_limited(started, folder, variables, seconds, show=show)
         if status is None:
             raise TimeOver(f"no answer after {seconds} seconds")
         if status != 0 or not answer.exists():
