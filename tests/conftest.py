@@ -18,6 +18,17 @@ type MakeModule = Callable[[str], ModuleType]
 _numbers = itertools.count()
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--part", default="1/1", help="run a part of the tests, for example 2/3")
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Each test is in exactly one part."""
+    part, count = map(int, config.getoption("part").split("/"))
+    assert 1 <= part <= count
+    items[:] = items[part - 1 :: count]
+
+
 @pytest.fixture(autouse=True)
 def no_shared_state(monkeypatch: pytest.MonkeyPatch) -> None:
     """No test and no proof may use the z3 state that all threads share."""
