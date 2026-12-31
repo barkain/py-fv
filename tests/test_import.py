@@ -9,6 +9,7 @@ One module of a project can also change what another one means. So there is a th
 which only imports the module of the code, or only the one of the model.
 """
 
+import errno
 import json
 import os
 import py_compile
@@ -22,7 +23,7 @@ import pytest
 from projects import git
 from test_process import run, write
 
-from pyfv import worker
+from pyfv import base, checker, worker
 from pyfv.cli import options_of
 from pyfv.config import System, read_cases
 from pyfv.snapshot import Tree
@@ -509,6 +510,9 @@ def test_a_model_that_needs_the_code(tmp_path: Path) -> None:
     assert status == 1
 
 
+# --- The copy for the old model --------------------------------------------------------------
+
+
 @pytest.mark.parametrize("shared", ['code = "impl:g"', None])
 def test_a_link_to_the_old_registration(tmp_path: Path, shared: str | None) -> None:
     """The base version had a link. Now its target registers another function, or it is away."""
@@ -530,6 +534,99 @@ def test_a_link_to_the_old_registration(tmp_path: Path, shared: str | None) -> N
     assert "c: PROVED" in output
     assert "The new code does not agree with the old specification" in output
     assert status == 3
+
+
+OLD = "The old specification does not fit into the folders of the new code."
+
+
+WAYS = [
+    ("v1", "does not agree with the"),
+    ("a/v1", OLD),
+    ("/v1", "The base version does not run here: pyproject.toml is not in this git repository"),
+]
+
+
+@pytest.mark.parametrize(("folder", "message"), WAYS)
+def test_a_link_to_another_folder(tmp_path: Path, folder: str, message: str) -> None:
+    """The project is a link. Both models are in the same file, and `shared` is next to `v2`."""
+    start = tmp_path if folder.startswith("/") else Path()  # a complete path leaves each copy
+    folder = folder.removeprefix("/")
+    model = f"from policy_types import n\n\n{HEAD}n(x)\n\n"
+    model += "def g(x: int) -> int:\n    return n(x) + 1\n"
+    shared = "def n(x: int) -> int:\n    return x\n"
+    link = "import os, sys\nsys.path.append(os.path.join(os.path.dirname(__file__), '{}shared'))\n"
+    for name, end, function in ((folder, "", "f"), ("v2", " + 1", "g")):
+        path = link.format("../" * (name.count("/") + 1))
+        text = FILES["pyproject.toml"].replace("policy:f", f"policy:{function}")
+        files = {"pyproject.toml": text, "policy.py": path + model, "impl.py": f"{HEAD}x{end}\n"}
+        write(tmp_path / name, files)
+    write(tmp_path, {"shared/policy_types.py": shared})
+    (tmp_path / "current").symlink_to(start / folder)
+    for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
+        git(tmp_path, *command)
+    (tmp_path / "current").unlink()
+    (tmp_path / "current").symlink_to(start / "v2")
+    status, output = run(tmp_path, "current", "--base", "main")
+    assert "c: PROVED" in output
+    assert message in output
+    assert status == 3
+
+
+def test_an_old_file_is_a_folder_now(tmp_path: Path) -> None:
+    write(tmp_path, {**FILES, "impl.py": f"{HEAD}x\n", "policy": FILES["policy.py"]})
+    (tmp_path / "policy.py").unlink()
+    (tmp_path / "policy.py").symlink_to("policy")
+    for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
+        git(tmp_path, *command)
+    for name in ("policy", "policy.py"):
+        (tmp_path / name).unlink()
+    write(tmp_path, {"impl.py": f"{HEAD}x + 1\n", "policy/rate.py": f"{HEAD}x + 1\n"})
+    (tmp_path / "policy.py").symlink_to("policy/rate.py")
+    status, output = run(tmp_path, "--base", "main")
+    assert f"c: MODEL CHANGED\n  policy\n  policy/rate.py\n  {OLD}" in output
+    assert status == 3
+
+
+def test_the_copy_has_another_registration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The second proof is only about the case that the base version registers."""
+    write(tmp_path, {**FILES, "impl.py": f"{HEAD}x\n"})
+    for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
+        git(tmp_path, *command)
+    write(tmp_path, {"policy.py": f"{HEAD}x + 0\n"})
+
+    def change(copy: Tree, *rest: Any) -> None:
+        fill(copy, *rest)
+        write(copy.project, {"pyproject.toml": CASE.format("c", "impl", "rates")})
+
+    fill = base.fill
+    monkeypatch.setattr(base, "fill", change)
+    folder = tmp_path.resolve()
+    tree = base.in_repository(Tree(folder, folder, frozenset(), (str(folder), *sys.path), folder))
+    described = worker.run(tree, {}, {}, compare=True).described
+    assert isinstance(described, dict)
+    [found] = base.compare_with_base(tree, "main", described)[1]
+    assert found.old_model
+    assert found.old_model.message == "The new code does not run with the old registration."
+
+
+def test_a_full_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A problem with the copies is not a verdict, and the report is still complete."""
+    write(tmp_path, FILES)
+    for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
+        git(tmp_path, *command)
+
+    def stop(*_: Any) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(base, "link_other_files", stop)
+    options = [str(tmp_path), "--base", "main", "--format", "json"]
+    path = [str(tmp_path), *sys.path]
+    assert checker.main(options, path, []) == 2
+    [issue] = json.loads(capsys.readouterr().out)["issues"]
+    assert issue["code"] == "base_unavailable"
+    assert "No space left on device" in issue["message"]
 
 
 def test_an_unrelated_link(tmp_path: Path) -> None:

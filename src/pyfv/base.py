@@ -167,11 +167,12 @@ def other_projects(base: Tree, tree: Tree, *, is_new: bool) -> list[Comparison]:
     perhaps nobody checks its old project any more.
     """
     found = []
+    own = Path(os.path.relpath(base.project.resolve(), base.root))
     # The submodules are a part of this checkout too.
     for file in sorted(base.root.rglob("pyproject.toml")):
         folder = file.parent.relative_to(base.root)
         before, after = (content(each.root / folder / file.name) for each in (base, tree))
-        if folder == place(base, ".") or b"pyfv" not in before:
+        if folder == own or b"pyfv" not in before:
             continue
         # A link in the place of the old project leads to another project.
         is_same_place = real_place(base, folder) == real_place(tree, folder)
@@ -332,7 +333,7 @@ def compare_model(
     elif any(file.digest == MISSING for file in earlier.files.values()):
         changes.append("The old model needs files that are not in the base version.")
     elif old.code == new.code and PROVE in new.require and is_same_way:
-        old_model = check_old_model(name, earlier.files, after, base, tree)
+        old_model = check_old_model(name, old, earlier.files, after, base, tree)
     return Comparison(name, Summary.MODEL_CHANGED, tuple(changes), old_model)
 
 
@@ -370,7 +371,7 @@ def changed_files(before: Snapshot, after: Snapshot) -> dict[str, str]:
 
 
 def check_old_model(
-    name: str, before: Snapshot, after: Specification, base: Tree, new: Tree
+    name: str, old: Case, before: Snapshot, after: Specification, base: Tree, new: Tree
 ) -> OldModel:
     """Tell the reviewer if the new code still agrees with the old specification.
 
@@ -378,22 +379,14 @@ def check_old_model(
     """
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         copy = new.moved_to(Path(directory).resolve(), new.tracked | base.tracked)
-        for file in files(new.root, "ls-files", "--cached", "--others", "--exclude-standard"):
-            source = new.root / file
-            is_real = source.parent == source.parent.resolve()  # else git lists an old file
-            if is_real and (source.is_symlink() or source.is_file()):
-                put(copy, Path(file), source)
-        link_other_files(new.root, copy.root)
-        for module, own in after.files.items():
-            is_moved = module in before and before[module].path != own.path
-            if is_moved and not own.is_installed:  # it can hide the old file
-                put(copy, place(new, own.path), None)
-        old_files = [file.path for file in before.values() if not file.is_installed]
-        for path in ("pyproject.toml", *old_files):
-            source = base.root / place(base, path)
-            put(copy, place(base, path), source.resolve())  # a link would use a new file
         try:
-            answer = run(copy, {name: read_cases(copy.project)[name]}, {}, compare=True)
+            fill(copy, before, after, base, new)
+        except (OSError, BaseError):  # for example, an old file is a folder now
+            return OldModel("The old specification does not fit into the folders of the new code.")
+        try:
+            if registered(copy)[0].get(name) != old:
+                return OldModel("The new code does not run with the old registration.")
+            answer = run(copy, {name: old}, {}, compare=True)
         except ProgramError as error:
             return OldModel(f"The new code does not run with the old specification: {error}")
     # The program can choose its files, so look at the ones that it really uses.
@@ -411,6 +404,28 @@ def check_old_model(
     return old_model_of(decide(answer.cases[name]), tuple(sorted(replaced)))
 
 
+def fill(copy: Tree, before: Snapshot, after: Specification, base: Tree, new: Tree) -> None:
+    """Write the new version with the old specification into an empty copy.
+
+    A link can move the project to another folder. So the old files have their place in the project
+    of the new version.
+    """
+    for file in files(new.root, "ls-files", "--cached", "--others", "--exclude-standard"):
+        source = new.root / file
+        is_real = source.parent == source.parent.resolve()  # else git lists an old file
+        if is_real and (source.is_symlink() or source.is_file()):
+            put(copy, Path(file), source)
+    link_other_files(new.root, copy.root)
+    for module, own in after.files.items():
+        is_moved = module in before and before[module].path != own.path
+        if is_moved and not own.is_installed:  # it can hide the old file
+            put(copy, place(new, own.path), None)
+    old_files = [file.path for file in before.values() if not file.is_installed]
+    for path in ("pyproject.toml", *old_files):
+        source = base.root / place(base, path)
+        put(copy, place(new, path), source.resolve())  # a link would use a new file
+
+
 def old_model_of(report: Report, old_files: tuple[str, ...]) -> OldModel:
     condition = f", if it uses the old version of {', '.join(old_files)}" if old_files else ""
     if report.ok:
@@ -425,7 +440,10 @@ def old_model_of(report: Report, old_files: tuple[str, ...]) -> OldModel:
 
 def place(tree: Tree, path: str) -> Path:
     """Return the path from the root of the repository for a path from the project."""
-    return Path(os.path.normpath(tree.project.resolve() / path)).relative_to(tree.root)
+    found = Path(os.path.normpath(tree.project.resolve() / path))
+    if not found.is_relative_to(tree.root):
+        raise BaseError(f"{path} is not in this git repository")
+    return found.relative_to(tree.root)
 
 
 def put(copy: Tree, path: Path, source: Path | None) -> None:

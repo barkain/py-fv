@@ -83,7 +83,7 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
             if isinstance(answer.described, str):
                 raise BaseError(answer.described)
             commit, items = compare_with_base(tree, options.base, answer.described)
-        except (BaseError, GitError, ProgramError, RuntimeError) as error:
+        except (BaseError, GitError, ProgramError, RuntimeError, OSError) as error:
             message = f"Cannot compare with {options.base}: {error}"
             raise Stop(Issue("base_unavailable", message)) from error
         found.compared = Compared(commit, tuple(items))

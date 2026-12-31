@@ -146,6 +146,7 @@ For a changed model, py-fv also checks the new code with the old files of the sp
 | `The new code agrees with the old specification, if it uses the old version of X` | The code also uses the file X, and this file changed. This is not a proof about the exact new code. |
 | `The new code does not agree with the old specification` | The results are different for some inputs. If the message also contains `if it uses the old version of X`, this is not certain for the exact new code. |
 | `py-fv does not know whether the new code agrees with the old specification` | A goal failed, but this does not show different results. For example, the loop totals have new names, or a failure inside a loop starts from totals that no input reaches. |
+| `The new code does not run with the old specification`, `The new code does not use the files of the old specification` or `The old specification does not fit into the folders of the new code` | This check is not possible. For example, the new version has another link, or an old file is a folder now. |
 | `The old specification contains X, the file of the code` | This check is not possible, because it would use the old code. |
 
 ## Exit codes
