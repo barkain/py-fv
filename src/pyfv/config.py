@@ -2,6 +2,7 @@
 
 import importlib
 import re
+import stat
 import sys
 import tomllib
 import traceback
@@ -56,6 +57,8 @@ def read_settings(project: Path, kind: str) -> dict[str, Any]:
     """Read a table of [tool.pyfv]. Reject a name with a typing error, for example `case`."""
     path = project / "pyproject.toml"
     try:
+        if not stat.S_ISREG(path.stat().st_mode):  # a named pipe can have no end
+            raise ProgramError("pyproject.toml is not a file")
         content = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}

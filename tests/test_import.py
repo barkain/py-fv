@@ -26,6 +26,7 @@ from test_process import run, write
 from pyfv import base, checker, worker
 from pyfv.cli import options_of
 from pyfv.config import System, read_cases
+from pyfv.reports import proofs_in
 from pyfv.snapshot import Tree
 from pyfv.worker import Answer, Identity, differences, without
 
@@ -604,7 +605,7 @@ def test_the_copy_has_another_registration(tmp_path: Path, monkeypatch: pytest.M
     tree = base.in_repository(Tree(folder, folder, frozenset(), (str(folder), *sys.path), folder))
     described = worker.run(tree, {}, {}, compare=True).described
     assert isinstance(described, dict)
-    [found] = base.compare_with_base(tree, "main", described)[1]
+    [found] = base.compare_with_base(tree, "main", base.registered(tree), described)[1]
     assert found.old_model
     assert found.old_model.message == "The new code does not run with the old registration."
 
@@ -613,6 +614,7 @@ PROBLEMS = [
     ("pyfv.base.link_other_files", "base_unavailable"),
     ("shutil.copy2", "base_unavailable"),  # the copy for the old model
     ("pyfv.checker.select", "tool_error"),  # an error that py-fv does not expect
+    ("pyfv.checker.decide", "base_unavailable"),  # after the translation
 ]
 
 
@@ -625,7 +627,7 @@ def test_a_full_disk(
     code: str,
 ) -> None:
     """This problem is not a verdict, and the report is still complete."""
-    write(tmp_path, FILES)
+    write(tmp_path, {**FILES, "impl.py": f"{HEAD}x\n"})
     for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
         git(tmp_path, *command)
     write(tmp_path, {"policy.py": f"{HEAD}x + 0\n"})
@@ -637,27 +639,78 @@ def test_a_full_disk(
     options = [str(tmp_path), "--base", "main", "--format", "json"]
     path = [str(tmp_path), *sys.path]
     assert checker.main(options, path, []) == 2
-    [issue] = json.loads(capsys.readouterr().out)["issues"]
+    report = json.loads(capsys.readouterr().out)
+    [issue] = report["issues"]
+    if function != "pyfv.checker.select":  # then the report has no subjects
+        assert proofs_in(report)
     assert issue["code"] == code
     assert "No space left on device" in issue["message"]
 
 
-def test_the_registration_is_a_folder(tmp_path: Path) -> None:
+@pytest.mark.parametrize("target", ["config", "pipe", "pyproject.toml"])
+def test_the_registration_is_no_file(tmp_path: Path, target: str) -> None:
+    """The link leads to a folder, to a pipe without an end, or to itself."""
     write(tmp_path, {"config/pyproject.toml": FILES["pyproject.toml"]})
-    (tmp_path / "pyproject.toml").symlink_to("config")
+    os.mkfifo(tmp_path / "pipe")
+    (tmp_path / "pyproject.toml").symlink_to(target)
     status, output = run(tmp_path, "--format", "json")
     assert '"code": "invalid_registration"' in output
+    assert (target == "pyproject.toml") != ("pyproject.toml is not a file" in output)
     assert status == 2
+
+
+WRITES = "from shutil import copyfile\n\n{}copyfile('template', '{}')\n\n"
+
+
+@pytest.mark.parametrize("name", ["policy.py", "pyproject.toml"])
+def test_an_import_changes_a_file(tmp_path: Path, name: str) -> None:
+    """The first process sees the file in git, and each later one sees the template."""
+    new = {"policy.py": f"{HEAD}x if x < 10**6 else 0\n", "pyproject.toml": "# a comment\n"}
+    code = f"{WRITES.format('', name)}{HEAD}x\n"
+    files = {**FILES, "impl.py": code, "template": FILES[name]}
+    write(tmp_path, files)
+    for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
+        git(tmp_path, *command)
+    status, output = run(tmp_path)  # the same content is not a change
+    assert ("c: PROVED" in output, status) == (True, 0)
+    changed = new[name] if name == "policy.py" else FILES[name] + new[name]
+    for is_committed in (False, True):
+        write(tmp_path, {name: changed, "template": f"{FILES[name]}# {is_committed}\n"})
+        if is_committed:
+            git(tmp_path, "commit", "-qam", "change")
+        status, output = run(tmp_path)
+        assert f"The import of the project changed files in git: {name}" in output
+        assert "PROVED" not in output
+        assert status == 2
+
+
+def test_a_test_changes_the_registration(tmp_path: Path) -> None:
+    """The comparison uses the registration that planned the run."""
+    plan = '["prove", "test"]\ntesting = {samples = 5}\n'
+    toml = f"{FILES['pyproject.toml']}require = {plan}"
+    code = f"from shutil import copyfile\n\n{HEAD}x\n"
+    write(tmp_path, {**FILES, "impl.py": code, "pyproject.toml": toml, "template": toml})
+    for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
+        git(tmp_path, *command)
+    target = str(tmp_path / "pyproject.toml")
+    call = f"copyfile({str(tmp_path / 'template')!r}, {target!r})"
+    write(tmp_path, {"impl.py": code.replace("    return", f"    {call}\n    return")})
+    write(tmp_path, {"pyproject.toml": toml.replace('"prove", ', "")})
+    status, output = run(tmp_path, "--base", "main")
+    assert (tmp_path / "pyproject.toml").read_text() == toml
+    assert "This version does not require a proof any more" in output
+    assert status == 3
 
 
 FROM_FOLDER = "import os, sys\nsys.path.append(os.environ['RATES'])\nfrom rates import adjust\n\n"
 
 
-@pytest.mark.parametrize("is_project", [True, False])
+@pytest.mark.parametrize("project", ["active/..", "alias/..", None])
 def test_two_dots_after_a_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_project: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project: str | None
 ) -> None:
     """`active/..` is the folder with the target of the link, so each version has its own one."""
+    is_project = project is not None
     needs = 'require = ["prove", "test"]\ntesting = {samples = 5}\n'
     for name, number in (("v1", 1), ("v2", 2)):
         files = {**FILES, "bin/launch.py": "", "impl.py": f"{HEAD}{number}\n"}
@@ -677,8 +730,9 @@ def test_two_dots_after_a_link(
         git(tmp_path, *command)
     (tmp_path / "active").unlink()
     (tmp_path / "active").symlink_to("v2/bin")
+    (tmp_path / "alias").symlink_to("active")  # this link is not in git
     monkeypatch.setenv("RATES", f"{tmp_path}/active/..")
-    status, output = run(tmp_path, "active/.." if is_project else "shared", "--base", "main")
+    status, output = run(tmp_path, project or "shared", "--base", "main")
     assert "c: PROVED" in output
     assert "c: MODEL CHANGED" in output
     lost = "This version does not require generated tests any more"

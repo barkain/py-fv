@@ -141,9 +141,9 @@ def folders(tracked: frozenset[str]) -> frozenset[str]:
     return plain.folders_of(tracked)
 
 
-def path_in(root: Path, path: Path) -> Path | None:
+def path_in(tree: Tree, path: Path) -> Path | None:
     """Return a path from the root, or None if it is outside."""
-    inside = plain.path_in(str(root), str(path))
+    inside = plain.path_in(str(tree.root), str(path), tree.tracked)
     return None if inside is None else Path(inside)
 
 
@@ -213,7 +213,7 @@ def hidden_file(tree: Tree, module: str) -> Path | None:
     for folder in {str(tree.project): None, **dict.fromkeys(tree.search_path)}:
         for end in (".py", "/__init__.py"):
             file = Path(folder, f"{module.replace('.', '/')}{end}")
-            inside = path_in(tree.root, file) if file.is_file() else None
+            inside = path_in(tree, file) if file.is_file() else None
             if inside and is_in_git(inside, tree.tracked):
                 return file
     return None

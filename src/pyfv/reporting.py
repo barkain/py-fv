@@ -287,7 +287,8 @@ def subject_as_json(subject: Subject, project: str) -> dict[str, Any]:
     if subject.tested:
         methods[TEST] = generated_as_json(subject.tested)
     registered = subject.registered
-    known = subject.identity or Identity()
+    has_result = subject.result is not None or subject.tested is not None
+    known = (subject.identity if has_result else None) or Identity()
     identity = {"specification": known.specification, "program": known.program}
     return {
         "project": project,

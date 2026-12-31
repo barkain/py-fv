@@ -260,7 +260,10 @@ def tools() -> Path:
 
 def spec_files(project: Path, system: System) -> list[Path]:
     folder = (project / system.spec).parent
-    return sorted([*folder.glob("*.tla"), *folder.glob("*.cfg")])
+    found = sorted([*folder.glob("*.tla"), *folder.glob("*.cfg")])
+    if other := [file.name for file in found if not file.is_file()]:  # a named pipe has no end
+        raise OSError(f"{other[0]} is not a file")
+    return found
 
 
 def tlc(module: str, folder: Path) -> list[str]:
@@ -585,6 +588,7 @@ def check_system(project: Path, system: System, operators: Operators) -> Result:
     module = module_of(system)
     if not spec.with_suffix(".cfg").exists() or not spec.exists():
         return failed(f"{system.spec} or its .cfg file does not exist")
+    files = spec_files(project, system)  # before py-fv reads one of them
     content = spec.with_suffix(".cfg").read_bytes().decode(errors="replace")
     try:
         settings = read_settings(content.replace("\r\n", "\n"))
@@ -601,7 +605,6 @@ def check_system(project: Path, system: System, operators: Operators) -> Result:
             return Result(False, "NOT TRANSLATABLE", (problem.name,))
     if shutil.which("java") is None:
         raise ToolsError("Java is not installed")
-    files = spec_files(project, system)
     special = {name.lower() for name in standard()}  # some file systems ignore the letter case
     for file in files:
         if file.suffix == ".tla" and file.stem.lower() in special:

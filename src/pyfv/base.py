@@ -116,10 +116,13 @@ def in_repository(tree: Tree) -> Tree:
     return replace(tree, root=root, tracked=files(root, "ls-files"))
 
 
-def compare_with_base(tree: Tree, ref: str, after: Described) -> tuple[str, list[Comparison]]:
+def compare_with_base(
+    tree: Tree, ref: str, new: Registered, after: Described
+) -> tuple[str, list[Comparison]]:
     """Return the base commit, and one comparison for each case in either version.
 
-    `after` describes the checked version. The worker did this after the proofs.
+    `new` is the registration that planned the run, because an import can change the file. `after`
+    describes the checked version. The worker did this after the proofs.
     """
     if reason := reason_against(tree.root):
         raise BaseError(reason)
@@ -128,7 +131,8 @@ def compare_with_base(tree: Tree, ref: str, after: Described) -> tuple[str, list
         link_other_files(tree.root, directory)
         tracked = files(tree.root, "ls-tree", "-r", "--name-only", commit)
         base = tree.moved_to(directory, tracked)
-        new = old = registered(tree)
+        check_registration(tree)
+        old = new
         before: Described | str = {}
         try:
             old = registered(base)
@@ -154,9 +158,13 @@ def compare_with_base(tree: Tree, ref: str, after: Described) -> tuple[str, list
     return commit, comparisons
 
 
-def registered(tree: Tree) -> Registered:
+def check_registration(tree: Tree) -> None:
     if not (tree.project / "pyproject.toml").resolve().is_relative_to(tree.root):
         raise ProgramError("pyproject.toml is not in this git repository")
+
+
+def registered(tree: Tree) -> Registered:
+    check_registration(tree)
     return read_cases(tree.project), read_systems(tree.project)
 
 

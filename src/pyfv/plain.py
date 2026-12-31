@@ -104,6 +104,8 @@ def set_limits(limits: dict[int, int]) -> None:
 
 # --- The files of another version ------------------------------------------------------------
 
+MOST_LINKS = 40  # as in Linux, because links can form a circle
+
 
 class Copy:
     """A copy of the repository with other files."""
@@ -151,32 +153,31 @@ def without_dots(path: str) -> str:
     return os.path.normpath(os.path.join(start, *parts[end:]))
 
 
-def path_in(root: str, path: str, tracked: "frozenset[str]" = frozenset()) -> str | None:
+def path_in(root: str, path: str, tracked: "frozenset[str]") -> str | None:
     """Return a path from the root, or None if it is outside.
 
-    Links in the repository stay in the path, because another version can have other links. If
-    such a link is in `tracked`, then a `..` after it stays too: it goes back from the target.
+    This follows each link, as the operating system does. But it stops at the first path in git,
+    because another version can have another link there. The rest of the path stays as it is.
     """
     path = os.path.join(os.getcwd(), path)
     if not is_inside(root, os.path.realpath(path)):
         return None
-    parts = path.split(os.sep)
-    last = len(parts) - parts[::-1].index("..") if ".." in parts else 0
-    place = os.sep
-    for end, part in enumerate(parts[:last], 1):
-        step = os.path.dirname(place) if part == ".." else os.path.join(place, part)
+    place, rest, links = os.sep, path.split(os.sep), 0
+    while rest:
+        part, *rest = rest
+        step = os.path.normpath(os.path.join(place, part))
         if is_inside(root, step) and os.path.relpath(step, root) in tracked:
-            return os.path.join(os.path.relpath(step, root), *parts[end:])
-        place = os.path.realpath(step)
-    path = without_dots(path)
-    inside, parent = ".", path
-    while True:  # the highest folder in the root counts
-        if is_inside(root, real := os.path.realpath(parent)):
-            rest = os.path.relpath(path, parent)
-            inside = os.path.normpath(os.path.join(os.path.relpath(real, root), rest))
-        if parent == os.path.dirname(parent):
-            return inside
-        parent = os.path.dirname(parent)
+            return os.path.join(os.path.relpath(step, root), *rest)
+        if not os.path.islink(step):
+            place = step
+            continue
+        links += 1
+        if links > MOST_LINKS:
+            return None
+        target = os.readlink(step)
+        place = os.sep if os.path.isabs(target) else place
+        rest = [*target.split(os.sep), *rest]
+    return os.path.relpath(place, root)
 
 
 def is_inside(root: str, path: str) -> bool:

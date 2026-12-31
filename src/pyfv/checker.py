@@ -15,10 +15,10 @@ from contextlib import suppress
 from pathlib import Path
 from subprocess import SubprocessError
 
-from pyfv.base import BaseError, compare_with_base, in_repository
+from pyfv.base import BaseError, Registered, compare_with_base, in_repository
 from pyfv.config import PROVE, TEST, Case, ProgramError, System, read_cases, read_systems
 from pyfv.evaluation import EvaluationError
-from pyfv.git import GitError
+from pyfv.git import GitError, changes
 from pyfv.inputs import Found, InputError, check_reports, read_inputs
 from pyfv.limits import SECONDS
 from pyfv.proving import decide
@@ -61,7 +61,7 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
     """Fill the run, and show each result as soon as it is available."""
     options = found.options
     project = Path(options.project).absolute()
-    select(found, project)
+    registered = select(found, project)
     cases = {s.name: s.registered for s in found.subjects if isinstance(s.registered, Case)}
     systems = {s.name: s.registered for s in found.subjects if isinstance(s.registered, System)}
     start = (tuple([str(project), *search_path]), Path.cwd(), tuple(options_of_python))
@@ -72,18 +72,24 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
     try:
         tree = in_repository(tree) if has_base else tree
         used = systems if options.tla else {}
+        before = changes(project)
         answer = run(tree, cases, used, compare=has_base, show=True)
+        if changed := sorted({name for name, _ in before.items() ^ changes(project).items()}):
+            # Then one process can see the old file, and the next one the new file.
+            message = f"The import of the project changed files in git: {', '.join(changed)}"
+            raise Stop(Issue("program_error", message))
         check_subjects(found, tree, answer, show)
     except (GitError, OSError) as error:
         code = "base_unavailable" if has_base else "program_error"
-        raise Stop(Issue(code, f"Cannot compare with {options.base}: {error}")) from error
+        message = f"Cannot compare with {options.base}: {error}" if has_base else str(error)
+        raise Stop(Issue(code, message)) from error
     except ProgramError as error:
         raise Stop(Issue("program_error", str(error))) from error
     if options.base is not None:
         try:
             if isinstance(answer.described, str):
                 raise BaseError(answer.described)
-            commit, items = compare_with_base(tree, options.base, answer.described)
+            commit, items = compare_with_base(tree, options.base, registered, answer.described)
         except (BaseError, GitError, ProgramError, RuntimeError, OSError) as error:
             message = f"Cannot compare with {options.base}: {error}"
             raise Stop(Issue("base_unavailable", message)) from error
@@ -102,7 +108,7 @@ def check_replay(
     project = Path(options.project).absolute()
     if os.name != "posix":
         raise Stop(Issue("replay_unavailable", "--replay needs Linux or macOS"))
-    cases = select(found, project)
+    cases, _ = select(found, project)
     found.subjects = [s for s in found.subjects if isinstance(s.registered, Case)]
     if not found.subjects:
         raise Stop(Issue("no_match", f"{options.only} is not a case"))
@@ -170,8 +176,8 @@ def check_replay(
         raise Stop(Issue("incomplete_replay", message, (subject,)))
 
 
-def select(found: Run, project: Path) -> dict[str, Case]:
-    """Add all selected cases and systems to the run, before any check. Return all cases."""
+def select(found: Run, project: Path) -> Registered:
+    """Add all selected cases and systems to the run, before any check. Return all of them."""
     options = found.options
     if not project.is_dir():
         raise Stop(Issue("project_not_found", f"{options.project} is not a folder"))
@@ -189,7 +195,7 @@ def select(found: Run, project: Path) -> dict[str, Case]:
     is_selected = len(found.subjects) < len(subjects)
     found.is_partial = is_selected or any(subject.is_skipped for subject in subjects)
     found.is_planned = True
-    return cases
+    return cases, systems
 
 
 def check_subjects(found: Run, tree: Tree, answer: Answer, show: Show) -> None:

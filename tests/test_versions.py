@@ -672,7 +672,11 @@ def test_a_clone_without_all_objects(make: Make, tmp_path: Path, options: tuple[
     [
         ("root", "."),
         ("root/a/link/x.py", "a/link/x.py"),  # another version can have another link
-        ("root/a/link/../x.py", "b/x.py"),  # the system goes back from the target of the link
+        ("root/a/link/../x.py", "a/link/../x.py"),
+        ("root/alias/../x.py", "a/link/../x.py"),  # only the second link is in git
+        ("root/local/../b/c", "b/c"),
+        ("root/local/c/../x.py", "b/x.py"),
+        ("root/circle", None),
         ("root/a/../b/c/x.py", "b/c/x.py"),
         ("other/a/x.py", "a/x.py"),
         ("root/a/outside/x.py", None),
@@ -686,7 +690,10 @@ def test_a_path_from_the_root(tmp_path: Path, path: str, inside: str | None) -> 
     (root / "a/link").symlink_to("../b/c")
     (root / "a/outside").symlink_to(tmp_path / "rooted")
     (tmp_path / "other").symlink_to("root")
-    assert path_in(str(root), str(tmp_path / path)) == inside
+    (root / "alias").symlink_to("a/link")
+    (root / "local").symlink_to(root / "b")
+    (root / "circle").symlink_to("circle")
+    assert path_in(str(root), str(tmp_path / path), frozenset({"a/link", "a/outside"})) == inside
 
 
 @pytest.mark.parametrize(
