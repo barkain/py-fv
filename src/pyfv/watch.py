@@ -17,6 +17,8 @@ from contextlib import suppress
 from importlib.machinery import all_suffixes
 from pathlib import Path
 
+from pyfv.config import ProgramError
+
 type State = dict[str, tuple[int, ...]]  # path -> what the file system tells about it
 
 NOTHING = ()  # the state of a broken link, or of a folder that py-fv cannot read
@@ -25,6 +27,10 @@ CACHE = "CACHEDIR.TAG"  # tools mark a folder with this file, if its content can
 SUFFIXES = tuple(all_suffixes())
 OUTPUT = (1, 2)  # a file with the output of py-fv itself always changes
 MOST_NAMES = 5
+
+
+class FilesChanged(ProgramError):
+    """The processes of a check could load different files."""
 
 
 class Watch:
@@ -45,6 +51,10 @@ class Watch:
         for folder in self.other:
             add_folder(folder, found, seen, is_own=False)
         return found
+
+    def reject_changes(self, loaded: Iterable[str]) -> None:
+        if problem := self.problem(loaded):
+            raise FilesChanged(problem)
 
     def problem(self, loaded: Iterable[str] = ()) -> str | None:
         """Tell which files changed. A loaded file can also be in a folder that is not watched."""

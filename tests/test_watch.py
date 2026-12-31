@@ -196,6 +196,24 @@ def test_an_import_changes_the_model(tmp_path: Path, setting: str) -> None:
     assert status == 2
 
 
+@pytest.mark.parametrize("is_first", [True, False])
+def test_the_time_of_a_change(tmp_path: Path, is_first: bool) -> None:
+    """The processes after the first one run at the same time, so they must not even start.
+
+    Otherwise, one of them could read a half of the new file, and the message would be another one.
+    """
+    write_new = f"open({str(tmp_path / 'new')!r}, 'w').close()"
+    code = f"{write_new}\nif 'pyfv' not in sys.modules:\n    raise RuntimeError"
+    if not is_first:
+        code = f"if 'pyfv' not in sys.modules:\n    {write_new}"
+    model = {"policy.py": f"{HEAD}x\n"}
+    write(tmp_path, {**FILES, **model, "impl.py": f"import sys\n{code}\n\n{HEAD}x\n"})
+    status, output = run(tmp_path)
+    assert output.startswith(f"{CHANGED}new. ")
+    assert output.count(CHANGED) == 1
+    assert status == 2
+
+
 def test_an_error_of_the_import(tmp_path: Path) -> None:
     """The change can be the reason for the error, but perhaps there are two problems."""
     code = (

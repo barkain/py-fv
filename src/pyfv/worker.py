@@ -172,24 +172,30 @@ def run(
     There is no answer if a file changes in this time. The processes could load different files.
     """
     # Only the checker needs this. In a worker, its modules could hide a file of the project.
-    from pyfv.watch import Watch
+    from pyfv.watch import FilesChanged, Watch
 
     tree.folder.mkdir(parents=True, exist_ok=True)
     watch = Watch(tree.root, tree.project, tree.search_path)
     try:
-        answer = run_processes(tree, cases, systems, compare=compare, show=show, seconds=seconds)
+        # This process imports everything. The next ones start at the same time, so after a change
+        # each of them could find another file.
+        found = run_first(tree, cases, systems, compare=compare, show=show, seconds=seconds)
+        watch.reject_changes(found.loaded)
+        answer = run_others(tree, cases, systems, found, seconds)
+    except FilesChanged:
+        raise
     except ProgramError as error:
         if problem := watch.problem():  # this can be the reason for the error
             raise ProgramError(f"{error}. Also, {problem}") from error
         raise
-    if problem := watch.problem(answer.loaded):
-        raise ProgramError(problem)
+    watch.reject_changes(answer.loaded)
     return answer
 
 
-def run_processes(
+def run_first(
     tree: Tree, cases: Cases, systems: Systems, *, compare: bool, show: bool, seconds: int | None
 ) -> Answer:
+    """Translate everything in a process with the settings of py-fv."""
     sides = sides_of(cases, systems)
     asked = pickle.dumps((tree, cases, systems, sides, compare, seconds))
     command = partial(command_for, tree, "worker")
@@ -198,8 +204,16 @@ def run_processes(
     is_complete = found.cases.keys() == proofs and found.identities.keys() == {*cases}
     if not is_complete or found.systems.keys() != {*systems} or found.meanings.keys() != {*sides}:
         raise ProgramError("the worker did not translate all cases and systems")
+    return found
+
+
+def run_others(
+    tree: Tree, cases: Cases, systems: Systems, found: Answer, seconds: int | None
+) -> Answer:
+    """Do the same work in new processes of the caller, and remove each result that is different."""
     if not (cases or systems):  # then there is no verdict
         return found
+    sides = sides_of(cases, systems)
     groups: dict[tuple[str, ...], dict[str, Side]] = {}
     for name, side in sides.items():
         groups.setdefault(side.modules, {})[name] = side
