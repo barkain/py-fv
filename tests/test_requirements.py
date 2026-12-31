@@ -214,14 +214,16 @@ def test_the_proof_and_the_test_use_the_same_files(tmp_path: Path) -> None:
 
 
 LATER_IMPORT = r"""
+import ctypes
 from pathlib import Path
 
 folder = Path(__file__).parent
-count = folder.parent / "imports"  # py-fv would notice a changed file in the project
+count = folder / "__pycache__" / "imports"  # py-fv ignores changes in this folder
 with count.open("a") as file:
     file.write(".")
 if count.stat().st_size > 3:  # a proof imports the code three times
-    (folder / "helper.py").write_text("def step(x: int) -> int:\n    return x + 1\n")
+    # Python does not report what a function in C does. This is the same as another program.
+    ctypes.CDLL(None).rename(bytes(folder / "__pycache__/new"), bytes(folder / "helper.py"))
 from helper import step
 
 """
@@ -232,6 +234,8 @@ def test_a_file_that_changes_after_the_proof(tmp_path: Path) -> None:
     model = NUMBER + "return x"
     project = make(tmp_path, LATER_IMPORT + NUMBER + "return step(x)", model, BOTH)
     (project / "helper.py").write_text("def step(x: int) -> int:\n    return x\n")
+    (project / "__pycache__").mkdir()
+    (project / "__pycache__/new").write_text("def step(x: int) -> int:\n    return x + 1\n")
     report = report_of(project)
     assert method(report, "prove")["summary"] == "PROVED"
     [finding] = method(report, "test")["findings"]

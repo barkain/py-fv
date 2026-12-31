@@ -126,7 +126,7 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 | `project_not_found` | The folder of the project does not exist. |
 | `invalid_registration` | `pyproject.toml` contains an error. |
 | `no_match` | No case or system has the name after `--only`, or nothing is registered. |
-| `program_error` | Python cannot import the project, or the project stops its process, also after the answer. Or the answer is not complete. Or [a file changed](DESIGN.md#53-the-project-never-decides-the-verdict) during the import: then the processes could load different files. With `--replay`, the import can also need too much time. |
+| `program_error` | Python cannot import the project, or the project stops its process, also after the answer. Or the answer is not complete. Or the import [changes a file or starts a program](DESIGN.md#53-the-project-never-decides-the-verdict): then the processes could load different files. With `--replay`, the import can also need too much time. |
 | `not_independent` | The code and the model of a case use each other. |
 | `not_tested` | The generated tests of a case are not complete. `findings` contains the reason. |
 | `tool_error` | TLC cannot run, for example because Java is missing. Or the generated tests cannot start, for example on Windows. Or py-fv stopped, because it has a mistake: then the message starts with `py-fv stopped`. |

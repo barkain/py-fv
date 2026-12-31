@@ -50,7 +50,7 @@ from pyfv.dependencies import imported_with, is_from_library, uses_outside
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.limits import limit_resources, limits_for, run_limited
-from pyfv.plain import Run, compile_each_source
+from pyfv.plain import Changes, Run, compile_each_source
 from pyfv.proving import Translation, fields_of, goals_for, parameters_of, translation_of
 from pyfv.snapshot import (
     Snapshot,
@@ -142,7 +142,6 @@ class Answer:
     identities: dict[str, Identity]
     systems: dict[str, Operators]
     meanings: dict[str, Meaning]
-    loaded: tuple[str, ...]  # the file of each module
     described: Described | str  # a text says why py-fv cannot compare this version
 
 
@@ -151,6 +150,11 @@ class Failure:
     """The answer if py-fv cannot import the project."""
 
     error: str
+    is_change: bool
+
+
+class ImportChanges(ProgramError):
+    """The import changes something outside of its process, so each process can be different."""
 
 
 def run(
@@ -169,33 +173,8 @@ def run(
     `compare` also describes all cases and systems that the version registers. `seconds` also sets
     the other limits of `--replay`.
 
-    There is no answer if a file changes in this time. The processes could load different files.
+    There is no answer if the import changes something outside of its process.
     """
-    # Only the checker needs this. In a worker, its modules could hide a file of the project.
-    from pyfv.watch import FilesChanged, Watch
-
-    tree.folder.mkdir(parents=True, exist_ok=True)
-    watch = Watch(tree.root, tree.project, tree.search_path)
-    try:
-        # This process imports everything. The next ones start at the same time, so after a change
-        # each of them could find another file.
-        found = run_first(tree, cases, systems, compare=compare, show=show, seconds=seconds)
-        watch.reject_changes(found.loaded)
-        answer = run_others(tree, cases, systems, found, seconds)
-    except FilesChanged:
-        raise
-    except ProgramError as error:
-        if problem := watch.problem():  # this can be the reason for the error
-            raise ProgramError(f"{error}. Also, {problem}") from error
-        raise
-    watch.reject_changes(answer.loaded)
-    return answer
-
-
-def run_first(
-    tree: Tree, cases: Cases, systems: Systems, *, compare: bool, show: bool, seconds: int | None
-) -> Answer:
-    """Translate everything in a process with the settings of py-fv."""
     sides = sides_of(cases, systems)
     asked = pickle.dumps((tree, cases, systems, sides, compare, seconds))
     command = partial(command_for, tree, "worker")
@@ -204,16 +183,8 @@ def run_first(
     is_complete = found.cases.keys() == proofs and found.identities.keys() == {*cases}
     if not is_complete or found.systems.keys() != {*systems} or found.meanings.keys() != {*sides}:
         raise ProgramError("the worker did not translate all cases and systems")
-    return found
-
-
-def run_others(
-    tree: Tree, cases: Cases, systems: Systems, found: Answer, seconds: int | None
-) -> Answer:
-    """Do the same work in new processes of the caller, and remove each result that is different."""
     if not (cases or systems):  # then there is no verdict
         return found
-    sides = sides_of(cases, systems)
     groups: dict[tuple[str, ...], dict[str, Side]] = {}
     for name, side in sides.items():
         groups.setdefault(side.modules, {})[name] = side
@@ -221,14 +192,16 @@ def run_others(
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        modules = modules_of(cases, systems)
-        together = pool.submit(translate_plain, tree, modules, cases, systems, {}, seconds)
-        alone = pool.map(lambda part: meanings_alone(tree, part, seconds), groups.values())
+        together = pool.submit(translate_together, tree, cases, systems, seconds)
+        alone = [pool.submit(meanings_alone, tree, part, seconds) for part in groups.values()]
         try:
+            errors = [together.exception(), *(job.exception() for job in alone)]
+            # After a change, each other process can have an error too.
+            for error in sorted(errors, key=lambda error: not isinstance(error, ImportChanges)):
+                if error is not None:
+                    raise error
             second = together.result()
-            meanings = {name: found for part in alone for name, found in part.items()}
-        except ProgramError as error:
-            raise ProgramError(f"In a new Python without py-fv: {error}") from error
+            meanings = {name: found for part in alone for name, found in part.result().items()}
         finally:  # a signal can stop this, for example SIGTERM
             pool.shutdown(wait=False, cancel_futures=True)
             for process in [*RUNNING]:
@@ -277,11 +250,22 @@ def translate_plain(
     return translate(tree, asked, command, variables_of(tree, is_alone=True), seconds=seconds)
 
 
+def translate_together(tree: Tree, cases: Cases, systems: Systems, seconds: int | None) -> Answer:
+    try:
+        return translate_plain(tree, modules_of(cases, systems), cases, systems, {}, seconds)
+    except ImportChanges:
+        raise
+    except ProgramError as error:
+        raise ProgramError(f"In a new Python without py-fv: {error}") from error
+
+
 def meanings_alone(tree: Tree, sides: dict[str, Side], seconds: int | None) -> dict[str, Meaning]:
     """Return the meaning of sides with the same modules, in a new Python without other modules."""
     [modules] = {side.modules for side in sides.values()}
     try:
         return translate_plain(tree, modules, {}, {}, sides, seconds).meanings
+    except ImportChanges:
+        raise
     except ProgramError as error:
         return dict.fromkeys(sides, Meaning(problem=str(error)))
 
@@ -348,6 +332,7 @@ def translate(
     seconds: int | None = None,
 ) -> Answer:
     """Do the work of `run` in one process."""
+    tree.folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         request, answer, output = (Path(directory, name) for name in ("ask", "answer", "output"))
         request.write_bytes(asked)
@@ -382,12 +367,12 @@ def translate(
             raise ProgramError(f"the program stops its process with the exit code {status}{reason}")
         try:
             content = decode(answer.read_bytes())
-            is_failure = type(content) is dict and content.keys() == {"error"}
+            is_failure = type(content) is dict and "error" in content
             found: Answer | Failure = read_as(Failure if is_failure else Answer, content)
         except (ValueError, OSError) as error:
             raise ProgramError(f"the answer of the program is not valid: {error}") from error
     if isinstance(found, Failure):
-        raise ProgramError(found.error)
+        raise (ImportChanges if found.is_change else ProgramError)(found.error)
     return found
 
 
@@ -442,7 +427,8 @@ def plain_request(
     """
     limits = {} if seconds is None else limits_for(seconds)
     paths = {"own_path": [*sys.path], "path": [*tree.search_path], "copy": tree.parts_of_copy}
-    return marshal.dumps({**paths, "limits": limits, "check": check, "content": content, **asked})
+    fixed = {"root": str(tree.root), "limits": limits, "check": check, "content": content}
+    return marshal.dumps({**paths, **fixed, **asked})
 
 
 # --- The process of the project --------------------------------------------------------------
@@ -456,20 +442,19 @@ def main(request: str, answer: str) -> None:
         limit_resources(seconds)
     compile_each_source()
     enter(tree)
+    changes = Changes(str(tree.root), request)
     try:
         registered = read_cases(tree.project), read_systems(tree.project)
-        process = os.getpid()
-        import_program(tree.project, *(registered if compare else (cases, systems)))
-        if os.getpid() != process:  # `os.fork` made a second process, and nobody reads its answer
-            os._exit(1)
+        needed = registered if compare else (cases, systems)
+        import_unchanged(changes, partial(import_program, tree.project, *needed))
         content = answer_for(tree, cases, systems, sides, imported_file(Path(request)))
     except ProgramError as error:
-        finish(answer, {"error": str(error)})
+        fail(answer, error)
     try:
         described: dict[str, Any] | str = describe(tree, *registered) if compare else {}
     except (RuntimeError, OSError, SyntaxError, ValueError) as error:  # for example a ZIP file
         described = str(error)
-    finish(answer, content | {"described": described})
+    finish(answer, content | {"described": described}, changes)
 
 
 def check(run: Run, content: bytes, request: str, answer: str) -> NoReturn:
@@ -477,13 +462,47 @@ def check(run: Run, content: bytes, request: str, answer: str) -> NoReturn:
     tree, cases, systems, sides = pickle.loads(content)
     if run.module is not None and run.error is not None:
         traceback.print_exception(run.error)
-        finish(answer, {"error": str(import_problem(run.module, run.error))})
+    if problem := problem_of_import(run):
+        fail(answer, problem)
     found = answer_for(tree, cases, systems, sides, imported_file(Path(request)))
-    finish(answer, found | {"described": {}})
+    finish(answer, found | {"described": {}}, run.changes)
 
 
-def finish(answer: str, content: dict[str, Any]) -> NoReturn:
+def import_unchanged[T](changes: Changes, work: Callable[[], T]) -> T:
+    """Import the project. Stop if this changes something outside of this process."""
+    process = os.getpid()
+    try:
+        found = work()
+    except ProgramError as error:
+        raise with_changes(error, changes.problem()) from error
+    finally:
+        if os.getpid() != process:  # `os.fork` made a second process, and nobody reads its answer
+            os._exit(1)
+    if changed := changes.problem():
+        raise ImportChanges(changed)
+    return found
+
+
+def problem_of_import(run: Run) -> ProgramError | None:
+    """Return the reason why the import by `plain.py` has no meaning."""
+    if run.module is not None and run.error is not None:
+        return with_changes(import_problem(run.module, run.error), run.changed)
+    return ImportChanges(run.changed) if run.changed else None
+
+
+def with_changes(error: ProgramError, changed: str | None) -> ProgramError:
+    """A change can be the reason for the error, but perhaps there are two problems."""
+    return ImportChanges(f"{error}. Also, {changed}") if changed else error
+
+
+def fail(answer: str, error: ProgramError) -> NoReturn:
+    finish(answer, asdict(Failure(str(error), isinstance(error, ImportChanges))))
+
+
+def finish(answer: str, content: dict[str, Any], changes: Changes | None = None) -> NoReturn:
     """Write the answer and stop. A reader never finds a part of an answer."""
+    if changes and (changed := changes.problem()):  # a thread of the project did this
+        content = asdict(Failure(changed, is_change=True))
     part = Path(answer).with_suffix(".part")
     part.write_bytes(encode(content))
     part.replace(answer)
@@ -513,7 +532,6 @@ def answer_for(
         "identities": identities,
         "systems": operators,
         "meanings": meanings,
-        "loaded": tuple(str(path) for name in [*sys.modules] if (path := Module(name).path)),
     }
 
 

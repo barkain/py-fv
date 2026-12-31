@@ -167,12 +167,15 @@ def guard(proof: Proof) -> Iterator[None]:
     it again at the end.
     """
     thread, known, stopped = get_ident(), dict[int, CodeType](), list[Untranslatable]()
+    # A proof starts many thousand functions, and Python reports each call of `id` to all audit
+    # hooks. This also depends only on the place in the memory, but without a report.
+    place = object.__hash__
 
     def start(code: CodeType, *_: object) -> None:
-        if id(code) in known or get_ident() != thread:
+        if place(code) in known or get_ident() != thread:
             return
         if is_known(code, sys._getframe(1), proof):
-            known[id(code)] = code
+            known[place(code)] = code
             return
         names = (code.co_qualname, code.co_filename)
         name, file = (text if type(text) is str else "?" for text in names)

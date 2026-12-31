@@ -477,7 +477,8 @@ def test_old_bytecode(tmp_path: Path) -> None:
 
 
 def test_each_process_has_limits(tmp_path: Path) -> None:
-    limits = tmp_path / "limits"
+    limits = tmp_path / "__pycache__/limits"  # the import cannot change another file
+    limits.parent.mkdir()
     code = "import resource\nkinds = resource.RLIMIT_FSIZE, resource.RLIMIT_CORE\n"
     code += f"with open({str(limits)!r}, 'a') as file:\n"
     code += "    print(*(resource.getrlimit(kind)[0] for kind in kinds), file=file)\n"

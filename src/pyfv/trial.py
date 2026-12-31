@@ -14,20 +14,29 @@ import traceback
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from types import CodeType
 from typing import Any, NoReturn
 
-from pyfv.config import ProgramError, import_problem
+from pyfv.config import ProgramError
 from pyfv.domain import Question, domain_of
 from pyfv.isolation import GENERATED, Untranslatable, all_code, one_proof
 from pyfv.limits import limit_resources
 from pyfv.outcome import without_classes
-from pyfv.plain import Run, compile_each_source
+from pyfv.plain import Changes, Run, compile_each_source
 from pyfv.snapshot import Tree, enter, is_library
 from pyfv.source import class_node, function_node, load, read
 from pyfv.witness import Argument, as_call
-from pyfv.worker import Digests, digest_of, finish, plain_request, reject_copies
+from pyfv.worker import (
+    Digests,
+    digest_of,
+    finish,
+    import_unchanged,
+    plain_request,
+    problem_of_import,
+    reject_copies,
+)
 
 UNKNOWN = "unknown"  # the identity of a function, if nobody knows its source
 # These modules write methods with `exec`, and each text is their own. Other libraries can also run
@@ -63,7 +72,10 @@ def main(request: str, answer: str) -> None:
     limit_resources(asked.seconds)
     compile_each_source()
     enter(asked.tree)
-    write(answer, asked.number, lambda: {"domain": asdict(domain_of(asked))})
+    find = partial(
+        import_unchanged, Changes(str(asked.tree.root), request), partial(domain_of, asked)
+    )
+    write(answer, asked.number, lambda: {"domain": asdict(find())})
 
 
 def write(answer: str, number: str, content: Callable[[], dict[str, Any]]) -> NoReturn:
@@ -113,8 +125,8 @@ def facts_of(trial: Trial, run: Run, begin: int) -> dict[str, Any]:
     if run.error is not None:
         with suppress(Exception):  # it can call `__str__` of the project
             traceback.print_exception(run.error)
-    if run.module is not None and run.error is not None:
-        raise import_problem(run.module, run.error) from run.error
+    if problem := problem_of_import(run):
+        raise problem from run.error
     if run.failure is not None:
         raise Untranslatable(run.failure)
     check_function(trial, run.function)

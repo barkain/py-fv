@@ -583,12 +583,12 @@ def test_a_specification_behind_a_link(make: Make, tmp_path: Path, target: str) 
 # --- A normal project must not need an approval ----------------------------------------------
 
 ROOT = """
-import subprocess
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = next(folder for folder in HERE.parents if (folder / ".git").exists())
-subprocess.run(["git", "rev-parse", "HEAD"], cwd=HERE, check=True, capture_output=True)
+GIT = ROOT / ".git"  # a worktree has a file with the place of the folder
+HEAD = ((Path(GIT.read_text().split()[1]) if GIT.is_file() else GIT) / "HEAD").read_text()
 DATA = (ROOT / "secret.txt").read_text()
 """
 

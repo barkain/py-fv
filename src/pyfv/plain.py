@@ -20,7 +20,7 @@ import os  # noqa: E402
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
     from importlib.machinery import ModuleSpec
     from types import CodeType, ModuleType
     from typing import Any
@@ -230,6 +230,197 @@ def enter(path: "Sequence[str]", copy: "Copy | None") -> None:
         sys.meta_path[:] = hooks
 
 
+# --- What an import changes outside of its process -------------------------------------------
+
+# Python reports each of these actions before it does them. For each path, this is its place in the
+# arguments, and the place of the open folder where the path starts.
+ACTIONS: "dict[str, tuple[tuple[int, int | None], ...]]" = {
+    "os.chflags": ((0, None),),
+    "os.chmod": ((0, 2),),
+    "os.chown": ((0, 3),),
+    "os.link": ((1, 3),),
+    "os.mkdir": ((0, 2),),
+    "os.remove": ((0, 1),),
+    "os.removexattr": ((0, None),),
+    "os.rename": ((0, 2), (1, 3)),
+    "os.rmdir": ((0, 1),),
+    "os.setxattr": ((0, None),),
+    "os.symlink": ((1, 2),),
+    "os.truncate": ((0, None),),
+    "os.utime": ((0, 3),),
+}
+NEEDS_NOTHING = {"os.link", "os.mkdir", "os.symlink"}  # they change no file that exists
+PROGRAMS = {
+    "os.exec",
+    "os.fork",
+    "os.forkpty",
+    "os.posix_spawn",
+    "os.spawn",
+    "os.startfile",
+    "os.system",
+    "subprocess.Popen",
+}
+# `multiprocessing` loads one of these modules when it starts a new Python. For this, it calls a
+# function in C, and Python does not report it.
+STARTERS = {
+    "multiprocessing.popen_forkserver",
+    "multiprocessing.popen_spawn_posix",
+    "multiprocessing.popen_spawn_win32",
+}
+WRITES = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+NO_FOLDER = -1  # Python uses it if a path does not start in an open folder
+MOST_NAMES = 5
+
+
+class Changes:
+    """Notice what the import of the project changes outside of its process.
+
+    All processes of a check must start in the same state. If not, the import of the code can
+    select the model that the next process loads. A list of all files is not enough for this,
+    because it must know in advance which folders, links and times are important. But Python
+    reports each action of Python code. So this compares the state of each path that an action
+    names: before the first action, before each other one, and after the import. For a proof, it
+    does this again before the answer, because a thread of the project can still work.
+    """
+
+    def __init__(self, root: str, request: str) -> None:
+        self.root, self.own = root, os.path.dirname(request)  # only py-fv writes into `own`
+        self.before: dict[str, object] = {}  # path -> its state before the first action
+        self.different: set[str] = set()  # also for a short time, because processes run in parallel
+        self.unknown: set[str] = set()  # actions without a path
+        self.unclear: set[str] = set()  # `os.open` does not report an open folder
+        self.programs: set[str] = set()  # nobody knows what they change
+        self.temporary: set[str] = set()
+        self.caches: set[str | None] = set()  # the folders for bytecode
+        self.is_active, self.is_complete = True, False
+        sys.addaudithook(self.note)
+        sys.audit(HELLO)  # another hook can block this one, and then there is no error
+
+    def note(self, event: str, arguments: "tuple[Any, ...]") -> None:
+        if not self.is_active:
+            return
+        self.is_complete |= event == HELLO
+        try:
+            if event == "open":
+                self.note_open(*arguments)
+            elif event in ACTIONS:
+                for path, folder in ACTIONS[event]:
+                    start = NO_FOLDER if folder is None else arguments[folder]
+                    place = place_of(arguments[path], start)
+                    if event not in NEEDS_NOTHING or not os.path.lexists(place):
+                        self.compare(place)
+            elif event in PROGRAMS:
+                is_name = event == "subprocess.Popen"  # a complete command can contain a password
+                self.programs.add(f"{event} {arguments[0]}" if is_name else event)
+            elif event in ("tempfile.mkstemp", "tempfile.mkdtemp"):
+                self.temporary.add(os.fsdecode(arguments[0]))
+        except Exception:  # an error here would change what the project does
+            self.unknown.add(event)
+
+    def note_open(self, path: "Any", mode: str | None, flags: int) -> None:
+        if isinstance(path, int) or not (flags & WRITES or {*(mode or "")} & {*"wax+"}):
+            return
+        if os.path.isdir(path) and os.path.isabs(path):
+            return  # this only makes a temporary file without a name
+        place = place_of(path)
+        self.compare(place)
+        if mode is None and not os.path.isabs(path):
+            self.unclear.add(place)
+
+    def compare(self, place: str) -> None:
+        state = state_of(place)
+        if self.before.setdefault(place, state) != state:
+            self.different.add(place)
+
+    def problem(self) -> str | None:
+        """Return a text with everything that the project changed until now."""
+        for place in [*self.before]:  # a thread of the project can still add one
+            self.compare(place)
+        self.caches.add(sys.pycache_prefix)
+        found = [place for place in self.different | self.unclear if not self.is_free(place)]
+        names = [os.path.normpath(place) for place in found]
+        names = [os.path.relpath(p, self.root) if is_inside(self.root, p) else p for p in names]
+        self.programs |= STARTERS & sys.modules.keys()
+        problems = []
+        if not self.is_complete:
+            text = "another audit hook of this Python blocks the one of py-fv"
+            problems.append(f"{text}. So nobody knows what the import of the project changes")
+        if names or self.unknown:
+            text = f"{CHANGED}: {listed([*names, *self.unknown])}"
+            problems.append(f"{text}. Each process of a check must find the same files")
+        if self.programs:
+            text = f"the import of the project starts another program: {listed(self.programs)}"
+            problems.append(f"{text}. py-fv does not know what this program changes")
+        return ". Also, ".join(problems) or None
+
+    def is_free(self, path: str) -> bool:
+        """Return True if no other process can depend on this path.
+
+        This is true for bytecode, and for a new file of `tempfile` with a random name. But a
+        project can load each file of a folder of its own, also with a random name.
+        """
+        if "__pycache__" in path.split(os.sep) or is_inside(self.own, path):
+            return True
+        if any(cache and is_inside(cache, path) for cache in self.caches):
+            return True
+        names = self.temporary
+        # `tempfile` makes a file only to test its folder. The name of a module has a suffix.
+        if self.before[path] == state_of(path) == NOTHING and "." not in os.path.basename(path):
+            names = {path, *names}
+        folder = getattr(sys.modules.get("tempfile"), "tempdir", None)
+        return any(is_inside(name, path) and os.path.dirname(name) == folder for name in names)
+
+
+HELLO = "pyfv.hello"
+NOTHING = [None, None]  # the state of a path that does not exist
+CHANGED = "files changed during the import of the project"
+
+
+def listed(names: "Iterable[str]") -> str:
+    found = sorted({*names})
+    more = f" and {len(found) - MOST_NAMES} more" if len(found) > MOST_NAMES else ""
+    return ", ".join(found[:MOST_NAMES]) + more
+
+
+def place_of(path: "Any", folder: int = NO_FOLDER) -> str:
+    if isinstance(path, int):
+        return opened(path)
+    start = os.getcwd() if folder == NO_FOLDER else opened(folder)
+    return os.path.join(start, os.fsdecode(path))
+
+
+def opened(number: int) -> str:
+    """Return the path of an open file or folder. Only Linux can tell it."""
+    return os.readlink(f"/proc/self/fd/{number}")
+
+
+KIND, FOLDER, FILE, LINK = 0o170000, 0o040000, 0o100000, 0o120000  # from the module `stat`
+
+
+def state_of(path: str) -> list[tuple[int, ...] | None]:
+    """Return what the file system tells about a path, and about the target if it is a link.
+
+    A program can set the time of the last change, for example with `shutil.copy2`. It cannot set
+    `st_ctime`, but for a folder this time also changes if the new mode is equal to the old one.
+    """
+    found: list[tuple[int, ...] | None] = []
+    for ask in (os.lstat, os.stat):
+        try:
+            status = ask(path)
+        except (OSError, ValueError):
+            found.append(None)
+            continue
+        kind = status.st_mode & KIND
+        times: tuple[int, ...] = ()
+        if kind == FOLDER:
+            times = (status.st_mtime_ns,)
+        elif kind in (FILE, LINK):  # the times of a device can always change
+            times = status.st_size, status.st_mtime_ns, status.st_ctime_ns
+        own = status.st_mode, status.st_uid, status.st_gid, status.st_dev, status.st_ino
+        found.append((*own, *times))
+    return found
+
+
 # --- One process -----------------------------------------------------------------------------
 
 
@@ -248,6 +439,8 @@ class Run:
         self.module: str | None = None  # its import failed
         self.error: BaseException | None = None  # the last one
         self.failure: str | None = None  # the reason why the outcomes have no meaning
+        self.changes: Changes  # everything that the project changes outside of this process
+        self.changed: str | None = None  # its text after the import
         self.before = [*sys.meta_path], [*sys.path_hooks], sys.pycache_prefix
         self.limit = sys.getrecursionlimit()
 
@@ -427,6 +620,7 @@ if __name__ == "__main__":
     request, answer = sys.argv[1:]
     run, asked = prepare(request)
     process, has_call = os.getpid(), asked["function"] is not None
+    run.changes = Changes(asked["root"], request)
     try:
         # In the second run, a module can call its own function during the import.
         with Watch(run.at_import, is_active=has_call and asked["is_alone"]):
@@ -436,7 +630,9 @@ if __name__ == "__main__":
                 except BaseException as error:
                     run.module, run.error = module, error
                     break
-        if has_call and run.module is None:
+        run.changed = run.changes.problem()
+        if has_call and run.module is None and run.changed is None:
+            run.changes.is_active = False  # a function can change a file
             call(run, asked)
     except OutcomeError as error:
         run.failure = str(error)

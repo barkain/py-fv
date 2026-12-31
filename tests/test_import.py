@@ -132,7 +132,7 @@ def test_a_difference_removes_the_result(tmp_path: Path, part: str) -> None:
     found = worker.run(tree, read_cases(tmp_path), {}, compare=False)
     assert differences(found, found) == {}
     parts = {"cases": found.cases, "identities": found.identities, "systems": {}, "meanings": {}}
-    other = Answer(**{**parts, part: {}}, loaded=(), described={})  # type: ignore[arg-type]
+    other = Answer(**{**parts, part: {}}, described={})  # type: ignore[arg-type]
     after = without(found, differences(found, other))
     assert after.cases["c"].untranslatable == worker.DEPENDS
     files = found.identities["c"].files
@@ -275,7 +275,7 @@ seen = {
     "threads": threading.active_count(),
     "folder": os.getcwd(),
 }
-with (Path(__file__).parents[1] / "seen").open("a") as file:  # not in the project
+with (Path(__file__).parent / "__pycache__" / "seen").open("a") as file:  # py-fv ignores it
     file.write(json.dumps(seen) + "\\n")
 """
 
@@ -298,13 +298,15 @@ def test_the_second_process_is_the_python_of_the_caller(
     project = tmp_path / "app"
     main = f"import sys\nsys.path.insert(0, {str(project)!r})\nimport impl\n"
     write(project, {**FILES, "impl.py": f"{SEEN}\n{HEAD}x\n", "main.py": main})
+    seen = project / "__pycache__" / "seen"
+    seen.parent.mkdir()
     # With `-S`, Python does not find py-fv, so the path contains it.
     places = os.pathsep.join(path for path in sys.path if path.endswith(("src", "-packages")))
     own = {"OWN": "1"} | ({"PYTHONPATH": places} if "-S" in options else {})
     assert start(*options, str(project / "main.py"), **own) == (0, "")
     status, output = start(*options, "-m", "pyfv.cli", str(project), **own)
     assert status == 0, output
-    alone, first, *others = map(json.loads, (tmp_path / "seen").read_text().splitlines())
+    alone, first, *others = map(json.loads, seen.read_text().splitlines())
     assert others == [alone, alone]
     assert first != alone
 

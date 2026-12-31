@@ -146,7 +146,8 @@ def test_the_checker_never_imports_the_project(tmp_path: Path, options: list[str
     """The process that prints the verdict has no module of any version of the project."""
     repository = Repository(tmp_path / "repository")
     files = {"pyproject.toml": CASE.format("policy"), "policy.py": charge(1)}
-    log = tmp_path / "log"
+    log = tmp_path / "__pycache__" / "log"  # py-fv ignores changes in this folder
+    log.parent.mkdir()
     note = f"import os\nopen({str(log)!r}, 'a').write(str(os.getpid()) + '\\n')\n"
     repository.commit({**files, "impl.py": note + charge(1)})
     repository.add({"policy.py": charge(1).replace("+ 1", "+ 1 + 0")})
@@ -212,8 +213,12 @@ def test_a_program_that_continues_does_not_stop_the_check(tmp_path: Path) -> Non
     repository.commit({**files, "impl.py": charge(1)})
     command = [sys.executable, "-B", "-m", "pyfv.cli", ".", "--base", "HEAD"]
     with (tmp_path / "output").open("w") as output:
-        result = subprocess.run(command, cwd=repository.root, stdout=output, timeout=30)
-    assert result.returncode == 0
+        result = subprocess.run(
+            command, cwd=repository.root, stdout=output, stderr=output, timeout=30
+        )
+    assert result.returncode == 2
+    text = "the import of the project starts another program: subprocess.Popen sleep. "
+    assert (tmp_path / "output").read_text().startswith(text)
 
 
 def test_a_thread_that_continues_does_not_stop_the_check(tmp_path: Path) -> None:

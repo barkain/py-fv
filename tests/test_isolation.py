@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from conftest import EXAMPLES, MakeModule
 
-from pyfv import Untranslatable, annotations, isolation, prove
+from pyfv import Status, Untranslatable, annotations, isolation, prove
 from pyfv.isolation import one_proof
 
 # Each part prints a text if something calls it. The program itself is correct.
@@ -257,6 +257,28 @@ def test_the_guard_leaves_no_trace() -> None:
         sys.settrace(before)
     assert [sys.monitoring.get_tool(number) for number in range(6)] == tools
     assert isolation.PROOF.get() is None
+
+
+COUNT = """
+import sys
+from pyfv import prove
+import program
+
+reports = []
+sys.addaudithook(lambda event, _: reports.append(event) if event == "builtins.id" else None)
+print(*(check.status for check in prove(program.code, program.model).checks), len(reports))
+"""
+
+
+def test_a_proof_makes_few_audit_events(tmp_path: Path) -> None:
+    """Each worker has an audit hook. One event for each function would double the time."""
+    function = "def {}(x: int) -> int:\n    return min(x, {})\n\n\n"
+    (tmp_path / "program.py").write_text(function.format("code", 1) + function.format("model", 1))
+    command = [sys.executable, "-B", "-c", COUNT]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=True)
+    status, number = result.stdout.split()
+    assert status == Status.PROVED
+    assert int(number) < 500
 
 
 def test_a_proof_needs_a_place_for_its_monitor() -> None:
