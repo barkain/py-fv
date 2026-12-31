@@ -38,7 +38,7 @@ def options_of(command: list[str]) -> list[str]:
     """
     found, rest = [], iter(command[1:])
     for text in rest:
-        if not text.startswith("-") or text == "-":
+        if not text.startswith("-") or text in ("-", "--"):
             break
         found.append(text)
         if text.startswith("--"):  # `--check-hash-based-pycs` has a value

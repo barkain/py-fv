@@ -391,11 +391,6 @@ def check_old_model(
         old_files = [file.path for file in before.values() if not file.is_installed]
         for path in ("pyproject.toml", *old_files):
             put(copy, place(base, path), base.root / place(base, path))
-        olds = [base.root / place(base, path) for path in old_files]
-        for link in base.tracked:  # the program can find an old file with a link
-            target = (base.root / link).resolve() if (base.root / link).is_symlink() else None
-            if target and any(old.is_relative_to(target) for old in olds):
-                put(copy, Path(link), base.root / link)
         try:
             answer = run(copy, {name: read_cases(copy.project)[name]}, {}, compare=True)
         except ProgramError as error:

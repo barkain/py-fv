@@ -297,16 +297,17 @@ LIBRARY = os.path.dirname(os.__file__)  # py-fv never translates a function of t
 
 
 def compile_each_source() -> None:
-    """Never use old bytecode, and write no new one.
+    """Never use old bytecode. Python does not notice each change of a file.
 
-    Python does not notice each change of a file. There are settings for this too, but the project
-    can read them.
+    There are settings for this too, but the project can read them. A module without bytecode has a
+    usual import, which writes the bytecode, because the project can also see this file.
     """
 
     def get_code(self: "Any", name: str) -> "CodeType | None":
         path = self.get_filename(name)
         own = f"{LIBRARY}/{name.replace('.', '/')}"
-        if path in (f"{own}.py", f"{own}/__init__.py"):
+        is_library = path in (f"{own}.py", f"{own}/__init__.py")
+        if is_library or not os.path.exists(external.cache_from_source(path)):
             return GET_CODE(self, name)
         code: CodeType = self.source_to_code(self.get_data(path), path)
         return code

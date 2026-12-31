@@ -12,6 +12,7 @@ which only imports the module of the code, or only the one of the model.
 import json
 import os
 import py_compile
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -197,6 +198,25 @@ def test_a_setting_of_pyfv_changes_the_import(tmp_path: Path, setting: str, meth
     assert status == 1
 
 
+@pytest.mark.parametrize("method", ["prove", "test"])
+def test_the_first_bytecode(tmp_path: Path, method: str) -> None:
+    """A usual import writes the bytecode before the module starts, so the project can see it."""
+    code = CODE.replace("not hasattr(urllib, 'parse')", "os.path.exists(__cached__)")
+    cases = f'{FILES["pyproject.toml"]}require = ["{method}"]\n'
+    write(tmp_path, {**FILES, "impl.py": code, "pyproject.toml": cases})
+    first, second = "c: NOT TRANSLATABLE", "c: FAILED (0/1"
+    if method == "test":
+        first = second = "c: FAILED (generated"
+    for result in (first, second):
+        status, output = start("-m", "pyfv.cli", str(tmp_path))
+        assert result in output
+        assert status == 1
+    shutil.rmtree(tmp_path / "__pycache__")
+    status, output = start("-B", "-m", "pyfv.cli", str(tmp_path))
+    assert status == 0
+    assert not (tmp_path / "__pycache__").exists()
+
+
 def test_the_options_of_the_caller(tmp_path: Path) -> None:
     """With `-P`, Python itself uses `rates.py`, so this is the correct file."""
     code = CODE.replace("not hasattr(urllib, 'parse')", f"not {SETTINGS['a safe path']}")
@@ -217,6 +237,7 @@ def test_the_options_of_the_caller(tmp_path: Path) -> None:
         ("python -W error -BX dev -m pyfv.cli", "-W error -BX dev"),
         ("python --check-hash-based-pycs never -S a.py -O", "--check-hash-based-pycs never -S"),
         ("python -E - -O", "-E"),
+        ("python -E -- a.py -O", "-E"),
         ("python", ""),
     ],
 )
@@ -419,6 +440,21 @@ def test_the_code_changes_a_function_of_the_model(tmp_path: Path, part: str) -> 
     assert code == 1
 
 
+def test_the_rules_change_the_model(tmp_path: Path) -> None:
+    """Without its rules, the model is another function."""
+    rules = f"import importlib, os, sys\nimport policy, rates\n\n{OTHER_FOLDER}"
+    rules += "importlib.reload(rates)\nimportlib.reload(policy)\n\n"
+    rules += "def rule(y: int, x: int) -> bool:\n    return y > x\n"
+    files = {**FILES, "impl.py": f"{HEAD}x + 1\n", "rules.py": rules}
+    files["policy.py"] = f"from rates import adjust\n\n{HEAD}adjust(x)\n"
+    files["pyproject.toml"] += 'rules = "rules:rule"\n'
+    write(tmp_path, files)
+    code, output = run(tmp_path)
+    file = tmp_path.resolve() / "rates.py"
+    assert f"{worker.DEPENDS} that only imports policy; rates is then {file}" in output
+    assert code == 1
+
+
 def test_a_model_hides_a_file_of_the_code(tmp_path: Path) -> None:
     """An operator of a system is a side too."""
     write(tmp_path, {**FILES, "impl.py": HIDDEN["policy.py"], "policy.py": HIDDEN["impl.py"]})
@@ -481,22 +517,18 @@ def test_a_model_that_needs_the_code(tmp_path: Path) -> None:
     assert status == 1
 
 
-def test_a_link_in_the_old_model(tmp_path: Path) -> None:
-    """Only links change. The old model needs its old link, and the code needs its new one."""
-    for name, end in {"a": "", "b": " + 1", "c": "", "d": " + 1"}.items():
-        write(tmp_path, {f"lib/{name}.py": f"{RATES}{end}\n"})
-    texts = {name: f"from {name} import adjust\n\n{HEAD}adjust(x)\n" for name in ("rates", "fees")}
-    write(tmp_path, {**FILES, "impl.py": texts["fees"], "policy.py": texts["rates"]})
-    links = {tmp_path / "rates.py": ("lib/a.py", "lib/b.py")}
-    links |= {tmp_path / "fees.py": ("lib/c.py", "lib/d.py")}
-    for version in (0, 1):
-        for link, targets in links.items():
-            link.unlink(missing_ok=True)
-            link.symlink_to(targets[version])
-        if version == 0:
-            for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
-                git(tmp_path, *command)
-    status, output = run(tmp_path, "--base", "main")
+def test_an_unrelated_link(tmp_path: Path) -> None:
+    """One link was in the base version, and is a folder now. The other one leads to itself."""
+    write(tmp_path / "project", {**FILES, "impl.py": f"{HEAD}x\n"})
+    (tmp_path / "alias").symlink_to("project")
+    (tmp_path / "loop").symlink_to("loop")
+    for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
+        git(tmp_path, *command)
+    (tmp_path / "alias").unlink()
+    changed = dict.fromkeys(("project/impl.py", "project/policy.py"), f"{HEAD}x + 1\n")
+    write(tmp_path, {"alias/readme.txt": "text", **changed})
+    git(tmp_path, "add", ".")
+    status, output = run(tmp_path / "project", "--base", "main")
     assert "c: PROVED" in output
     assert "The new code does not agree with the old specification" in output
     assert status == 3

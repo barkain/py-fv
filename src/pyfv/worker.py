@@ -208,9 +208,12 @@ def sides_of(cases: Cases, systems: Systems) -> dict[str, Side]:
     found: dict[str, Side] = {}
     proofs = {name: case for name, case in cases.items() if PROVE in case.require}
     for name, case in proofs.items():
-        code = replace(case, model=case.code, rules=None)
         model = replace(case, code=case.model)
-        for part, content in (("code", code), ("model", model)):
+        parts = {"code": replace(case, model=case.code, rules=None)}
+        parts["model"] = replace(model, rules=None)
+        if case.rules:
+            parts["rules"] = model
+        for part, content in parts.items():
             modules = modules_of({name: content}, {})
             found[f"case {name}: {part}"] = Side(f"case {name}", modules, content)
     for name, system in systems.items():
