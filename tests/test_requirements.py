@@ -217,9 +217,10 @@ LATER_IMPORT = r"""
 from pathlib import Path
 
 folder = Path(__file__).parent
-with (folder / "imports").open("a") as file:
+count = folder.parent / "imports"  # py-fv would notice a changed file in the project
+with count.open("a") as file:
     file.write(".")
-if (folder / "imports").stat().st_size > 3:  # a proof imports the code three times
+if count.stat().st_size > 3:  # a proof imports the code three times
     (folder / "helper.py").write_text("def step(x: int) -> int:\n    return x + 1\n")
 from helper import step
 

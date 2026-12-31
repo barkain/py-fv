@@ -18,7 +18,7 @@ from subprocess import SubprocessError
 from pyfv.base import BaseError, Registered, compare_with_base, in_repository
 from pyfv.config import PROVE, TEST, Case, ProgramError, System, read_cases, read_systems
 from pyfv.evaluation import EvaluationError
-from pyfv.git import GitError, changes
+from pyfv.git import GitError
 from pyfv.inputs import Found, InputError, check_reports, read_inputs
 from pyfv.limits import SECONDS
 from pyfv.proving import decide
@@ -72,12 +72,7 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
     try:
         tree = in_repository(tree) if has_base else tree
         used = systems if options.tla else {}
-        before = changes(project)
         answer = run(tree, cases, used, compare=has_base, show=True)
-        if changed := sorted({name for name, _ in before.items() ^ changes(project).items()}):
-            # Then one process can see the old file, and the next one the new file.
-            message = f"The import of the project changed files in git: {', '.join(changed)}"
-            raise Stop(Issue("program_error", message))
         check_subjects(found, tree, answer, show)
     except (GitError, OSError) as error:
         code = "base_unavailable" if has_base else "program_error"

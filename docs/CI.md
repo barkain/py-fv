@@ -92,7 +92,7 @@ Comments and formatting are not a change. For a proof, an `import` that the mode
 | `PROJECT REMOVED` | Another project of the repository no longer registers a case or a system. Perhaps its cases moved to your project. Then they look new here. Compare the old and the new models. | Yes |
 | `CHANGED IN ANOTHER PROJECT` | Your project has a new case or system. At the same time, another project removed one, or registered it in a different way. Compare the old and the new models. | Yes |
 | `PROJECT NOT COMPARED` | The base registration of another project is not correct, and this registration changed. So its old cases are not known. | Yes |
-| `MODEL NOT COMPARED` | The base version does not run here, for example because the change removes a package or a git submodule. So its meaning is not known. | Yes |
+| `MODEL NOT COMPARED` | The base version does not run here, for example because the change removes a package or a git submodule, or because the import of the base version writes files. So its meaning is not known. | Yes |
 | `MODEL NOT COMPARED`, with the path of an installed package | Python uses the model or the rules from this package, and not from the repository. So git does not show a change of them. | Yes. Put the model into the repository, or install it as editable. |
 | `MODEL NOT COMPARED`, for a case with only [generated tests](TESTS.md#protect-the-tests) | The model uses something outside its own files, for example `pathlib` or an installed package. So an equal text can have another meaning. The message names each part. | Yes. Put the data into a Python file, and use only [these modules](TESTS.md#python-modules-for-a-model). |
 | `MODEL DEPENDS ON THE CODE` | The model uses the file of the production function. So a change of the code can also change the model. | Yes. Correct the model. |
@@ -125,6 +125,7 @@ If py-fv cannot do the check, the exit code is 2:
 | `X is not in this git repository` | Move the file into the repository. If it is a package, you can also install it from a lock file. |
 | `The code and the model must be independent` | The model or a rule uses the production function, or this function uses the model. Write both independently. Otherwise the proof is trivial. |
 | `the program stops its process` | The import of the project ends Python, for example with `os._exit`. Remove this from the import. |
+| `files changed during the import of the project: X` | The import of your project writes into its own folder. Or another program wrote the file at the same time. Then the processes of py-fv could load different files. Make a generated file before the check, and write a log file to another folder. |
 | `the import of the project needs more than 300 seconds` | py-fv imports all registered modules of a version together. Perhaps one of them waits for another program. Remove this from the import. |
 | `the import of the project does something else in a new Python that only imports X` | X means something else, or its import fails, if Python did not load another module of your project before. Add the missing `import` to X, or remove the dependence. |
 | `Python imports X from Y, and not from Z` | Another package has the same name as a folder of your project. Rename the folder, or add `__init__.py` to it. This rule is also for the helpers and types of a model. |

@@ -1,6 +1,5 @@
 """Read the versions of a project from git."""
 
-import hashlib
 import os
 import subprocess
 import tempfile
@@ -12,13 +11,7 @@ from pathlib import Path
 LOCAL = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR"}
 LOCAL |= {"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"}
 
-SETTINGS = [
-    "--no-optional-locks",
-    "-c",
-    f"core.hooksPath={os.devnull}",
-    "-c",
-    "submodule.recurse=false",
-]
+SETTINGS = ["-c", f"core.hooksPath={os.devnull}", "-c", "submodule.recurse=false"]
 SETTINGS += ["-c", "core.sparseCheckout=false"]  # the base version needs all files
 SUBMODULE = "160000"
 
@@ -46,23 +39,6 @@ def git(directory: Path, *arguments: str) -> str:
 def files(directory: Path, *arguments: str) -> frozenset[str]:
     """Return the output of a git command that lists files with the option `-z`."""
     return frozenset(filter(None, git(directory, *arguments, "-z").split("\0")))
-
-
-def changes(folder: Path) -> dict[str, str]:
-    """Return the changed files of the repository, and a hash of each one.
-
-    Without a repository, py-fv does not know the files of the project. Then this returns nothing.
-    """
-    try:
-        root = Path(git(folder, "rev-parse", "--show-toplevel").rstrip("\n"))
-        names = files(root, "diff", "--name-only", "--no-relative", "--no-ext-diff")
-    except (GitError, OSError):
-        return {}
-    found = ((name, root / name) for name in names)
-    return {
-        name: hashlib.sha256(file.read_bytes()).hexdigest() if file.is_file() else "no file"
-        for name, file in found
-    }
 
 
 def common_version(directory: Path, ref: str) -> str:

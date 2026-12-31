@@ -134,14 +134,20 @@ def compare_with_base(
         check_registration(tree)
         old = new
         before: Described | str = {}
+        if missing:
+            before = f"these submodules are not available: {', '.join(missing)}"
         try:
             old = registered(base)
-            if missing:
-                before = f"these submodules are not available: {', '.join(missing)}"
-            elif any(old):
-                before = run(base, {}, {}, compare=True).described
         except ProgramError as error:  # a pull request must be able to correct this
             before = str(error)
+        is_new = bool(new[0].keys() - old[0] or new[1].keys() - old[1])
+        # The import of the base version can change its files, so read the other projects first.
+        others = other_projects(base, tree, is_new=is_new)
+        if any(old) and not before:
+            try:
+                before = run(base, {}, {}, compare=True).described
+            except ProgramError as error:
+                before = str(error)
         comparisons = [
             compare_case(name, old[0].get(name), case, before, after[f"case {name}"], base, tree)
             for name, case in new[0].items()
@@ -153,9 +159,7 @@ def compare_with_base(
             compare_system(name, old[1].get(name), new[1].get(name), before, after, base, tree)
             for name in old[1] | new[1]
         ]
-        is_new = bool(new[0].keys() - old[0] or new[1].keys() - old[1])
-        comparisons += other_projects(base, tree, is_new=is_new)
-    return commit, comparisons
+    return commit, comparisons + others
 
 
 def check_registration(tree: Tree) -> None:

@@ -142,6 +142,7 @@ class Answer:
     identities: dict[str, Identity]
     systems: dict[str, Operators]
     meanings: dict[str, Meaning]
+    loaded: tuple[str, ...]  # the file of each module
     described: Described | str  # a text says why py-fv cannot compare this version
 
 
@@ -167,7 +168,28 @@ def run(
 
     `compare` also describes all cases and systems that the version registers. `seconds` also sets
     the other limits of `--replay`.
+
+    There is no answer if a file changes in this time. The processes could load different files.
     """
+    # Only the checker needs this. In a worker, its modules could hide a file of the project.
+    from pyfv.watch import Watch
+
+    tree.folder.mkdir(parents=True, exist_ok=True)
+    watch = Watch(tree.root, tree.project, tree.search_path)
+    try:
+        answer = run_processes(tree, cases, systems, compare=compare, show=show, seconds=seconds)
+    except ProgramError as error:
+        if problem := watch.problem():  # this can be the reason for the error
+            raise ProgramError(f"{error}. Also, {problem}") from error
+        raise
+    if problem := watch.problem(answer.loaded):
+        raise ProgramError(problem)
+    return answer
+
+
+def run_processes(
+    tree: Tree, cases: Cases, systems: Systems, *, compare: bool, show: bool, seconds: int | None
+) -> Answer:
     sides = sides_of(cases, systems)
     asked = pickle.dumps((tree, cases, systems, sides, compare, seconds))
     command = partial(command_for, tree, "worker")
@@ -312,7 +334,6 @@ def translate(
     seconds: int | None = None,
 ) -> Answer:
     """Do the work of `run` in one process."""
-    tree.folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         request, answer, output = (Path(directory, name) for name in ("ask", "answer", "output"))
         request.write_bytes(asked)
@@ -478,6 +499,7 @@ def answer_for(
         "identities": identities,
         "systems": operators,
         "meanings": meanings,
+        "loaded": tuple(str(path) for name in [*sys.modules] if (path := Module(name).path)),
     }
 
 

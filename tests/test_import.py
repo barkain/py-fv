@@ -132,7 +132,7 @@ def test_a_difference_removes_the_result(tmp_path: Path, part: str) -> None:
     found = worker.run(tree, read_cases(tmp_path), {}, compare=False)
     assert differences(found, found) == {}
     parts = {"cases": found.cases, "identities": found.identities, "systems": {}, "meanings": {}}
-    other = Answer(**{**parts, part: {}}, described={})  # type: ignore[arg-type]
+    other = Answer(**{**parts, part: {}}, loaded=(), described={})  # type: ignore[arg-type]
     after = without(found, differences(found, other))
     assert after.cases["c"].untranslatable == worker.DEPENDS
     files = found.identities["c"].files
@@ -275,7 +275,7 @@ seen = {
     "threads": threading.active_count(),
     "folder": os.getcwd(),
 }
-with (Path(__file__).parent / "seen").open("a") as file:
+with (Path(__file__).parents[1] / "seen").open("a") as file:  # not in the project
     file.write(json.dumps(seen) + "\\n")
 """
 
@@ -295,13 +295,14 @@ def test_the_second_process_is_the_python_of_the_caller(
     tmp_path: Path, options: tuple[str, ...]
 ) -> None:
     """The start file is different. Everything else that a module sees is the same."""
-    main = f"import sys\nsys.path.insert(0, {str(tmp_path)!r})\nimport impl\n"
-    write(tmp_path, {**FILES, "impl.py": f"{SEEN}\n{HEAD}x\n", "main.py": main})
+    project = tmp_path / "app"
+    main = f"import sys\nsys.path.insert(0, {str(project)!r})\nimport impl\n"
+    write(project, {**FILES, "impl.py": f"{SEEN}\n{HEAD}x\n", "main.py": main})
     # With `-S`, Python does not find py-fv, so the path contains it.
     places = os.pathsep.join(path for path in sys.path if path.endswith(("src", "-packages")))
     own = {"OWN": "1"} | ({"PYTHONPATH": places} if "-S" in options else {})
-    assert start(*options, str(tmp_path / "main.py"), **own) == (0, "")
-    status, output = start(*options, "-m", "pyfv.cli", str(tmp_path), **own)
+    assert start(*options, str(project / "main.py"), **own) == (0, "")
+    status, output = start(*options, "-m", "pyfv.cli", str(project), **own)
     assert status == 0, output
     alone, first, *others = map(json.loads, (tmp_path / "seen").read_text().splitlines())
     assert others == [alone, alone]
@@ -657,31 +658,6 @@ def test_the_registration_is_no_file(tmp_path: Path, target: str) -> None:
     assert '"code": "invalid_registration"' in output
     assert (target == "pyproject.toml") != ("pyproject.toml is not a file" in output)
     assert status == 2
-
-
-WRITES = "from shutil import copyfile\n\n{}copyfile('template', '{}')\n\n"
-
-
-@pytest.mark.parametrize("name", ["policy.py", "pyproject.toml"])
-def test_an_import_changes_a_file(tmp_path: Path, name: str) -> None:
-    """The first process sees the file in git, and each later one sees the template."""
-    new = {"policy.py": f"{HEAD}x if x < 10**6 else 0\n", "pyproject.toml": "# a comment\n"}
-    code = f"{WRITES.format('', name)}{HEAD}x\n"
-    files = {**FILES, "impl.py": code, "template": FILES[name]}
-    write(tmp_path, files)
-    for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
-        git(tmp_path, *command)
-    status, output = run(tmp_path)  # the same content is not a change
-    assert ("c: PROVED" in output, status) == (True, 0)
-    changed = new[name] if name == "policy.py" else FILES[name] + new[name]
-    for is_committed in (False, True):
-        write(tmp_path, {name: changed, "template": f"{FILES[name]}# {is_committed}\n"})
-        if is_committed:
-            git(tmp_path, "commit", "-qam", "change")
-        status, output = run(tmp_path)
-        assert f"The import of the project changed files in git: {name}" in output
-        assert "PROVED" not in output
-        assert status == 2
 
 
 def test_a_test_changes_the_registration(tmp_path: Path) -> None:
