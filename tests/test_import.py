@@ -12,7 +12,6 @@ which only imports the module of the code, or only the one of the model.
 import json
 import os
 import py_compile
-import shutil
 import subprocess
 import sys
 import zipfile
@@ -199,22 +198,15 @@ def test_a_setting_of_pyfv_changes_the_import(tmp_path: Path, setting: str, meth
 
 
 @pytest.mark.parametrize("method", ["prove", "test"])
-def test_the_first_bytecode(tmp_path: Path, method: str) -> None:
-    """A usual import writes the bytecode before the module starts, so the project can see it."""
-    code = CODE.replace("not hasattr(urllib, 'parse')", "os.path.exists(__cached__)")
+def test_a_check_writes_no_file(tmp_path: Path, method: str) -> None:
+    """Python could use bytecode of this check after a change of the code."""
     cases = f'{FILES["pyproject.toml"]}require = ["{method}"]\n'
-    write(tmp_path, {**FILES, "impl.py": code, "pyproject.toml": cases})
-    first, second = "c: NOT TRANSLATABLE", "c: FAILED (0/1"
-    if method == "test":
-        first = second = "c: FAILED (generated"
-    for result in (first, second):
-        status, output = start("-m", "pyfv.cli", str(tmp_path))
-        assert result in output
-        assert status == 1
-    shutil.rmtree(tmp_path / "__pycache__")
-    status, output = start("-B", "-m", "pyfv.cli", str(tmp_path))
-    assert status == 0
-    assert not (tmp_path / "__pycache__").exists()
+    write(tmp_path, {**FILES, "impl.py": f"{HEAD}x + 1\n", "pyproject.toml": cases})
+    before = {*tmp_path.rglob("*")}
+    status, output = start("-m", "pyfv.cli", str(tmp_path))
+    assert "c: FAILED" in output
+    assert status == 1
+    assert {*tmp_path.rglob("*")} == before
 
 
 def test_the_options_of_the_caller(tmp_path: Path) -> None:
@@ -515,6 +507,29 @@ def test_a_model_that_needs_the_code(tmp_path: Path) -> None:
     status, output = run(tmp_path)
     assert "that only imports policy; Cannot import policy: ModuleNotFoundError" in output
     assert status == 1
+
+
+@pytest.mark.parametrize("shared", ['code = "impl:g"', None])
+def test_a_link_to_the_old_registration(tmp_path: Path, shared: str | None) -> None:
+    """The base version had a link. Now its target registers another function, or it is away."""
+    code = f"{HEAD}x{{}}\n\n\n{HEAD.replace('def f', 'def g')}x\n"
+    write(tmp_path, {"shared.toml": FILES["pyproject.toml"], "impl.py": code.format("")})
+    write(tmp_path, {"policy.py": FILES["policy.py"]})
+    (tmp_path / "pyproject.toml").symlink_to("shared.toml")
+    for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
+        git(tmp_path, *command)
+    (tmp_path / "pyproject.toml").unlink()
+    (tmp_path / "shared.toml").unlink()
+    write(tmp_path, {"impl.py": code.format(" + 1"), "policy.py": f"{HEAD}x + 1\n"})
+    write(tmp_path, {"pyproject.toml": FILES["pyproject.toml"]})
+    if shared:
+        text = FILES["pyproject.toml"].replace('code = "impl:f"', shared)
+        write(tmp_path, {"shared.toml": text})
+    git(tmp_path, "add", ".")
+    status, output = run(tmp_path, "--base", "main")
+    assert "c: PROVED" in output
+    assert "The new code does not agree with the old specification" in output
+    assert status == 3
 
 
 def test_an_unrelated_link(tmp_path: Path) -> None:
