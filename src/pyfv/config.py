@@ -55,11 +55,11 @@ class System:
 def read_settings(project: Path, kind: str) -> dict[str, Any]:
     """Read a table of [tool.pyfv]. Reject a name with a typing error, for example `case`."""
     path = project / "pyproject.toml"
-    if not path.exists():
-        return {}
     try:
         content = tomllib.loads(path.read_text(encoding="utf-8"))
-    except ValueError as error:
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as error:
         raise ProgramError(f"pyproject.toml: {error}") from error
     settings = table(table(content, "tool"), "pyfv")
     if unknown := settings.keys() - {"cases", "systems"}:

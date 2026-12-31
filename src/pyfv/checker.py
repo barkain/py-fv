@@ -9,6 +9,7 @@ import argparse
 import os
 import signal
 import sys
+import traceback
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -317,6 +318,9 @@ def main(argv: list[str], search_path: list[str], options_of_python: list[str]) 
         found.issues += stop.issues
         for issue in stop.issues:
             print(*map(printable, one_block(issue.message)), sep="\n", file=sys.stderr)
+    except Exception as error:  # a mistake in py-fv: the report must still say what is missing
+        traceback.print_exc()
+        found.issues.append(Issue("tool_error", f"py-fv stopped: {type(error).__name__}: {error}"))
     if not is_text:
         print(as_json(found), flush=True)
     return found.exit_code

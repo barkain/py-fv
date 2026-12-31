@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from pyfv.plain import path_in
+from pyfv.plain import Copy, path_in
 
 type Files = dict[str, str]
 
@@ -687,6 +687,32 @@ def test_a_path_from_the_root(tmp_path: Path, path: str, inside: str | None) -> 
     (root / "a/outside").symlink_to(tmp_path / "rooted")
     (tmp_path / "other").symlink_to("root")
     assert path_in(str(root), str(tmp_path / path)) == inside
+
+
+@pytest.mark.parametrize(
+    ("path", "place"),
+    [
+        ("active/..", "v1"),  # in the new version, this is v2
+        ("active/../rates.py", "v1/rates.py"),
+        ("v2/../active/../rates.py", "v1/rates.py"),
+        ("../new/active/../rates.py", "v1/rates.py"),
+        ("active/x.py", "active/x.py"),
+        ("v2/bin/..", "v2"),
+        ("own/..", "v2"),  # this link is not in git, so all versions use the same one
+        ("active/../../..", None),
+    ],
+)
+def test_each_version_has_its_own_links(tmp_path: Path, path: str, place: str | None) -> None:
+    tmp_path = tmp_path.resolve()
+    for name, target in (("old", "v1/bin"), ("new", "v2/bin")):
+        for folder in ("v1/bin", "v2/bin"):
+            (tmp_path / name / folder).mkdir(parents=True)
+        (tmp_path / name / "active").symlink_to(target)
+    (tmp_path / "new/own").symlink_to("v2/bin")
+    tracked = frozenset({"active", "v1/rates.py", "v2/rates.py", "v1/bin/x.py", "v2/bin/x.py"})
+    copy = Copy(str(tmp_path / "old"), str(tmp_path / "new"), tracked)
+    expected = str(tmp_path / "old" / place) if place else None
+    assert copy.twin(str(tmp_path / "new" / path)) == expected
 
 
 # --- py-fv must not change other files --------------------------------------------------------

@@ -594,9 +594,9 @@ def test_the_copy_has_another_registration(tmp_path: Path, monkeypatch: pytest.M
         git(tmp_path, *command)
     write(tmp_path, {"policy.py": f"{HEAD}x + 0\n"})
 
-    def change(copy: Tree, *rest: Any) -> None:
-        fill(copy, *rest)
-        write(copy.project, {"pyproject.toml": CASE.format("c", "impl", "rates")})
+    def change(root: Path, *rest: Any) -> None:
+        fill(root, *rest)
+        write(root, {"pyproject.toml": CASE.format("c", "impl", "rates")})
 
     fill = base.fill
     monkeypatch.setattr(base, "fill", change)
@@ -609,24 +609,81 @@ def test_the_copy_has_another_registration(tmp_path: Path, monkeypatch: pytest.M
     assert found.old_model.message == "The new code does not run with the old registration."
 
 
+PROBLEMS = [
+    ("pyfv.base.link_other_files", "base_unavailable"),
+    ("shutil.copy2", "base_unavailable"),  # the copy for the old model
+    ("pyfv.checker.select", "tool_error"),  # an error that py-fv does not expect
+]
+
+
+@pytest.mark.parametrize(("function", "code"), PROBLEMS)
 def test_a_full_disk(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    function: str,
+    code: str,
 ) -> None:
-    """A problem with the copies is not a verdict, and the report is still complete."""
+    """This problem is not a verdict, and the report is still complete."""
     write(tmp_path, FILES)
     for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
         git(tmp_path, *command)
+    write(tmp_path, {"policy.py": f"{HEAD}x + 0\n"})
 
-    def stop(*_: Any) -> None:
+    def stop(*_: Any, **__: Any) -> None:
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(base, "link_other_files", stop)
+    monkeypatch.setattr(function, stop)
     options = [str(tmp_path), "--base", "main", "--format", "json"]
     path = [str(tmp_path), *sys.path]
     assert checker.main(options, path, []) == 2
     [issue] = json.loads(capsys.readouterr().out)["issues"]
-    assert issue["code"] == "base_unavailable"
+    assert issue["code"] == code
     assert "No space left on device" in issue["message"]
+
+
+def test_the_registration_is_a_folder(tmp_path: Path) -> None:
+    write(tmp_path, {"config/pyproject.toml": FILES["pyproject.toml"]})
+    (tmp_path / "pyproject.toml").symlink_to("config")
+    status, output = run(tmp_path, "--format", "json")
+    assert '"code": "invalid_registration"' in output
+    assert status == 2
+
+
+FROM_FOLDER = "import os, sys\nsys.path.append(os.environ['RATES'])\nfrom rates import adjust\n\n"
+
+
+@pytest.mark.parametrize("is_project", [True, False])
+def test_two_dots_after_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_project: bool
+) -> None:
+    """`active/..` is the folder with the target of the link, so each version has its own one."""
+    needs = 'require = ["prove", "test"]\ntesting = {samples = 5}\n'
+    for name, number in (("v1", 1), ("v2", 2)):
+        files = {**FILES, "bin/launch.py": "", "impl.py": f"{HEAD}{number}\n"}
+        files["policy.py"] = f"{FROM_FOLDER}{HEAD}adjust(x)\n"
+        files["pyproject.toml"] += needs if is_project and number == 1 else ""
+        files["rates.py"] = f"def adjust(x: int) -> int:\n    return {number}\n"
+        write(tmp_path / name, files)
+    shared = tmp_path / "v1"
+    if is_project:  # only the registration is different
+        for name in ("impl.py", "rates.py"):
+            (tmp_path / "v2" / name).write_text((tmp_path / "v1" / name).read_text())
+    else:  # only the search path uses the link
+        shared = tmp_path / "shared"
+        write(shared, {k: v for k, v in files.items() if k not in ("rates.py", "bin/launch.py")})
+    (tmp_path / "active").symlink_to("v1/bin")
+    for command in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-qm", "base")):
+        git(tmp_path, *command)
+    (tmp_path / "active").unlink()
+    (tmp_path / "active").symlink_to("v2/bin")
+    monkeypatch.setenv("RATES", f"{tmp_path}/active/..")
+    status, output = run(tmp_path, "active/.." if is_project else "shared", "--base", "main")
+    assert "c: PROVED" in output
+    assert "c: MODEL CHANGED" in output
+    lost = "This version does not require generated tests any more"
+    assert (lost if is_project else "v1/rates.py") in output
+    assert status == 3
 
 
 def test_an_unrelated_link(tmp_path: Path) -> None:

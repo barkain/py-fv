@@ -69,17 +69,25 @@ class Tree:
     new: "Tree | None" = None  # the checked version, if this is a copy with other files
 
     def moved_to(self, root: Path, tracked: frozenset[str]) -> "Tree":
-        """Use the same folders in another copy, also for shared code outside the project."""
-        copy = replace(self, root=root, tracked=tracked, new=self)
-        folders = [(folder, copy.twin(Path(folder))) for folder in self.search_path]
-        project, folder = path_in(self.root, self.project), path_in(self.root, self.folder)
+        """Use the same folders in another copy, also for shared code outside the project.
+
+        The copy must already contain its files, because its links can lead to other folders.
+        """
+        copy = plain.Copy(str(root), str(self.root), tracked | self.tracked)
+        folders = [(folder, copy.twin(folder)) for folder in self.search_path]
+        project, folder = (
+            plain.path_in(copy.new, str(path), copy.tracked) for path in (self.project, self.folder)
+        )
         if project is None:
             raise RuntimeError(f"{self.project} is not in this git repository")
         return replace(
-            copy,
-            project=root / project,
-            folder=root / folder if folder else self.folder,
-            search_path=tuple(str(twin or folder) for folder, twin in folders),
+            self,
+            root=root,
+            tracked=tracked,
+            new=self,
+            project=Path(copy.place(project)),
+            folder=Path(copy.place(folder)) if folder else self.folder,
+            search_path=tuple(twin or folder for folder, twin in folders),
         )
 
     def twin(self, path: Path) -> Path | None:

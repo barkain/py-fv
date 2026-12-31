@@ -378,11 +378,12 @@ def check_old_model(
     This uses a copy of the new version, in which all files of the specification are the old ones.
     """
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
-        copy = new.moved_to(Path(directory).resolve(), new.tracked | base.tracked)
+        root = Path(directory).resolve()
         try:
-            fill(copy, before, after, base, new)
-        except (OSError, BaseError):  # for example, an old file is a folder now
+            fill(root, before, after, base, new)
+        except BaseError:  # for example, an old file is a folder now
             return OldModel("The old specification does not fit into the folders of the new code.")
+        copy = new.moved_to(root, new.tracked | base.tracked)
         try:
             if registered(copy)[0].get(name) != old:
                 return OldModel("The new code does not run with the old registration.")
@@ -404,8 +405,8 @@ def check_old_model(
     return old_model_of(decide(answer.cases[name]), tuple(sorted(replaced)))
 
 
-def fill(copy: Tree, before: Snapshot, after: Specification, base: Tree, new: Tree) -> None:
-    """Write the new version with the old specification into an empty copy.
+def fill(root: Path, before: Snapshot, after: Specification, base: Tree, new: Tree) -> None:
+    """Write the new version with the old specification into an empty folder.
 
     A link can move the project to another folder. So the old files have their place in the project
     of the new version.
@@ -414,16 +415,16 @@ def fill(copy: Tree, before: Snapshot, after: Specification, base: Tree, new: Tr
         source = new.root / file
         is_real = source.parent == source.parent.resolve()  # else git lists an old file
         if is_real and (source.is_symlink() or source.is_file()):
-            put(copy, Path(file), source)
-    link_other_files(new.root, copy.root)
+            put(root, Path(file), source)
+    link_other_files(new.root, root)
     for module, own in after.files.items():
         is_moved = module in before and before[module].path != own.path
         if is_moved and not own.is_installed:  # it can hide the old file
-            put(copy, place(new, own.path), None)
+            put(root, place(new, own.path), None)
     old_files = [file.path for file in before.values() if not file.is_installed]
     for path in ("pyproject.toml", *old_files):
         source = base.root / place(base, path)
-        put(copy, place(new, path), source.resolve())  # a link would use a new file
+        put(root, place(new, path), source.resolve())  # a link would use a new file
 
 
 def old_model_of(report: Report, old_files: tuple[str, ...]) -> OldModel:
@@ -446,12 +447,14 @@ def place(tree: Tree, path: str) -> Path:
     return found.relative_to(tree.root)
 
 
-def put(copy: Tree, path: Path, source: Path | None) -> None:
+def put(root: Path, path: Path, source: Path | None) -> None:
     """Replace a file of a copy. Never write through a link, because it can leave the copy."""
     for parent in reversed(path.parents):
-        if (copy.root / parent).is_symlink() or (copy.root / parent).is_file():
-            (copy.root / parent).unlink()
-    target = copy.root / path
+        if (root / parent).is_symlink() or (root / parent).is_file():
+            (root / parent).unlink()
+    target = root / path
+    if target.is_dir() and not target.is_symlink():
+        raise BaseError(f"{path} is a folder")
     target.unlink(missing_ok=True)
     if source:
         target.parent.mkdir(parents=True, exist_ok=True)

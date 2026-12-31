@@ -129,7 +129,7 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 | `program_error` | Python cannot import the project, or the project stops its process, also after the answer. Or the answer is not complete. With `--replay`, the import can also need too much time. |
 | `not_independent` | The code and the model of a case use each other. |
 | `not_tested` | The generated tests of a case are not complete. `findings` contains the reason. |
-| `tool_error` | TLC cannot run, for example because Java is missing. Or the generated tests cannot start, for example on Windows. |
+| `tool_error` | TLC cannot run, for example because Java is missing. Or the generated tests cannot start, for example on Windows. Or py-fv stopped, because it has a mistake: then the message starts with `py-fv stopped`. |
 | `base_unavailable` | The comparison with `--base` is not possible. |
 | `nothing_checked` | No selected case or system was checked. Or the path after `--replay` has no input for the case. |
 | `invalid_input` | A file after `--replay` does not exist or is not valid. Or its functions do not belong to its hashes or to its case. Or a report contradicts the present program: it has other goals, an input does not break its goal, an input breaks a proved goal, or another report refutes it. Or two files contradict each other. Or a file about the present model has arguments or result fields that this model cannot have. Or a saved input names a goal that did not fail for its arguments. |

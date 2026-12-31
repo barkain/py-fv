@@ -117,10 +117,14 @@ class Copy:
 
         Return None for a path that is in no version, for example a virtual environment.
         """
-        inside = path_in(self.new, path)
+        inside = path_in(self.new, path, self.tracked)
         if inside is None or not is_in_git(inside, self.tracked, self.folders):
             return None
-        return os.path.normpath(os.path.join(self.root, inside))
+        return self.place(inside)
+
+    def place(self, inside: str) -> str:
+        """Return the place in this copy for a path from the root. A copy has its own links."""
+        return without_dots(os.path.join(self.root, inside))
 
 
 def folders_of(tracked: "frozenset[str]") -> "frozenset[str]":
@@ -139,18 +143,32 @@ def is_in_git(inside: str, tracked: "frozenset[str]", folders: "frozenset[str]")
     return is_through_link or name in tracked or name in folders
 
 
-def path_in(root: str, path: str) -> str | None:
+def without_dots(path: str) -> str:
+    """Follow the links before each `..`, as the operating system does."""
+    parts = path.split(os.sep)
+    end = len(parts) - parts[::-1].index("..") if ".." in parts else 0
+    start = os.path.realpath(os.sep.join(parts[:end])) if end else os.sep
+    return os.path.normpath(os.path.join(start, *parts[end:]))
+
+
+def path_in(root: str, path: str, tracked: "frozenset[str]" = frozenset()) -> str | None:
     """Return a path from the root, or None if it is outside.
 
-    Links in the repository stay in the path, because another version can have other links.
+    Links in the repository stay in the path, because another version can have other links. If
+    such a link is in `tracked`, then a `..` after it stays too: it goes back from the target.
     """
-    parts = os.path.join(os.getcwd(), path).split(os.sep)
-    if ".." in parts:
-        end = len(parts) - parts[::-1].index("..")
-        parts = [os.path.realpath(os.sep.join(parts[:end])), *parts[end:]]
-    path = os.path.normpath(os.sep.join(parts))
+    path = os.path.join(os.getcwd(), path)
     if not is_inside(root, os.path.realpath(path)):
         return None
+    parts = path.split(os.sep)
+    last = len(parts) - parts[::-1].index("..") if ".." in parts else 0
+    place = os.sep
+    for end, part in enumerate(parts[:last], 1):
+        step = os.path.dirname(place) if part == ".." else os.path.join(place, part)
+        if is_inside(root, step) and os.path.relpath(step, root) in tracked:
+            return os.path.join(os.path.relpath(step, root), *parts[end:])
+        place = os.path.realpath(step)
+    path = without_dots(path)
     inside, parent = ".", path
     while True:  # the highest folder in the root counts
         if is_inside(root, real := os.path.realpath(parent)):

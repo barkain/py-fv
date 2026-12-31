@@ -101,7 +101,7 @@ Comments and formatting are not a change. For a proof, an `import` that the mode
 
 A model can use code outside the project folder, for example with `PYTHONPATH`, a symbolic link or an editable package. py-fv compares these files too.
 
-For the base version, py-fv makes a temporary checkout with `git worktree`, and it removes this checkout at the end. The base version uses the same folders in it, with its own files and links. It also gets the submodules, if they are available. Files that are not in git, such as a virtual environment or a generated file, come from the new version. If the model itself uses such a file, py-fv always reports `MODEL CHANGED`.
+For the base version, py-fv makes a temporary checkout with `git worktree`, and it removes this checkout at the end. The base version uses the same folders in it, with its own files and links. For example, `pyfv current --base main` compares the target of the link `current` in each version. But an operating system gives the current folder without links: after `cd current`, py-fv compares only the folder that is the target now. So write the link in the command. It also gets the submodules, if they are available. Files that are not in git, such as a virtual environment or a generated file, come from the new version. If the model itself uses such a file, py-fv always reports `MODEL CHANGED`.
 
 If an environment variable contains the path of a file in git, for example `PWD` or `APP_CONFIG`, the base version gets the path of its own file.
 
