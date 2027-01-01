@@ -13,7 +13,7 @@ import z3
 
 from pyfv import second
 from pyfv.isolation import Untranslatable, new_state, state
-from pyfv.translate import NONE, Goal, Term, shown_name, text_of
+from pyfv.translate import NONE, Goal, Term, is_member, member_name, shown_name, text_of
 from pyfv.witness import Parameter, Witness, WitnessStatus, witness_of
 
 
@@ -147,6 +147,8 @@ def readable(example: dict[str, str]) -> dict[str, str]:
 
 
 def show(value: Term, texts: Sequence[str]) -> str:
+    if z3.is_expr(value) and is_member(value):
+        return member_name(value)
     return f'"{text_of(value, texts)}"' if z3.is_bv_value(value) else str(value)
 
 

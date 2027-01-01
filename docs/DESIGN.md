@@ -169,13 +169,13 @@ For a program, py-fv also gives the values of a refuted goal in an exact form, t
 
 | Area | Supported | Rejected |
 | --- | --- | --- |
-| Types | `int`, `bool`, `Literal` strings, `Annotated` int limits, frozen dataclasses, [`X \| None`](#values-that-can-be-none), `tuple[X, ...]` as a parameter to loop over | `float`, `Decimal`, free `str`, lists, dicts, sets, all other unions |
+| Types | `int`, `bool`, `Literal` strings, `Annotated` int limits, [enums](#enums), frozen dataclasses, [`X \| None`](#values-that-can-be-none), `tuple[X, ...]` as a parameter to loop over | `float`, `Decimal`, free `str`, lists, dicts, sets, all other unions |
 | Statements | Assignment, `+=` and similar, `if`, `return`, `continue`, one `for` loop over a parameter | `while`, `break`, `return` inside a loop, `try`, `with`, nested or repeated loops, a line that never runs |
 | Expressions | `+ - *`, comparisons, `and or not`, conditional expressions, `min` and `max` of two values, field access | Attribute assignment, comprehensions, lambdas |
 | Division | `//` and `%` by a positive constant | `/`, and division by a variable |
 | Calls | Plain, typed, non-recursive functions without decorators, and dataclass constructors | Methods, generators, all other library calls, a function with the name of a local variable |
 | Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro`, `InitVar`, `ClassVar`, base classes and subclasses, a class that the program changes later, `eq=False` |
-| [Constants](#constants) of a module, also in the limits of a type | A number, a `bool`, a text, `None`, another constant, and `+ - * **` of numbers | All other values, for example a `float`, a tuple, and a value from a call, a file or the environment |
+| [Constants](#constants) of a module, also in the limits of a type | A number, a `bool`, a text, a member of an enum, `None`, another constant, and `+ - * **` of numbers | All other values, for example a `float`, a tuple, and a value from a call, a file or the environment |
 
 **Limit:** a proof has at most 200,000 steps. A step is one expression in the source, or one fact that a goal can assume. The example `checkout` needs about 2,000 steps. The number is the same on each computer. py-fv reads a helper again for each call. So if each helper calls the next one two times, ten levels of helpers need about 1,000 times the work. Above the limit, the result is `NOT TRANSLATABLE`.
 
@@ -218,6 +218,27 @@ Not supported yet:
 - **A loop total that can be `None`.** An item of the tuple can have such a type.
 - **A TLA+ operator.** TLC stops if a specification compares a number with a text, so there is no simple form for `None`.
 - **A default value** of a parameter, also `= None`.
+
+#### Enums
+
+For the solvers, an enum is a type that contains only its members. So they know that no other value exists, and that a member is not equal to a number, to a text or to a member of another enum.
+
+```python
+class Status(Enum):
+    OPEN = "open"
+    PAID = "paid"
+    VOID = auto()
+```
+
+A function can use the type `Status`, and compare a value with `Status.OPEN`. Here, `is` means the same as `==`, because each member exists one time. Two names with equal values are one member, as in Python.
+
+- **The base** can be `Enum`, `StrEnum`, `IntEnum`, or `str, Enum` and `int, Enum`. The only supported decorator is `unique`.
+- **A value** must be a constant or `auto()`. py-fv makes the enum again from these values, and compares it with the one in the program. So it finds a member that the program changes during the import.
+- **Methods** are permitted, but a proof cannot call them. py-fv rejects a method that can change the members or the comparison, for example `__eq__`, `__init__` and `_missing_`.
+
+**No goal contains the value of a member.** If `PAID = "paid"` becomes `PAID = "payed"`, the proof does not change. But with `--base`, the output says `MODEL CHANGED`, if the model uses this enum.
+
+Not supported yet: `Flag`, `status.value`, `status.name`, `Status("open")`, a comparison of a `StrEnum` with a text, an order such as `<`, `if status:`, and a TLA+ operator.
 
 #### Facts and types
 

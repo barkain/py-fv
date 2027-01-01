@@ -26,6 +26,7 @@ import z3
 
 from pyfv.annotations import field_types, function_types, is_record, other_than_none
 from pyfv.config import System
+from pyfv.constants import is_enum
 from pyfv.isolation import Untranslatable, find_generated, one_proof
 from pyfv.solve import Problem, Status, problem_of, solve
 from pyfv.translate import (
@@ -34,6 +35,7 @@ from pyfv.translate import (
     Translator,
     Value,
     fresh,
+    is_member,
     rules_of,
     shown_name,
     sort_of,
@@ -125,6 +127,9 @@ class Result:
 NO_NONE = "the type `X | None` has no TLA+ form yet"
 
 
+NO_ENUM = "an enum has no TLA+ form yet"
+
+
 def quote(text: str | None) -> str:
     """Write a text as TLA+. Reject a character if it is not sure that TLC reads the same one."""
     if text is None or any(c == "`" or not (c in ESCAPES or c.isprintable()) for c in text):
@@ -142,6 +147,8 @@ def expression(value: Value) -> str:
         return str(value) if value.as_long() >= 0 else f"({value})"
     if z3.is_bv_value(value):
         return quote(text_of(value))
+    if is_member(value):
+        raise Untranslatable(NO_ENUM)
     kind = value.decl().kind()
     parts = [expression(child) for child in value.children()]
     match kind:
@@ -210,6 +217,8 @@ def set_of(tp: Any) -> str:
     """Return the TLA+ set for a type. The limits and the texts have rules of their own."""
     if other_than_none(tp):
         raise Untranslatable(NO_NONE)
+    if is_enum(tp):
+        raise Untranslatable(NO_ENUM)
     if is_record(tp):
         fields = [f"{name}: {set_of(kind)}" for name, kind in field_types(tp).items()]
         if not fields:

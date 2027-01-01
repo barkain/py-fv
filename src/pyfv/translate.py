@@ -24,8 +24,8 @@ from pyfv.annotations import (
     other_than_none,
     signature,
 )
-from pyfv.constants import Constant, is_global, read_constant
-from pyfv.isolation import Untranslatable, count_steps, state
+from pyfv.constants import Constant, Member, is_enum, is_global, members_of, read_constant
+from pyfv.isolation import Untranslatable, count_steps, fact, state
 from pyfv.source import (
     Module,
     class_asserts,
@@ -175,10 +175,36 @@ def text_of(term: Term, texts: Sequence[str] = _texts) -> str | None:
 def constant_term(value: Constant) -> Term | Maybe:
     if value is None:
         return Maybe(z3.BoolVal(True, state()), None)
+    if isinstance(value, Member):
+        return enum_terms(value.enum)[value.name]
     if isinstance(value, str):
         return text_term(value)
     is_truth = isinstance(value, bool)
     return z3.BoolVal(value, state()) if is_truth else z3.IntVal(value, state())
+
+
+# --- Enums ---------------------------------------------------------------------------------
+
+# Each enum is a sort of its own, and it contains only its members. So the solvers know that there
+# is no other value, and a member is never equal to a number, to a text or to another enum.
+
+
+@fact
+def enum_terms(cls: type) -> dict[str, Term]:
+    """Return a term for each member."""
+    names = list(dict.fromkeys(members_of(cls).values()))
+    enum = f"{cls.__module__}.{cls.__name__}"
+    _, terms = z3.EnumSort(enum, [f"{enum}.{name}" for name in names], ctx=state())
+    return dict(zip(names, terms, strict=True))
+
+
+def is_member(value: Any) -> bool:
+    return not isinstance(value, Record) and value.sort_kind() == z3.Z3_DATATYPE_SORT
+
+
+def member_name(term: Any) -> str:
+    """Return the name of a member for a person, for example `Status.OPEN`."""
+    return ".".join(str(term.decl().name()).split(".")[-2:])
 
 
 # --- Types ---------------------------------------------------------------------------------
@@ -223,6 +249,8 @@ def sort_of(tp: Any) -> Any:
         return z3.BoolSort(state())
     if typing.get_origin(tp) is typing.Literal:
         return z3.BitVecSort(TEXT_BITS, state())
+    if is_enum(tp):
+        return next(iter(enum_terms(tp).values())).sort()
     raise Untranslatable(f"type {tp} is not supported")
 
 
@@ -289,7 +317,7 @@ def limit_rule(limit: Any, value: Term) -> Term:
 
 
 def is_plain(value: Value) -> bool:
-    """Return True for a number, a bool or a text."""
+    """Return True for a number, a bool, a text or a member of an enum."""
     return not isinstance(value, Record | Maybe)
 
 
@@ -518,6 +546,8 @@ class Translator:
                 record = self.used(owner, env, module)
                 if isinstance(record, Record) and name in record.fields:
                     return record.fields[name]
+                if is_member(record):
+                    raise reject(node, module, "compare the member, and not its name or its value")
             case ast.UnaryOp(op=ast.Not(), operand=operand):
                 return z3.Not(self.truth(operand, env, module))
             case ast.UnaryOp(op=ast.USub(), operand=operand):
@@ -564,11 +594,17 @@ class Translator:
             return found if isinstance(op, ast.Is) else z3.Not(found)
         y = self.expr(b, env, module)
         found = equal(x, y)
+        parts = [as_maybe(value).value for value in (x, y)]
+        are_members = [part is None or is_member(part) for part in parts]
         if found is None:
-            raise reject(a, module, "these values cannot be compared")
-        if isinstance(op, ast.Eq):
+            reason = "compare a member of an enum only with a member of the same enum"
+            raise reject(
+                a, module, reason if any(are_members) else "these values cannot be compared"
+            )
+        # Each member of an enum exists one time. So for two members, `is` means the same as `==`.
+        if isinstance(op, ast.Eq) or (isinstance(op, ast.Is) and all(are_members)):
             return found
-        if isinstance(op, ast.NotEq):
+        if isinstance(op, ast.NotEq) or (isinstance(op, ast.IsNot) and all(are_members)):
             return x != y if is_plain(x) and is_plain(y) else z3.Not(found)
         raise reject(a, module, "this comparison is not supported")
 

@@ -20,6 +20,7 @@ from types import CodeType
 from typing import Any, NoReturn
 
 from pyfv.config import ProgramError
+from pyfv.constants import is_enum, members_of
 from pyfv.domain import Question, domain_of
 from pyfv.isolation import GENERATED, Untranslatable, all_code, one_proof
 from pyfv.limits import limit_resources
@@ -204,7 +205,7 @@ def is_from_source(cls: type, files: Digests, before: dict[str, dict[str, Any]])
     """
     try:
         with one_proof() as proof:
-            class_node(cls)
+            (members_of if is_enum(cls) else class_node)(cls)
         is_certain = before[cls.__module__].get(cls.__name__) is cls
         return is_certain and all(files.get(m) == digest_of(m) for m in proof.modules)
     except Exception:  # the function can change everything in this process

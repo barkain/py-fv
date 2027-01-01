@@ -42,6 +42,9 @@ def check_value(data: Any, depth: int = 0) -> None:
             keys = {"type", "value"}
         case "other":
             is_correct, keys = is_name(data.get("class")), {"type", "class"}
+        case "member":
+            is_correct = is_name(data.get("class")) and is_name(data.get("name"))
+            keys = {"type", "class", "name"}
         case "record" if depth < DEEPEST:
             fields = data.get("fields")
             is_correct = is_name(data.get("class")) and type(fields) is dict
@@ -87,10 +90,10 @@ def without_classes(outcome: Data, unknown: set[str]) -> Data:
     """Return the same outcome, but py-fv cannot compare a value of an unknown class."""
 
     def without(value: Data) -> Data:
+        if value.get("class") in unknown:
+            return {"type": OTHER, "class": value["class"]}
         if value["type"] != "record":
             return value
-        if value["class"] in unknown:
-            return {"type": OTHER, "class": value["class"]}
         return {**value, "fields": {name: without(part) for name, part in value["fields"].items()}}
 
     return {RETURNED: without(outcome[RETURNED])} if RETURNED in outcome else outcome
@@ -126,6 +129,8 @@ def value_shown(value: Data) -> str:
         case "record":
             parts = (f"{name}={value_shown(part)}" for name, part in value["fields"].items())
             return f"{value['class'].rpartition('.')[2]}({', '.join(parts)})"
+        case "member":
+            return f"{value['class'].rpartition('.')[2]}.{value['name']}"
         case "other":
             return f"a value of the type {value['class'].removeprefix('builtins.')}"
         case "str":

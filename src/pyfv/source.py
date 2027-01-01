@@ -18,6 +18,7 @@ import warnings
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from enum import Enum, IntEnum, StrEnum, auto, unique
 from functools import cache
 from importlib.util import resolve_name
 from itertools import pairwise
@@ -44,6 +45,7 @@ KNOWN: dict[str, dict[str, object]] = {
     "typing": {"Annotated": Annotated, "Literal": Literal, "Optional": typing.Optional},
     "annotated_types": {"Ge": Ge, "Gt": Gt, "Le": Le, "Lt": Lt},
     "dataclasses": {"dataclass": dataclass},
+    "enum": {"Enum": Enum, "StrEnum": StrEnum, "IntEnum": IntEnum, "auto": auto, "unique": unique},
 }
 
 # The text of the annotations is in these attributes. `field_types` reads them separately.
@@ -235,6 +237,8 @@ def find(node: ast.expr, module: Module) -> Any:
             owner = find(value, module)
             if isinstance(owner, Module):
                 return member(owner, name, module)
+            reason = "from a class, only the members of an enum are supported, without `.value`"
+            raise reject(node, module, reason)
     raise reject(node, module, "this name is not supported")
 
 
@@ -271,7 +275,9 @@ def read_member(module: Module, name: str, user: Module) -> Any:
             original = next(a.name for a in aliases if name == (a.asname or a.name))
             source = module.imported(imported_module(statement, package_of(module)))
             return member(source, original, module)
-        case ast.Assign(value=ast.Name() | ast.Attribute() as value):  # another name for it
+        case ast.Assign(value=ast.Name() | ast.Attribute() as value) if not (
+            isinstance(value, ast.Attribute) and isinstance(find(value.value, module), Definition)
+        ):  # another name for it. But `Status.OPEN` is a value, and `constants.py` reads it
             return find(value, module)
         case None:
             if f"{module.name}.{name}" in sys.modules:
@@ -550,6 +556,8 @@ def is_same(value: Any, expected: Any, twins: dict[int, Any]) -> bool:
             return same("__code__", *parts, "__dict__", "__type_params__")
         case CellType():
             return same("cell_contents")
+        case staticmethod():
+            return same("__func__")
         case MemberDescriptorType() | GetSetDescriptorType():
             return same("__name__", "__objclass__")
         case type():

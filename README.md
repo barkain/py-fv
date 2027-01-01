@@ -301,8 +301,8 @@ A program can read the same results as JSON with `--format json`. The [report gu
 
 This list is for proofs. [Generated tests](docs/TESTS.md#limits) have other limits.
 
-- **Types:** `int`, `bool`, `Literal` strings, frozen dataclasses, integer limits with `Annotated`, and each of them as `X | None`.
-- **Constants of a module:** numbers, `bool` values, texts and `None`, for example `LIMIT = 24 * 60`. Also the ones that a function imports.
+- **Types:** `int`, `bool`, `Literal` strings, enums, frozen dataclasses, integer limits with `Annotated`, and each of them as `X | None`.
+- **Constants of a module:** numbers, `bool` values, texts, members of an enum and `None`, for example `LIMIT = 24 * 60`. Also the ones that a function imports.
 - **Statements:** assignment, `if`, `return`, `continue`, and one `for` loop.
 - **Operators:** `+`, `-`, `*`, comparisons, `min` and `max`. Also `//` and `%`, if the divisor is a positive constant.
 

@@ -142,7 +142,7 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 - **The report is not a permission to merge.** A program can write any JSON file. A CI system must run py-fv itself, and decide with its own rules. [GATE.md](GATE.md) describes strict rules for this, but the command does not use them yet.
 - **The report does not name the checked commit.** `head` and `dirty` are always `null`. The runner knows them, and must add them.
 - **`display_values` are texts for a person.** They are not Python code, so do not evaluate them. They can also be incomplete or empty. A program must use `witness`.
-- **`witness` supports only `int` and `bool` now**, also with `| None`. A parameter with a `Literal`, a dataclass or a tuple gives `incomplete`.
+- **`witness` supports only `int` and `bool` now**, also with `| None`. A parameter with a `Literal`, an enum, a dataclass or a tuple gives `incomplete`.
 - **`old_model.agrees` is `null` in many cases.** It is `false` only if a goal about the results is refuted outside a loop. It is also `null` if the check used an old file for the new code. `message` and `prove` contain the details.
 - **Another run can show other values** for the same failure.
 - **`where` contains only the name of a file**, and not its folder.

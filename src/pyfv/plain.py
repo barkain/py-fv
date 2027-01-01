@@ -67,6 +67,8 @@ def value_as_data(value: object, is_known: "Callable[[type], bool]", depth: int 
         return {"type": "int", "value": str(value)}
     if value is None:
         return {"type": "None", "value": None}
+    if (member := name_of_member(value)) and is_known(kind):
+        return {"type": "member", "class": name_of(kind), "name": member}
     fields = vars(kind).get("__dataclass_fields__")
     if type(fields) is not dict or depth == DEEPEST or not is_known(kind):
         return {"type": OTHER, "class": name_of(kind)}
@@ -79,6 +81,13 @@ def value_as_data(value: object, is_known: "Callable[[type], bool]", depth: int 
         "class": name_of(kind),
         "fields": {name: value_as_data(part, is_known, depth + 1) for name, part in parts.items()},
     }
+
+
+def name_of_member(value: object) -> str | None:
+    """Return the name of a member of an enum, else None. This file cannot import `enum`."""
+    members = vars(type(value)).get("_member_map_")
+    found = members.items() if type(members) is dict else ()
+    return next((name for name, member in found if member is value), None)
 
 
 def is_text(value: str) -> bool:

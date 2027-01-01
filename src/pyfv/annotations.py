@@ -1,8 +1,9 @@
 """Read types as text.
 
 py-fv never evaluates an annotation, because an annotation can run any code. It reads a small
-language: `int`, `bool`, `Literal`, `Annotated` with limits, `tuple[X, ...]`, `X | None`, frozen
-dataclasses, and names for these. Then it compares the result with the type that Python stores.
+language: `int`, `bool`, `Literal`, `Annotated` with limits, `tuple[X, ...]`, `X | None`, enums,
+frozen dataclasses, and names for these. Then it compares the result with the type that Python
+stores.
 """
 
 import ast
@@ -14,7 +15,7 @@ from typing import Annotated, Any, ForwardRef, Literal, TypeAliasType
 
 from annotated_types import Ge, Gt, Le, Lt
 
-from pyfv.constants import read_number
+from pyfv.constants import enum_of, is_enum, members_of, read_number
 from pyfv.isolation import Untranslatable, fact, plain
 from pyfv.source import (
     Definition,
@@ -91,6 +92,9 @@ def parse(text: str) -> ast.expr:
 
 def defined_type(found: Definition) -> Any:
     match found.node:
+        case ast.ClassDef() if enum := enum_of(found):
+            members_of(enum)
+            return enum
         case ast.ClassDef():
             cls = object_of(found)
             class_node(cls)
@@ -186,7 +190,7 @@ def read_limit(node: ast.expr, module: Module) -> Any:
 def as_text(live: Any, module: Module) -> Any:
     """Return a type that Python stores, in the form of `read_type`. This runs no other code."""
     kind = type(live)
-    if live is int or live is bool or live is str:
+    if live is int or live is bool or live is str or is_enum(live):
         return live
     if kind is str:
         return read_annotation(parse(live), module)
