@@ -252,8 +252,8 @@ A person must approve the changes to the specification.
 @pytest.mark.parametrize(
     ("edit", "options", "code", "expected", "message"),
     [
-        (None, [], 0, PROVED + TESTED + SKIPPED, ""),
-        (SAME_MODEL, ["--base", "HEAD"], 3, PROVED + TESTED + SKIPPED + COMPARED, ""),
+        (None, [], 0, PROVED + SKIPPED + TESTED, ""),
+        (SAME_MODEL, ["--base", "HEAD"], 3, PROVED + SKIPPED + TESTED + COMPARED, ""),
         (None, ["--only", "job_queue"], 2, SKIPPED, "Nothing was checked\n"),
         (
             replace("shop/billing.py", "price - paid if", "round(price) - paid if"),

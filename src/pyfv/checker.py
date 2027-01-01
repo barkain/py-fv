@@ -12,10 +12,11 @@ import sys
 import traceback
 from collections.abc import Callable
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from subprocess import SubprocessError
 
-from pyfv.base import BaseError, Registered, compare_with_base, in_repository
+from pyfv.base import StateError, in_repository, translate_and_compare
 from pyfv.config import PROVE, TEST, Case, ProgramError, System, read_cases, read_systems
 from pyfv.evaluation import EvaluationError
 from pyfv.git import GitError
@@ -38,7 +39,7 @@ from pyfv.reporting import (
 from pyfv.snapshot import Tree
 from pyfv.testing import NOT_TESTED, run_tests
 from pyfv.tla import Operators, ToolsError, check_system
-from pyfv.worker import Answer, Identity, run
+from pyfv.worker import Answer, Identity, Registered, run
 
 EXIT_CODES = (
     "Exit codes: 0 = each required proof and test succeeds, 1 = one of them fails, 2 = the check "
@@ -69,27 +70,34 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
     has_base = options.base is not None
     if any(TEST in case.require for case in cases.values()):
         tree = with_files_in_git(tree)
+    problem = None
     try:
         tree = in_repository(tree) if has_base else tree
         used = systems if options.tla else {}
-        answer = run(tree, cases, used, compare=has_base, show=True)
-        check_subjects(found, tree, answer, show)
-    except (GitError, OSError) as error:
+        translate = partial(run, tree, cases, used, compare=has_base, show=True)
+        if options.base is None:
+            answer = translate()
+        else:
+            answer, compared = translate_and_compare(tree, options.base, registered, translate)
+            if isinstance(compared, str):
+                message = f"Cannot compare with {options.base}: {compared}"
+                problem = Issue("base_unavailable", message)
+            else:
+                commit, items = compared
+                found.compared = Compared(commit, tuple(items))
+        issues = check_subjects(found, tree, answer, show)
+    except (GitError, StateError, OSError) as error:
         code = "base_unavailable" if has_base else "program_error"
         message = f"Cannot compare with {options.base}: {error}" if has_base else str(error)
         raise Stop(Issue(code, message)) from error
     except ProgramError as error:
         raise Stop(Issue("program_error", str(error))) from error
-    if options.base is not None:
-        try:
-            if isinstance(answer.described, str):
-                raise BaseError(answer.described)
-            commit, items = compare_with_base(tree, options.base, registered, answer.described)
-        except (BaseError, GitError, ProgramError, RuntimeError, OSError) as error:
-            message = f"Cannot compare with {options.base}: {error}"
-            raise Stop(Issue("base_unavailable", message)) from error
-        found.compared = Compared(commit, tuple(items))
+    if options.base is not None and found.compared:
         show(lines_of_comparison(options.base, found.compared))
+    if problem:
+        issues.append(problem)
+    if issues:
+        raise Stop(*issues)
     needs_approval = found.exit_code == 3
     if not needs_approval and not any(subject.results for subject in found.subjects):
         raise Stop(Issue("nothing_checked", "Nothing was checked"))
@@ -193,7 +201,7 @@ def select(found: Run, project: Path) -> Registered:
     return cases, systems
 
 
-def check_subjects(found: Run, tree: Tree, answer: Answer, show: Show) -> None:
+def check_subjects(found: Run, tree: Tree, answer: Answer, show: Show) -> list[Issue]:
     trivial, issues = [], []
     for subject in found.subjects:
         if isinstance(subject.registered, Case):
@@ -201,16 +209,20 @@ def check_subjects(found: Run, tree: Tree, answer: Answer, show: Show) -> None:
             if PROVE in subject.required:
                 report = subject.result = decide(answer.cases[subject.name])
                 trivial += [subject] if report.depends_on_code else []
-            if TEST in subject.required:  # also after a failed proof
-                issues += test_one_case(subject, subject.registered, tree, subject.identity)
         elif not subject.is_skipped:
             operators = answer.systems[subject.name]
             issues += check_one_system(subject, subject.registered, tree.project, operators)
-        show(lines_of(subject))
+        if TEST not in subject.required:
+            show(lines_of(subject))
+    # A test runs functions, and they can change a file. So all tests come after all other checks.
+    for subject in found.subjects:
+        if TEST in subject.required and isinstance(subject.registered, Case):
+            assert subject.identity
+            issues += test_one_case(subject, subject.registered, tree, subject.identity)
+            show(lines_of(subject))
     if trivial:
         issues.append(not_independent(trivial))
-    if issues:
-        raise Stop(*issues)
+    return issues
 
 
 def not_independent(subjects: list[Subject]) -> Issue:

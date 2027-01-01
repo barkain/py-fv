@@ -92,7 +92,7 @@ Comments and formatting are not a change. For a proof, an `import` that the mode
 | `PROJECT REMOVED` | Another project of the repository no longer registers a case or a system. Perhaps its cases moved to your project. Then they look new here. Compare the old and the new models. | Yes |
 | `CHANGED IN ANOTHER PROJECT` | Your project has a new case or system. At the same time, another project removed one, or registered it in a different way. Compare the old and the new models. | Yes |
 | `PROJECT NOT COMPARED` | The base registration of another project is not correct, and this registration changed. So its old cases are not known. | Yes |
-| `MODEL NOT COMPARED` | The base version does not run here, for example because the change removes a package or a git submodule, or because the import of the base version changes a file or starts a program. So its meaning is not known. | Yes |
+| `MODEL NOT COMPARED` | The models of the base version do not run here, for example because the change removes a package or a git submodule. So their meaning is not known. | Yes |
 | `MODEL NOT COMPARED`, with the path of an installed package | Python uses the model or the rules from this package, and not from the repository. So git does not show a change of them. | Yes. Put the model into the repository, or install it as editable. |
 | `MODEL NOT COMPARED`, for a case with only [generated tests](TESTS.md#protect-the-tests) | The model uses something outside its own files, for example `pathlib` or an installed package. So an equal text can have another meaning. The message names each part. | Yes. Put the data into a Python file, and use only [these modules](TESTS.md#python-modules-for-a-model). |
 | `MODEL DEPENDS ON THE CODE` | The model uses the file of the production function. So a change of the code can also change the model. | Yes. Correct the model. |
@@ -126,6 +126,8 @@ If py-fv cannot do the check, the exit code is 2:
 | `The code and the model must be independent` | The model or a rule uses the production function, or this function uses the model. Write both independently. Otherwise the proof is trivial. |
 | `the program stops its process` | The import of the project ends Python, for example with `os._exit`. Remove this from the import. |
 | `files changed during the import of the project: X` | The import of your project changes a file or a folder. Then the processes of py-fv could load different files. Make a generated file or a cache in a step before the check. Open a log file in the function that starts your program, and not during the import. If another tool made the file at the same time, for example an editor, run the check again. |
+| `Cannot compare with REF: files changed during the import of the project: X` | An old model does this, and the new code would then start in another state. Correct the import, and check this pull request without `--base`. A code owner must compare the models. |
+| `py-fv cannot list these folders of the project: X` | Your program can use a file in X if it knows the name, but py-fv cannot see a new file there. Give this user the right to read the folder. |
 | `the import of the project starts another program: X` | py-fv cannot see which files this program changes. Start it in a function, and not during the import. For example, read the version of a package with `importlib.metadata`, and not with `git`. |
 | `another audit hook of this Python blocks the one of py-fv` | A `sitecustomize.py` or a security tool forbids new audit hooks. Then py-fv cannot see what the import changes. Run py-fv in an environment without this tool. |
 | `the import of the project needs more than 300 seconds` | py-fv imports all registered modules of a version together. Perhaps one of them waits for another program. Remove this from the import. |
@@ -139,7 +141,7 @@ The model can use types and functions of an installed package. py-fv reports `MO
 
 ### The old model
 
-To compare the versions, py-fv imports both of them, each in a process of its own. So the top-level code of the base version runs too.
+To compare the versions, py-fv imports the models of both, each version in a process of its own. So the top-level code of an old model runs too, but not the old production code.
 
 For a changed model, py-fv also checks the new code with the old files of the specification:
 
@@ -149,7 +151,8 @@ For a changed model, py-fv also checks the new code with the old files of the sp
 | `The new code agrees with the old specification, if it uses the old version of X` | The code also uses the file X, and this file changed. This is not a proof about the exact new code. |
 | `The new code does not agree with the old specification` | The results are different for some inputs. If the message also contains `if it uses the old version of X`, this is not certain for the exact new code. |
 | `py-fv does not know whether the new code agrees with the old specification` | A goal failed, but this does not show different results. For example, the loop totals have new names, or a failure inside a loop starts from totals that no input reaches. |
-| `The new code does not run with the old specification`, `The new code does not use the files of the old specification` or `The old specification does not fit into the folders of the new code` | This check is not possible. For example, the new version has another link, or an old file is a folder now. |
+| `The new code does not run with the old specification`, `The new code does not use the files of the old specification` or `The old specification does not fit into the folders of the new code` | This check is not possible. For example, the new version has another link, or an old file is a folder now. Perhaps the import of the new code also changed something that selects the files of the old model, for example in a database. |
+| `py-fv does not know whether the new code agrees with the old specification, because an earlier check changed something` | The new code with the old types of another case changed a file during its import. So each later check of this kind would start in another state. |
 | `The old specification contains X, the file of the code` | This check is not possible, because it would use the old code. |
 
 ## Exit codes

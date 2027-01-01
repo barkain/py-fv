@@ -198,8 +198,8 @@ You must have [uv](https://docs.astral.sh/uv/) and Python 3.12 or later.
    checkout: PROVED (116/116 goals)
    billing: PROVED (3/3 goals)
    job: PROVED (70/70 goals)
-   coupon: TESTED (1000 generated inputs, this is not a proof)
    job_queue: NOT CHECKED (use --tla)
+   coupon: TESTED (1000 generated inputs, this is not a proof)
    ```
 
 The [example guide](examples/README.md) shows you how to change the code and read the results.

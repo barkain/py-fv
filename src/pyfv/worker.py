@@ -47,11 +47,10 @@ from pyfv.config import (
     read_systems,
 )
 from pyfv.dependencies import imported_with, is_from_library, uses_outside
-from pyfv.entries import Entries
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.limits import limit_resources, limits_for, run_limited
-from pyfv.plain import Changes, Run, compile_each_source, flush
+from pyfv.plain import Changes, Entries, Run, compile_each_source, flush
 from pyfv.proving import Translation, fields_of, goals_for, parameters_of, translation_of
 from pyfv.snapshot import (
     Snapshot,
@@ -74,6 +73,7 @@ if TYPE_CHECKING:
 
 type Cases = dict[str, Case]
 type Systems = dict[str, System]
+type Registered = tuple[Cases, Systems]
 
 
 # --- The process of the checker --------------------------------------------------------------
@@ -165,6 +165,10 @@ class ImportChanges(ProgramError):
     """The import changes something outside of its process, so each process can be different."""
 
 
+class ImportFails(ProgramError):
+    """There is an error, but the import changed nothing that py-fv can see."""
+
+
 def run(
     tree: Tree,
     cases: Cases,
@@ -173,19 +177,27 @@ def run(
     compare: bool,
     show: bool = False,
     seconds: int | None = None,
+    before_code: Callable[[], None] = lambda: None,
 ) -> Answer:
     """Translate cases and systems of a version. Show the output of the project, or hide it.
 
     A case without a proof has no translation, because its model can use any Python.
 
     `compare` also describes all cases and systems that the version registers. `seconds` also sets
-    the other limits of `--replay`.
+    the other limits of `--replay`. `before_code` is more work that must happen before any
+    production code runs.
 
     There is no answer if the import changes something outside of its process.
     """
-    entries = Entries(tree.root)
+    work = partial(translate_all, tree, cases, systems, before_code, compare=compare)
+    return with_same_entries(tree, partial(work, show=show, seconds=seconds))
+
+
+def with_same_entries[T](tree: Tree, work: Callable[[], T]) -> T:
+    """Do the work of some workers. Stop if the version then has other files."""
+    entries = Entries(str(tree.root))
     try:
-        found = translate_all(tree, cases, systems, compare=compare, show=show, seconds=seconds)
+        found = work()
     except ImportChanges:
         raise
     except ProgramError as error:
@@ -195,8 +207,27 @@ def run(
     return found
 
 
+def read_models(tree: Tree, cases: Cases, systems: Systems) -> Described | str:
+    """Describe the specifications of the base version.
+
+    This imports only the models, their rules and the operators, and no production code.
+    """
+    models = {name: replace(case, code=case.model) for name, case in cases.items()}
+    asked = pickle.dumps((tree, {}, {}, {}, (models, systems), None))
+    command = partial(command_for, tree, "worker")
+    work = partial(translate, tree, asked, command, variables_of(tree))
+    return with_same_entries(tree, work).described
+
+
 def translate_all(
-    tree: Tree, cases: Cases, systems: Systems, *, compare: bool, show: bool, seconds: int | None
+    tree: Tree,
+    cases: Cases,
+    systems: Systems,
+    before_code: Callable[[], None],
+    *,
+    compare: bool,
+    show: bool,
+    seconds: int | None,
 ) -> Answer:
     """Start all workers of `run`, and compare their answers.
 
@@ -208,7 +239,8 @@ def translate_all(
     codes: dict[tuple[str, ...], dict[str, Side]] = {}
     for name, side in sides.items():
         (codes if side.is_code else models).setdefault(side.modules, {})[name] = side
-    asked = pickle.dumps((tree, cases, systems, sides, compare, seconds))
+    described = (read_cases(tree.project), read_systems(tree.project)) if compare else None
+    asked = pickle.dumps((tree, cases, systems, sides, described, seconds))
     command = partial(command_for, tree, "worker")
     # Only the checker needs this. In a worker, its modules could hide a file of the project.
     from concurrent.futures import ThreadPoolExecutor
@@ -221,6 +253,7 @@ def translate_all(
         try:
             alone = start(models)
             reject_errors(alone)
+            before_code()
             variables = variables_of(tree)
             first = pool.submit(
                 translate, tree, asked, command, variables, show=show, seconds=seconds
@@ -414,7 +447,7 @@ def translate(
         except (ValueError, OSError) as error:
             raise ProgramError(f"the answer of the program is not valid: {error}") from error
     if isinstance(found, Failure):
-        raise (ImportChanges if found.is_change else ProgramError)(found.error)
+        raise (ImportChanges if found.is_change else ImportFails)(found.error)
     return found
 
 
@@ -479,24 +512,24 @@ def plain_request(
 def main(request: str, answer: str) -> None:
     """Do the work for `run`. The answer comes last, so it is always complete."""
     sys.argv[:] = ["pyfv"]
-    tree, cases, systems, sides, compare, seconds = pickle.loads(Path(request).read_bytes())
+    tree, cases, systems, sides, described, seconds = pickle.loads(Path(request).read_bytes())
     if seconds is not None:
         limit_resources(seconds)
     compile_each_source()
     enter(tree)
     changes = Changes(str(tree.root), request)
     try:
-        registered = read_cases(tree.project), read_systems(tree.project)
-        needed = registered if compare else (cases, systems)
+        needed = described or (cases, systems)
         import_unchanged(changes, partial(import_program, tree.project, *needed))
         content = answer_for(tree, cases, systems, sides, imported_file(Path(request)))
     except ProgramError as error:
         fail(answer, error)
     try:
-        described: dict[str, Any] | str = describe(tree, *registered) if compare else {}
+        found = describe(tree, *described) if described else {}
+        text: dict[str, Any] | str = {name: asdict(each) for name, each in found.items()}
     except (RuntimeError, OSError, SyntaxError, ValueError) as error:  # for example a ZIP file
-        described = str(error)
-    finish(answer, content | {"described": described}, changes)
+        text = str(error)
+    finish(answer, content | {"described": text}, changes)
 
 
 def check(run: Run, content: bytes, request: str, answer: str) -> NoReturn:
@@ -716,7 +749,7 @@ def reason_for(error: Exception) -> str:
     return f"py-fv stops with an unexpected {type(error).__name__}: {error}"
 
 
-def describe(tree: Tree, cases: Cases, systems: Systems) -> dict[str, Any]:
+def describe(tree: Tree, cases: Cases, systems: Systems) -> Described:
     """Describe each case and each system, for `Specification`."""
     used = {
         f"case {name}": [case.model, *([] if case.rules is None else [case.rules])]
@@ -726,9 +759,7 @@ def describe(tree: Tree, cases: Cases, systems: Systems) -> dict[str, Any]:
     codes = {f"case {name}": case.code for name, case in cases.items()}
     tested = {f"case {name}" for name, case in cases.items() if PROVE not in case.require}
     return {
-        name: asdict(
-            description_of(tree, references, codes.get(name), is_only_tested=name in tested)
-        )
+        name: description_of(tree, references, codes.get(name), is_only_tested=name in tested)
         for name, references in used.items()
     }
 

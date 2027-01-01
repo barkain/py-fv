@@ -165,7 +165,7 @@ print([code, os.getpid(), [place for place in places if {str(tmp_path)!r} in pla
     assert (code, imported) == (3 if options else 0, []), result.stdout
     used = log.read_text().split()
     assert str(process) not in used
-    count = 7 if options else 3  # also: the old version, and three processes with the old model
+    count = 6 if options else 3  # also three processes with the old model
     assert len(used) == len(set(used)) == count
 
 
@@ -218,7 +218,7 @@ def test_a_program_that_continues_does_not_stop_the_check(tmp_path: Path) -> Non
         )
     assert result.returncode == 2
     text = "the import of the project starts another program: subprocess.Popen sleep. "
-    assert (tmp_path / "output").read_text().startswith(text)
+    assert text in (tmp_path / "output").read_text()
 
 
 def test_a_thread_that_continues_does_not_stop_the_check(tmp_path: Path) -> None:

@@ -311,6 +311,8 @@ class Changes:
                     place = place_of(arguments[path], start)
                     if event not in NEEDS_NOTHING or not os.path.lexists(place):
                         self.compare_both(place)
+                        if kind_of(place) in DEVICES:  # its state does not show each change
+                            self.different.add(real_place(place))
             elif event in PROGRAMS:
                 is_name = event == "subprocess.Popen"  # a complete command can contain a password
                 self.programs.add(f"{event} {arguments[0]}" if is_name else event)
@@ -354,7 +356,7 @@ class Changes:
             text = "another audit hook of this Python blocks the one of py-fv"
             problems.append(f"{text}. So nobody knows what the import of the project changes")
         if names or self.unknown:
-            problems.append(text_of_changes([*names, *self.unknown]))
+            problems.append(f"{CHANGED}: {listed([*names, *self.unknown])}. {MUST_BE_EQUAL}")
         if self.programs:
             text = f"the import of the project starts another program: {listed(self.programs)}"
             problems.append(f"{text}. py-fv does not know what this program changes")
@@ -380,10 +382,7 @@ BYTECODE_HELPERS = (
 )
 WRITE_BYTECODE = external.SourceFileLoader._cache_bytecode.__code__  # type: ignore[attr-defined]
 CHANGED = "files changed during the import of the project"
-
-
-def text_of_changes(names: "Iterable[str]") -> str:
-    return f"{CHANGED}: {listed(names)}. Each process of a check must find the same files"
+MUST_BE_EQUAL = "Each process of a check must find the same files"
 
 
 def listed(names: "Iterable[str]") -> str:
@@ -432,7 +431,14 @@ def opened(number: int) -> str:
     return os.readlink(f"/proc/self/fd/{number}")
 
 
-KIND, FOLDER, FILE, LINK = 0o170000, 0o040000, 0o100000, 0o120000  # from the module `stat`
+KIND, DEVICES = 0o170000, (0o020000, 0o060000)  # from the module `stat`
+
+
+def kind_of(path: str) -> int | None:
+    try:
+        return os.stat(path).st_mode & KIND
+    except (OSError, ValueError):
+        return None
 
 
 def state_of(path: str) -> tuple[int, ...] | None:
@@ -445,9 +451,78 @@ def state_of(path: str) -> tuple[int, ...] | None:
     except (OSError, ValueError):
         return None
     own = status.st_mode, status.st_uid, status.st_gid, status.st_dev, status.st_ino
-    if status.st_mode & KIND not in (FOLDER, FILE, LINK):
-        return own  # the times of a device can always change
+    if status.st_mode & KIND in DEVICES:
+        return own  # other programs use it too, so its times can always change
     return *own, status.st_size, status.st_mtime_ns, status.st_ctime_ns
+
+
+class Entries:
+    """Notice each file that appears in the project, or disappears.
+
+    Python does not report all of them to `Changes`, for example the one of `os.mkfifo`. So this
+    also compares the names of all files. It needs no folders, because Python reports a new one.
+    """
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+        self.before, self.hidden = entries_of(root)
+
+    def problem(self) -> str | None:
+        """Return a text with all files that are new, missing or replaced."""
+        after, hidden = entries_of(self.root)
+        if names := self.hidden | hidden:
+            text = f"py-fv cannot list these folders of the project: {self.listed(names)}"
+            return f"{text}. So it does not notice a new file there"
+        found = {path for path, _ in self.before.items() ^ after.items()}
+        return f"{CHANGED}: {self.listed(found)}. {MUST_BE_EQUAL}" if found else None
+
+    def listed(self, paths: "Iterable[str]") -> str:
+        return listed(os.path.relpath(path, self.root) for path in paths)
+
+
+def entries_of(root: str) -> tuple[dict[str, int], set[str]]:
+    """Return the inode of each file, link and named pipe. This reads only the folders.
+
+    Also return each folder that this process cannot list, but in which it can use a known name.
+    """
+    found: dict[str, int] = {}
+    folders, hidden = [root], set[str]()
+    while folders:
+        folder = folders.pop()
+        number = None
+        try:
+            number = open_folder(folder)
+            with os.scandir(folder if number is None else number) as entries:
+                for entry in entries:
+                    path = os.path.join(folder, entry.name)
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name != ".git":  # py-fv itself uses git
+                            folders.append(path)
+                    elif not is_bytecode(entry):
+                        found[path] = entry.inode()
+        except OSError:
+            if os.path.exists(os.path.join(folder, ".")):  # else nobody can use its files
+                hidden.add(folder)
+        finally:
+            if number is not None:
+                os.close(number)
+    return found, hidden
+
+
+def is_bytecode(entry: "os.DirEntry[str]") -> bool:
+    """Python can write such a file at any time, and then it has a content."""
+    try:
+        return entry.name.endswith(".pyc") and entry.stat(follow_symlinks=False).st_size > 0
+    except OSError:  # somebody removed it at this moment
+        return False
+
+
+def open_folder(folder: str) -> int | None:
+    """Open a folder in a way that does not change the time of its last access, if possible."""
+    try:
+        return os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOATIME)
+    except (AttributeError, PermissionError):  # only Linux has this, and only for the owner
+        return None
 
 
 # --- One process -----------------------------------------------------------------------------
@@ -650,6 +725,7 @@ if __name__ == "__main__":
     run, asked = prepare(request)
     process, has_call = os.getpid(), asked["function"] is not None
     run.changes = Changes(asked["root"], request)
+    entries = Entries(asked["root"]) if has_call else None  # else the checker does this
     try:
         # In the second run, a module can call its own function during the import.
         with Watch(run.at_import, is_active=has_call and asked["is_alone"]):
@@ -660,6 +736,8 @@ if __name__ == "__main__":
                     run.module, run.error = module, error
                     break
         run.changed = run.changes.problem()
+        if entries and run.changed is None:
+            run.changed = entries.problem()
         if has_call and run.module is None and run.changed is None:
             run.changes.is_active = False  # a function can change a file
             call(run, asked)

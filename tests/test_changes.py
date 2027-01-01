@@ -4,14 +4,17 @@ The import of the code can write a file, for example the model from an old templ
 process perhaps loads another model than a new Python that starts with the files of the user.
 """
 
+import ctypes
 import json
 import logging
 import multiprocessing
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from importlib.machinery import SourceFileLoader
@@ -22,8 +25,7 @@ from projects import git, log_line, pyfv
 from test_process import run, write
 
 from pyfv.config import ProgramError
-from pyfv.entries import Entries, entries_of
-from pyfv.plain import CHANGED, MOST_NAMES, Changes
+from pyfv.plain import CHANGED, MOST_NAMES, Changes, Entries, entries_of
 from pyfv.worker import ImportChanges, reject_errors
 
 HEAD = "def f(x: int) -> int:\n    return "
@@ -174,6 +176,8 @@ CHANGES: dict[str, tuple[Callable[[], object], str]] = {
         "one/p",
     ),
     "a folder outside of the project": (lambda: Path("../other").touch(), "{}/other"),
+    "a text for a pipe": (write_into_a_pipe, "pipe"),
+    "the time of a pipe": (lambda: os.utime("pipe", (1, 1)), "pipe"),
 }
 NO_CHANGES: dict[str, Callable[[], object]] = {
     "nothing": lambda: None,
@@ -183,7 +187,6 @@ NO_CHANGES: dict[str, Callable[[], object]] = {
     "a log without a line": lambda: logging.FileHandler("a.py").close(),
     "bytecode": import_with_bytecode,
     "no output": lambda: Path(os.devnull).write_text("nothing"),
-    "a text for a pipe": write_into_a_pipe,
     "a temporary file": lambda: tempfile.NamedTemporaryFile().close(),
     "a temporary file without a name": lambda: tempfile.TemporaryFile().close(),
     "a temporary folder": use_temporary_folder,
@@ -308,6 +311,21 @@ def test_a_name_that_is_not_text(folder: Path) -> None:
     assert problem.startswith(f"{CHANGED}: \udcff. ")
 
 
+def test_the_time_of_a_device(folder: Path) -> None:
+    """Other programs use a device too, so its state does not tell who changed it."""
+    _, number = os.openpty()
+    place = os.ttyname(number)
+
+    def write_while_another_program_uses_it() -> None:
+        Path(place).write_text("")
+        time.sleep(0.05)  # the clock of the file system is not exact
+        ctypes.CDLL(None).utimes(os.fsencode(place), None)  # Python does not report this
+
+    assert problem_after(folder, write_while_another_program_uses_it) == ""
+    problem = problem_after(folder, lambda: os.utime(place, (1, 1)))
+    assert problem.startswith(f"{CHANGED}: {place}. ")
+
+
 def test_a_change_after_the_import(folder: Path) -> None:
     changes = Changes(str(folder), REQUEST)
     assert changes.problem() is None
@@ -335,7 +353,7 @@ def test_the_folder_of_the_request(folder: Path) -> None:
 
 def test_the_files_of_the_project(folder: Path) -> None:
     """Each of them can decide what an import does, also without an event of Python."""
-    entries = Entries(folder)
+    entries = Entries(str(folder))
     Path("../new").touch()
     os.replace("../new", "a.py")
     os.unlink("link")
@@ -346,7 +364,7 @@ def test_the_files_of_the_project(folder: Path) -> None:
 def test_files_that_the_project_does_not_import(folder: Path) -> None:
     """Git and Python can write them at any time."""
     write(folder, {".git/index": "", "__pycache__/a.pyc": "1"})
-    entries = Entries(folder)
+    entries = Entries(str(folder))
     for name in (".git/index", "__pycache__/a.pyc"):
         write(folder, {"new": "1"})
         os.replace("new", name)
@@ -356,10 +374,31 @@ def test_files_that_the_project_does_not_import(folder: Path) -> None:
     assert entries.problem() is not None
 
 
+@pytest.mark.parametrize(("mode", "is_hidden"), [(0o300, True), (0o400, False), (0o000, False)])
+def test_a_folder_without_a_list(folder: Path, mode: int, is_hidden: bool) -> None:
+    """With the mode 0o300, a program can still use a name that it knows."""
+    os.chmod("one", 0)
+    if os.access("one", os.R_OK):
+        os.chmod("one", 0o700)
+        pytest.skip("root can list each folder")
+    os.chmod("one", mode)
+    try:
+        entries = Entries(str(folder))
+        if is_hidden:
+            os.mkfifo("one/new")
+        problem = entries.problem() or ""
+        assert (
+            problem.startswith("py-fv cannot list these folders of the project: one. ") is is_hidden
+        )
+        assert bool(problem) is is_hidden
+    finally:
+        os.chmod("one", 0o700)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="only Linux can read a folder in this way")
 def test_the_list_does_not_change_a_folder(folder: Path) -> None:
     os.utime("one", ns=(0, 1))
-    assert str(folder / "one/index") in entries_of(str(folder))
+    assert str(folder / "one/index") in entries_of(str(folder))[0]
     assert os.stat("one").st_atime_ns == 0
 
 
@@ -609,11 +648,12 @@ def test_another_hook_blocks_this_one(tmp_path: Path, monkeypatch: pytest.Monkey
     assert status == 2
 
 
-def test_only_the_model_alone_makes_a_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize("make", ["Path('fee').touch()", "os.mkfifo('fee')"])
+def test_only_the_model_alone_makes_a_file(tmp_path: Path, make: str) -> None:
     """For a generated test, the run of the model comes before the run of the code."""
-    fee = "fee = int(Path('fee').read_text()) if Path('fee').exists() else 1\n\n"
-    start = "from pathlib import Path\nimport settings\n"
-    make = "if settings.initialize and not Path('fee').exists():\n    Path('fee').write_text('0')\n"
+    fee = "fee = 0 if Path('fee').exists() else 1\n\n"
+    start = "import os\nfrom pathlib import Path\nimport settings\n"
+    make = f"if settings.initialize and not Path('fee').exists():\n    {make}\n"
     files = {
         "pyproject.toml": CASE + TESTS,
         "settings.py": "initialize = True\n",
@@ -724,28 +764,155 @@ def test_an_error_of_the_import(tmp_path: Path, make: str) -> None:
     assert result.returncode == 2
 
 
-@pytest.mark.parametrize("model", ["x + 0", "x"])
-def test_the_base_version_changes_its_model(tmp_path: Path, model: str) -> None:
-    """The new version repairs this, so the check must not stop. But a person must look at it."""
-    commit(tmp_path, FILES)
-    commit(tmp_path, {"impl.py": f"{HEAD}x\n", "policy.py": f"{HEAD}{model}\n"})
-    status, output = run(tmp_path, "--base", "HEAD~1")
+# --- The base version ------------------------------------------------------------------------
+
+
+def make_versions(project: Path, base: dict[str, str], head: dict[str, str]) -> None:
+    commit(project, base)
+    git(project, "switch", "-qc", "head")
+    commit(project, head)
+
+
+@pytest.mark.parametrize("is_same", [True, False])
+def test_the_old_code_never_runs(tmp_path: Path, is_same: bool) -> None:
+    """It writes the model again, but only the old model is important for the comparison."""
+    head = {"impl.py": f"{HEAD}x + 1\n"} | ({} if is_same else {"policy.py": f"{HEAD}1 + x\n"})
+    make_versions(tmp_path, FILES, head)
+    status, output = run(tmp_path, "--base", "main")
     assert "c: PROVED" in output
-    assert "c: MODEL NOT COMPARED" in output
-    assert f"The base version does not run here: {CHANGED}: policy.py. " in output
-    assert "agrees" not in output
+    assert ("c: MODEL UNCHANGED" if is_same else "c: MODEL CHANGED") in output
+    assert ("The new code agrees with the old specification." in output) is not is_same
+    assert status == (0 if is_same else 3)
+
+
+MAKES = ["open({!r}, 'w').close()", "os.path.exists({0!r}) or os.mkfifo({0!r})"]
+
+
+@pytest.mark.parametrize("make", MAKES)
+@pytest.mark.parametrize("options", [[], ["--accept-model-changes"]])
+def test_the_old_model_makes_a_file(tmp_path: Path, options: list[str], make: str) -> None:
+    """The new version comes later, and it uses the same files outside of git."""
+    write_two_rates(tmp_path)
+    active = str(tmp_path / "active")
+    start = f"import os\n{make.format(active)}\n\n"
+    base = {"pyproject.toml": CASE, ".gitignore": "active\n", "impl.py": f"{HEAD}x\n"}
+    head = {"impl.py": text_with_rates(tmp_path / "active"), "policy.py": f"{HEAD}x\n"}
+    make_versions(tmp_path, {**base, "policy.py": f"{start}{HEAD}x\n"}, head)
+    status, output = run(tmp_path, "--base", "main", *options)
+    assert output.startswith(f"Cannot compare with main: {CHANGED}: ")
+    assert "active. " in output
+    assert "PROVED" not in output
+    assert status == 2
+
+
+SETTINGS_IN_A_DATABASE = "import sqlite3\nsettings = sqlite3.connect('state.db')\n"
+IS_READY = "settings.execute('select ready from flags').fetchone()[0]"
+MAKE_READY = "settings.execute('update flags set ready = 1')\nsettings.commit()\n\n"
+
+
+def make_database(project: Path) -> None:
+    with sqlite3.connect(project / "state.db") as database:
+        database.executescript("create table flags(ready int); insert into flags values(0);")
+
+
+def test_the_old_model_comes_after_the_new_one(tmp_path: Path) -> None:
+    """The new model returns `x + 1`. Only after the import of the old one, it returns `x`."""
+    write_two_rates(tmp_path)
+    make_database(tmp_path)
+    new = text_with_rates(Path("active")).replace("os.path.exists('active')", IS_READY)
+    base = {"pyproject.toml": CASE, ".gitignore": "state.db*\n", "impl.py": f"{HEAD}x\n"}
+    base["policy.py"] = f"{SETTINGS_IN_A_DATABASE}{MAKE_READY}{HEAD}x\n"
+    make_versions(tmp_path, base, {"policy.py": SETTINGS_IN_A_DATABASE + new})
+    status, output = run(tmp_path, "--base", "main")
+    assert "c: NOT TRANSLATABLE" in output
+    assert "only imports policy" in output
+    assert status == 1
+
+
+@pytest.mark.parametrize("is_new_model", [True, False])
+@pytest.mark.parametrize("way", ["an import", "a call"])
+def test_production_code_selects_the_old_model(
+    tmp_path: Path, way: str, is_new_model: bool
+) -> None:
+    """py-fv cannot see a change in a database. And a generated call can write a file.
+
+    Before the check, the old model returns `x + 1`, and after it `x`. The new code returns `x`. Its
+    model is a new one, or the same text selects `x` because of a new file.
+    """
+    write_two_rates(tmp_path)
+    make_database(tmp_path)
+    warm = CASE.replace("cases.c", "cases.w").replace("impl", "warm").replace("policy", "same")
+    condition = f"{IS_READY} or os.path.exists('active') or os.path.exists('new')"
+    old = text_with_rates(Path("active")).replace("os.path.exists('active')", condition)
+    same = f"{HEAD}x\n"
+    base = {"pyproject.toml": CASE + warm + TESTS, ".gitignore": "state.db*\nactive\n"}
+    base |= {"impl.py": f"{HEAD}x + 1\n", "policy.py": SETTINGS_IN_A_DATABASE + old}
+    head = {"policy.py": same} if is_new_model else {"new": ""}
+    if way == "an import":
+        head |= {"impl.py": SETTINGS_IN_A_DATABASE + MAKE_READY + same}
+    else:
+        call = "open('active', 'w').close()\n    return"
+        head |= {"impl.py": same, "warm.py": same.replace("return", call)}
+    make_versions(tmp_path, {**base, "warm.py": same, "same.py": same}, head)
+    status, output = run(tmp_path, "--base", "main")
+    assert "c: PROVED" in output
+    assert "c: MODEL CHANGED\n  one/rates.py\n" in output
+    assert "The new code agrees" not in output
     assert status == 3
 
 
-def test_the_base_version_changes_another_registration(tmp_path: Path) -> None:
-    """py-fv reads the other projects before the import of the base version."""
-    code = f"open('old/pyproject.toml', 'w').close()\n\n{HEAD}x\n"
-    model = {"policy.py": f"{HEAD}x\n"}
-    commit(tmp_path, {**FILES, **model, "impl.py": code, "old/pyproject.toml": CASE})
-    commit(tmp_path, {"impl.py": f"{HEAD}x\n", "old/pyproject.toml": ""})
-    status, output = run(tmp_path, "--base", "HEAD~1")
-    assert "old: PROJECT REMOVED" in output
+@pytest.mark.parametrize("make", MAKES)
+def test_a_proof_with_an_old_model_makes_a_file(tmp_path: Path, make: str) -> None:
+    """Then the next one starts in another state, and it cannot tell anything."""
+    marker = tmp_path / "marker"
+    write_two_rates(tmp_path)
+    kind = "type Number = int\nVERSION = "
+    use = "from kinds import Number\n\ndef f(x: Number) -> int:\n    return "
+    make = f"import os, kinds\nif kinds.VERSION == 1:\n    {make.format(str(marker))}\n\n"
+    cases = CASE + CASE.replace("cases.c", "cases.d").replace("impl", "other")
+    code = {"impl.py": make + HEAD + "x + 1\n", "other.py": text_with_rates(marker)}
+    base = {"pyproject.toml": cases, "kinds.py": f"{kind}1\n", "policy.py": f"{use}x\n"}
+    head = {"kinds.py": f"{kind}2\n", "policy.py": f"{use}x + 1\n"}
+    make_versions(tmp_path, {**base, **code}, head)
+    status, output = run(tmp_path, "--base", "main")
+    assert ("c: PROVED" in output, "d: PROVED" in output) == (True, True)
+    assert f"The new code does not run with the old specification: {CHANGED}: " in output
+    assert "old specification, because an earlier check changed something" in output
+    assert "The new code agrees" not in output
     assert status == 3
+
+
+def test_a_proof_with_an_old_model_does_not_run(tmp_path: Path) -> None:
+    """It changes nothing, so the next one is still possible."""
+    kind, use = "type Number = int\nVERSION = ", "from kinds import Number\n\n"
+    model = f"{use}def f(x: Number) -> int:\n    return "
+    stop = "import kinds\nif kinds.VERSION == 1:\n    raise ValueError\n\n"
+    cases = CASE + CASE.replace("cases.c", "cases.d").replace("impl", "other").replace(
+        "policy", "fee"
+    )
+    code = {"impl.py": f"{stop}{HEAD}x + 1\n", "other.py": f"{HEAD}x + 1\n"}
+    base = {"pyproject.toml": cases, "kinds.py": f"{kind}1\n", "policy.py": f"{model}x\n"}
+    base["fee.py"] = f"{HEAD}x\n"
+    head = {"kinds.py": f"{kind}2\n", "policy.py": f"{model}x + 1\n"}
+    head["fee.py"] = f"{HEAD}x + 1\n"
+    make_versions(tmp_path, {**base, **code}, head)
+    status, output = run(tmp_path, "--base", "main")
+    assert output.count("The new code does not run with the old specification: ") == 1
+    assert "The new code does not agree with the old specification:\n" in output
+    assert status == 3
+
+
+def test_a_registration_outside_of_git(tmp_path: Path) -> None:
+    """There is no comparison, but the results of the checks stay."""
+    write(tmp_path, {"pyproject.toml": CASE})
+    files = {"impl.py": f"{HEAD}x\n", "policy.py": f"{HEAD}x\n"}
+    write(tmp_path / "app", files)
+    (tmp_path / "app/pyproject.toml").symlink_to("../pyproject.toml")
+    commit(tmp_path / "app", {})
+    status, output = run(tmp_path / "app", "--base", "main")
+    assert "c: PROVED" in output
+    assert "Cannot compare with main: pyproject.toml is not in this git repository\n" in output
+    assert status == 2
 
 
 def test_a_replay_with_an_old_model(tmp_path: Path) -> None:

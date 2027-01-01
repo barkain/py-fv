@@ -52,8 +52,8 @@ The result is:
 checkout: PROVED (116/116 goals)
 billing: PROVED (3/3 goals)
 job: PROVED (70/70 goals)
-coupon: TESTED (1000 generated inputs, this is not a proof)
 job_queue: NOT CHECKED (use --tla)
+coupon: TESTED (1000 generated inputs, this is not a proof)
 ```
 
 The proof of `checkout` is for all prices, all quantities, and carts of all lengths.

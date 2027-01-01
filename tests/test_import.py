@@ -16,6 +16,7 @@ import py_compile
 import subprocess
 import sys
 import zipfile
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ import pytest
 from projects import git, log_line
 from test_process import run, write
 
-from pyfv import base, checker, worker
+from pyfv import base, checker, proving, worker
 from pyfv.cli import options_of
 from pyfv.config import System, read_cases
 from pyfv.reports import proofs_in
@@ -605,11 +606,41 @@ def test_the_copy_has_another_registration(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(base, "fill", change)
     folder = tmp_path.resolve()
     tree = base.in_repository(Tree(folder, folder, frozenset(), (str(folder), *sys.path), folder))
-    described = worker.run(tree, {}, {}, compare=True).described
-    assert isinstance(described, dict)
-    [found] = base.compare_with_base(tree, "main", base.registered(tree), described)[1]
+    translate = partial(worker.run, tree, {}, {}, compare=True)
+    _, compared = base.translate_and_compare(tree, "main", base.registered(tree), translate)
+    assert isinstance(compared, tuple)
+    [found] = compared[1]
     assert found.old_model
     assert found.old_model.message == "The new code does not run with the old registration."
+
+
+def test_the_tests_come_last(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A generated call can change a file of another case, of a system or of the old model."""
+    first = CASE.format("a", "impl", "policy") + 'require = ["test"]\n'
+    system = '[tool.pyfv.systems.s]\nspec = "s.tla"\noperators = {F = "policy:f"}\n'
+    cases = first + CASE.format("c", "impl", "policy") + system
+    write(tmp_path, {**FILES, "pyproject.toml": cases, "impl.py": f"{HEAD}x\n", "s.tla": ""})
+    order = []
+
+    def note(name: str) -> None:
+        def stop(*_: Any, **__: Any) -> None:
+            order.append(name)
+            raise OSError(name)
+
+        monkeypatch.setattr(checker, name, stop)
+
+    def decide(translation: Any) -> Any:
+        order.append("decide")
+        return proving.decide(translation)
+
+    note("run_tests")
+    note("check_system")
+    monkeypatch.setattr(checker, "decide", decide)
+    assert checker.main([str(tmp_path), "--tla"], [str(tmp_path), *sys.path], []) == 2
+    assert order == ["decide", "check_system", "run_tests"]
+    assert capsys.readouterr().out.startswith("c: PROVED")
 
 
 PROBLEMS = [

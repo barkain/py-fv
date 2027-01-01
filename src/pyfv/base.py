@@ -5,24 +5,44 @@ its model and rules. This includes the shared types, because a proof assumes the
 specification is the same as in the base version, then the normal check already proves the new
 code against the base model. If it is different, a person must approve the change.
 
-py-fv does the same work for both versions, each in a process of its own (`worker`). This process
-imports neither of them.
+Each version runs in processes of its own (`worker`), and this process imports neither of them. All
+processes share the databases and the files outside of git. So py-fv reads the models of both
+versions before any production code can change what they mean.
 """
 
 import os
 import shutil
 import tempfile
-from contextlib import suppress
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 
 from pyfv.config import PROVE, TEST, Case, ProgramError, System, read_cases, read_systems
-from pyfv.git import checkout, common_version, files, git, link_other_files, reason_against
+from pyfv.git import (
+    GitError,
+    checkout,
+    common_version,
+    files,
+    git,
+    link_other_files,
+    reason_against,
+)
 from pyfv.proving import Report, decide
 from pyfv.snapshot import MISSING, File, Snapshot, Tree, fingerprint
 from pyfv.tla import spec_files
-from pyfv.worker import Cases, Described, Specification, Systems, run
+from pyfv.worker import (
+    Answer,
+    Described,
+    ImportFails,
+    Registered,
+    Specification,
+    read_models,
+    run,
+    with_same_entries,
+)
 
 
 class Summary(StrEnum):
@@ -107,7 +127,23 @@ class BaseError(Exception):
     """The base version cannot be read."""
 
 
-type Registered = tuple[Cases, Systems]
+class StateError(Exception):
+    """The base version changed something, or nobody knows it. So no later result is certain."""
+
+
+PROBLEMS = (BaseError, GitError, RuntimeError, OSError)  # the other results stay certain
+
+
+@dataclass(frozen=True, slots=True)
+class Base:
+    """The base version. The worker described it before all production code."""
+
+    commit: str
+    tree: Tree
+    registered: Registered
+    described: Described | str  # a text says why py-fv cannot compare this version
+    others: list[Comparison]  # the other projects in the repository
+    changes: list[str] = field(default_factory=list)  # by the proofs with an old model
 
 
 def in_repository(tree: Tree) -> Tree:
@@ -116,14 +152,42 @@ def in_repository(tree: Tree) -> Tree:
     return replace(tree, root=root, tracked=files(root, "ls-files"))
 
 
-def compare_with_base(
-    tree: Tree, ref: str, new: Registered, after: Described
-) -> tuple[str, list[Comparison]]:
-    """Return the base commit, and one comparison for each case in either version.
+def translate_and_compare(
+    tree: Tree, ref: str, new: Registered, translate: Callable[..., Answer]
+) -> tuple[Answer, tuple[str, list[Comparison]] | str]:
+    """Translate the new version, and compare it with the base version.
 
-    `new` is the registration that planned the run, because an import can change the file. `after`
-    describes the checked version. The worker did this after the proofs.
+    Return the base commit with all comparisons, or the reason why there are none. `new` is the
+    registration that planned the run, because an import can change the file. `translate` is `run`
+    with its arguments. It reads the new models first, and then the old ones.
     """
+    answer: Answer | None = None
+    base: Base | str = ""  # a text says why there is none
+    try:
+        with ExitStack() as stack:
+
+            def read_base() -> None:
+                nonlocal base
+                try:
+                    base = stack.enter_context(base_version(tree, ref, new))
+                except PROBLEMS as error:
+                    base = str(error)
+
+            answer = translate(before_code=read_base)
+            if isinstance(base, str):
+                return answer, base
+            if isinstance(answer.described, str):
+                return answer, answer.described
+            return answer, (base.commit, compare_with_base(base, tree, new, answer.described))
+    except PROBLEMS as error:
+        if answer is None:
+            raise
+        return answer, str(error)
+
+
+@contextmanager
+def base_version(tree: Tree, ref: str, new: Registered) -> Iterator[Base]:
+    """Make a checkout of the base version, and read its models."""
     if reason := reason_against(tree.root):
         raise BaseError(reason)
     commit = common_version(tree.project, ref)
@@ -131,7 +195,10 @@ def compare_with_base(
         link_other_files(tree.root, directory)
         tracked = files(tree.root, "ls-tree", "-r", "--name-only", commit)
         base = tree.moved_to(directory, tracked)
-        check_registration(tree)
+        try:
+            check_registration(tree)
+        except ProgramError as error:
+            raise BaseError(str(error)) from error
         old = new
         before: Described | str = {}
         if missing:
@@ -141,25 +208,36 @@ def compare_with_base(
         except ProgramError as error:  # a pull request must be able to correct this
             before = str(error)
         is_new = bool(new[0].keys() - old[0] or new[1].keys() - old[1])
-        # The import of the base version can change its files, so read the other projects first.
         others = other_projects(base, tree, is_new=is_new)
         if any(old) and not before:
             try:
-                before = run(base, {}, {}, compare=True).described
-            except ProgramError as error:
+                # The checked version uses the same files outside of git.
+                before = with_same_entries(tree, partial(read_models, base, *old))
+            except ImportFails as error:
                 before = str(error)
-        comparisons = [
-            compare_case(name, old[0].get(name), case, before, after[f"case {name}"], base, tree)
-            for name, case in new[0].items()
-        ]
-        comparisons += [
-            Comparison(name, Summary.CASE_REMOVED) for name in old[0] if name not in new[0]
-        ]
-        comparisons += [
-            compare_system(name, old[1].get(name), new[1].get(name), before, after, base, tree)
-            for name in old[1] | new[1]
-        ]
-    return commit, comparisons + others
+            except ProgramError as error:
+                raise StateError(str(error)) from error
+        yield Base(commit, base, old, before, others)
+
+
+def compare_with_base(
+    base: Base, tree: Tree, new: Registered, after: Described
+) -> list[Comparison]:
+    """Return one comparison for each case and each system in either version.
+
+    `after` describes the new version.
+    """
+    old = base.registered
+    comparisons = [
+        compare_case(name, old[0].get(name), case, after[f"case {name}"], base, tree)
+        for name, case in new[0].items()
+    ]
+    comparisons += [Comparison(name, Summary.CASE_REMOVED) for name in old[0] if name not in new[0]]
+    comparisons += [
+        compare_system(name, old[1].get(name), new[1].get(name), after, base, tree)
+        for name in old[1] | new[1]
+    ]
+    return comparisons + base.others
 
 
 def check_registration(tree: Tree) -> None:
@@ -224,9 +302,8 @@ def compare_system(
     name: str,
     old: System | None,
     new: System | None,
-    before: Described | str,
     after: Described,
-    base: Tree,
+    base: Base,
     tree: Tree,
 ) -> Comparison:
     if new is None:
@@ -237,11 +314,11 @@ def compare_system(
     current = readable(after[f"system {name}"])
     if current.installed:
         return installed(name, Summary.SPECIFICATION_NOT_COMPARED, current)
-    if isinstance(before, str):
-        return not_compared(name, Summary.SPECIFICATION_NOT_COMPARED, before)
-    earlier = before[f"system {name}"]
+    if isinstance(base.described, str):
+        return not_compared(name, Summary.SPECIFICATION_NOT_COMPARED, base.described)
+    earlier = base.described[f"system {name}"]
     changes = [] if old == new else ["registration"]
-    files_before = earlier.files | tla_files(base, old)
+    files_before = earlier.files | tla_files(base.tree, old)
     files_after = current.files | tla_files(tree, new)
     changes += sorted(changed_files(files_before, files_after).values())
     changes += [earlier.problem] if earlier.problem else []
@@ -284,16 +361,11 @@ def not_compared(name: str, summary: Summary, reason: str) -> Comparison:
 
 
 def compare_case(
-    name: str,
-    old: Case | None,
-    new: Case,
-    before: Described | str,
-    after: Specification,
-    base: Tree,
-    tree: Tree,
+    name: str, old: Case | None, new: Case, after: Specification, base: Base, tree: Tree
 ) -> Comparison:
     """Compare the model, and also what the case requires. A person must always see both."""
-    found = compare_model(name, old, new, before, after, base, tree)
+    before = base.described
+    found = compare_model(name, old, new, after, base, tree)
     changes = changed_requirement(old, new) if old else []
     summary = found.summary
     outside = after.outside
@@ -307,13 +379,7 @@ def compare_case(
 
 
 def compare_model(
-    name: str,
-    old: Case | None,
-    new: Case,
-    before: Described | str,
-    after: Specification,
-    base: Tree,
-    tree: Tree,
+    name: str, old: Case | None, new: Case, after: Specification, base: Base, tree: Tree
 ) -> Comparison:
     # Compare the paths too, because one file can have two module names.
     if after.code in {file.path for file in after.files.values()}:
@@ -324,10 +390,10 @@ def compare_model(
         return installed(name, Summary.MODEL_NOT_COMPARED, after)
     if old is None:
         return Comparison(name, Summary.NEW_CASE, ("review the model and its types",))
-    if isinstance(before, str):
-        return not_compared(name, Summary.MODEL_NOT_COMPARED, before)
+    if isinstance(base.described, str):
+        return not_compared(name, Summary.MODEL_NOT_COMPARED, base.described)
 
-    earlier, parts = before[f"case {name}"], old.by_part()
+    earlier, parts = base.described[f"case {name}"], old.by_part()
     changes = [f"registration: {k}" for k, own in new.by_part().items() if parts[k] != own]
     files_before, files_after = earlier.files, after.files
     is_same_way = (PROVE in old.require) == (PROVE in new.require)
@@ -383,26 +449,32 @@ def changed_files(before: Snapshot, after: Snapshot) -> dict[str, str]:
 
 
 def check_old_model(
-    name: str, old: Case, before: Snapshot, after: Specification, base: Tree, new: Tree
+    name: str, old: Case, before: Snapshot, after: Specification, base: Base, new: Tree
 ) -> OldModel:
     """Tell the reviewer if the new code still agrees with the old specification.
 
     This uses a copy of the new version, in which all files of the specification are the old ones.
     """
+    unknown = "py-fv does not know whether the new code agrees with the old specification"
+    if base.changes:
+        return OldModel(f"{unknown}, because an earlier check changed something")
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         root = Path(directory).resolve()
         try:
-            fill(root, before, after, base, new)
+            fill(root, before, after, base.tree, new)
         except BaseError:  # for example, an old file is a folder now
             return OldModel("The old specification does not fit into the folders of the new code.")
-        copy = new.moved_to(root, new.tracked | base.tracked)
+        copy = new.moved_to(root, new.tracked | base.tree.tracked)
         try:
             if registered(copy)[0].get(name) != old:
                 return OldModel("The new code does not run with the old registration.")
-            answer = run(copy, {name: old}, {}, compare=True)
+            answer = with_same_entries(new, partial(run, copy, {name: old}, {}, compare=True))
         except ProgramError as error:
+            if not isinstance(error, ImportFails):
+                base.changes.append(str(error))
             return OldModel(f"The new code does not run with the old specification: {error}")
-    # The program can choose its files, so look at the ones that it really uses.
+    # The program can choose its files, so look at the ones that it really uses. Production code
+    # ran before this, and it can change the choice of the old model, for example in a database.
     used = answer.described
     if isinstance(used, str):
         return OldModel(f"The new code does not run with the old specification: {used}")

@@ -652,7 +652,20 @@ def test_files_that_are_not_in_git(project: Project, monkeypatch: pytest.MonkeyP
     assert "The new code does not run" not in output
 
 
-@pytest.mark.parametrize("line", ["import missing", "exit()", "import os; os._exit(0)"])
+def test_a_base_version_that_stops_its_process(project: Project) -> None:
+    """Nobody knows what it changed before, so no later result is certain."""
+    project.add("models/__init__.py", "import os; os._exit(0)\n")
+    project.git("add", "-A")
+    project.git("commit", "-qm", "old")
+    project.add("models/__init__.py", "")
+    code, output = project.check("--accept-model-changes", base="HEAD")
+    assert (
+        output == "Cannot compare with HEAD: the program stops its process with the exit code 0\n"
+    )
+    assert code == 2
+
+
+@pytest.mark.parametrize("line", ["import missing", "exit()"])
 def test_a_base_version_that_does_not_run(project: Project, line: str) -> None:
     """For example, the change removes a package. Then the old meaning of the model is unknown."""
     project.add("shop/__init__.py", f"{line}\n")

@@ -13,12 +13,11 @@ from math import ceil
 
 from pyfv.config import Case
 from pyfv.domain import Domain, Question
-from pyfv.entries import Entries
 from pyfv.generator import GeneratorError, Plan, Row, Sample, generate, smaller, weight
 from pyfv.inputs import Input
 from pyfv.limits import SECONDS
 from pyfv.outcome import is_comparable, is_different, shown
-from pyfv.plain import RAISED, RETURNED, Data
+from pyfv.plain import RAISED, RETURNED, Data, Entries
 from pyfv.replay import CODE, MODEL, Answer, Outcome, TimeOver, TrialError, ask, run_both, run_twice
 from pyfv.snapshot import Tree
 from pyfv.strict_json import read_as
@@ -253,7 +252,7 @@ def is_over(left: Callable[[], int]) -> bool:
 def read_domain(tree: Tree, case: Case, seconds: int) -> Domain:
     if case.rules is not None:  # a test without them would look like a check of the rules
         raise RunError("the generated tests cannot check the rules of a case yet")
-    entries = Entries(tree.root)
+    entries = Entries(str(tree.root))
     content = ask(Question(uuid.uuid4().hex, tree, case, seconds))
     if changed := entries.problem():
         raise RunError(changed)

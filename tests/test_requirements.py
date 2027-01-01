@@ -229,7 +229,9 @@ from pathlib import Path
 folder = Path(__file__).parent
 if os.path.getsize(folder.parent / "imports") > 8:  # three for the proof, one for the inputs
     # Python does not report what a function in C does. This is the same as another program.
-    ctypes.CDLL(None).rename(bytes(folder.parent / "new"), bytes(folder / "helper.py"))
+    helper = ctypes.CDLL(None).open(bytes(folder / "helper.py"), os.O_WRONLY | os.O_TRUNC)
+    os.write(helper, (folder.parent / "new").read_bytes())
+    os.close(helper)
 from helper import step
 
 """
@@ -657,10 +659,13 @@ def test_a_project_of_links(tmp_path: Path, methods: str) -> None:
     assert details[-1].endswith("src/rates.py")
 
 
-def test_an_incomplete_run_has_no_comparison(text: Path) -> None:
+def test_an_incomplete_run_shows_a_weaker_requirement(text: Path) -> None:
     (text / "implementation.py").write_text("import os\n" + TEXT + "os._exit(0)")
+    set_requirement(text, '["test"]', "samples = 9")
     report = report_of(text, "--base", "main")
-    assert (report["exit_code"], report["comparison"]["items"]) == (2, [])
+    [item] = report["comparison"]["items"]
+    assert report["exit_code"] == 2
+    assert "This version requires fewer inputs" in item["details"]
 
 
 def test_a_weaker_requirement_is_never_hidden(text: Path) -> None:
