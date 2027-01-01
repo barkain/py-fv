@@ -380,8 +380,11 @@ def test_files_with_the_names_of_libraries(
 
 KILL = """
 import os, signal
-parent = os.getppid()
-os.kill(parent, signal.SIGKILL)
+try:  # only one of the workers can do this, because the others then have another parent
+    os.close(os.open("killed", os.O_CREAT | os.O_EXCL))
+except FileExistsError:
+    os._exit(1)
+os.kill(os.getppid(), signal.SIGKILL)
 """
 OUTPUT = {
     "closes all files": "import os\nos.closerange(0, 64)\n",

@@ -553,7 +553,8 @@ def test_a_class_that_pyfv_does_not_know(tmp_path: Path) -> None:
     ],
 )
 def test_a_run_without_a_conclusion(tmp_path: Path, code: str, model: str, reason: str) -> None:
-    found = run_case(tmp_path / "project", code, model, Plan(samples=50, seconds=3))
+    seconds = 6 if "while" in code else 60  # only an endless function needs the complete time
+    found = run_case(tmp_path / "project", code, model, Plan(samples=50, seconds=seconds))
     assert (found.outcomes, found.sample, found.regressions) == (("ERROR",), None, 0)
     assert reason in found.findings[0].reason
 

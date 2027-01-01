@@ -435,9 +435,9 @@ SELECTS: dict[str, tuple[str, str, str]] = {  # the model, the code, and the cha
         "two",
     ),
     "an attribute": (
-        "'two' if 'user.ready' in os.listxattr('two') else 'one'",
-        "os.setxattr('two', 'user.ready', b'1')",
-        "two",
+        "'two' if 'user.ready' in os.listxattr('one') else 'one'",
+        "os.setxattr('one', 'user.ready', b'1')",
+        "one",
     ),
     "a stream": (
         "'two' if settings.ready else 'one'",
