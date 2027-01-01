@@ -122,7 +122,8 @@ def test_a_constant_of_another_module(tmp_path: Path, use: str, value: int) -> N
     ("definition", "reason"),
     [
         ("LIMIT = 0.5", "a constant must be"),
-        ("LIMIT = None", "a constant must be"),
+        ("LIMIT = ...", "a constant must be"),
+        ("LIMIT = None", "this value is always None"),
         ("LIMIT = (1, 2)", "a constant must be"),
         ("LIMIT = int('5')", "a constant must be"),
         ("LIMIT = int(os.environ.get('LIMIT', 5))", "a constant must be"),

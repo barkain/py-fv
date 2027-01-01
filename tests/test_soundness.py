@@ -84,6 +84,31 @@ def test_a_valid_constructor_inside_an_assert_is_proved(
     assert report.ok, report
 
 
+def test_an_assumption_is_also_the_result(make_module: MakeModule) -> None:
+    """The comparison of the results is always a goal. Without a goal, a case proves nothing."""
+    source = """
+@dataclass(frozen=True)
+class Row:
+    first: int
+    second: int
+
+    def __post_init__(self) -> None:
+        assert self.first == self.second
+
+
+def code(row: Row) -> int:
+    return row.first
+
+
+def model(row: Row) -> int:
+    return row.second
+"""
+    module = make_module(HEADER + source)
+    report = prove(module.code, module.model)
+    assert report.ok
+    assert [check.is_result for check in report.checks] == [True]
+
+
 @pytest.mark.parametrize(
     ("source", "reason"),
     [

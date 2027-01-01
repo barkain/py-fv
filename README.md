@@ -231,7 +231,7 @@ model = "models.coupon:normalize"
 require = ["test"]  # or ["prove", "test"]
 ```
 
-py-fv then **runs** the code and the model with many inputs, and compares the results. The functions can use almost all of Python, but their parameters and results can be only `int`, `bool`, `str` and `Literal`. The result is `TESTED`, and never `PROVED`. The [test guide](docs/TESTS.md) describes the inputs and the limits.
+py-fv then **runs** the code and the model with many inputs, and compares the results. The functions can use almost all of Python, but their parameters and results can be only `int`, `bool`, `str`, `Literal`, and these with `| None`. The result is `TESTED`, and never `PROVED`. The [test guide](docs/TESTS.md) describes the inputs and the limits.
 
 Without `require`, a case needs a proof. py-fv never replaces a required proof with tests.
 
@@ -301,14 +301,14 @@ A program can read the same results as JSON with `--format json`. The [report gu
 
 This list is for proofs. [Generated tests](docs/TESTS.md#limits) have other limits.
 
-- **Types:** `int`, `bool`, `Literal` strings, frozen dataclasses, and integer limits with `Annotated`.
-- **Constants of a module:** numbers, `bool` values and texts, for example `LIMIT = 24 * 60`. Also the ones that a function imports.
+- **Types:** `int`, `bool`, `Literal` strings, frozen dataclasses, integer limits with `Annotated`, and each of them as `X | None`.
+- **Constants of a module:** numbers, `bool` values, texts and `None`, for example `LIMIT = 24 * 60`. Also the ones that a function imports.
 - **Statements:** assignment, `if`, `return`, `continue`, and one `for` loop.
 - **Operators:** `+`, `-`, `*`, comparisons, `min` and `max`. Also `//` and `%`, if the divisor is a positive constant.
 
 This is a small part of Python. Most functions in real projects need more than this list.
 
-Free `str` values, `None`, `float`, `Decimal`, `while`, `break`, methods, lists and dictionaries are not supported. The [design document](docs/DESIGN.md) gives the full list and explains the proof method.
+Free `str` values, `float`, `Decimal`, `while`, `break`, methods, lists and dictionaries are not supported. The [design document](docs/DESIGN.md) gives the full list and explains the proof method.
 
 ## Development
 

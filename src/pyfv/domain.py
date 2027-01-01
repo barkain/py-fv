@@ -2,12 +2,13 @@
 
 This works in a process of the project, and it does not translate anything. So the model and the
 code can use Python that the proof does not support. Only the types must have a known form: `int`
-with or without limits, `bool`, `str`, and `Literal` with texts.
+with or without limits, `bool`, `str`, `Literal` with texts, and each of them with `| None`.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, get_args, get_origin
 
+from pyfv.annotations import other_than_none
 from pyfv.config import Case, import_modules
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.plain import is_text
@@ -51,6 +52,8 @@ def domain_of(question: Question) -> Domain:
 
 def exact_parameter(name: str, tp: Any, kind: Any) -> Parameter:
     """Describe a type completely, or stop. A part that nobody reads would change the inputs."""
+    if other := other_than_none(tp):  # only a proof needs a name for the condition
+        return replace(exact_parameter(name, other, kind), none_symbol="")
     shown, way = (name, kind.name.lower()) if kind is not None else ("the result", "result")
     if tp is str:
         return Parameter(shown, "", way, "str")

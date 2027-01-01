@@ -16,6 +16,7 @@ from pyfv.annotations import (
     function_types,
     is_record,
     item_type,
+    other_than_none,
     signature,
 )
 from pyfv.constants import is_global, text_of_constant
@@ -26,12 +27,17 @@ from pyfv.translate import (
     Env,
     Goal,
     Loop,
+    Maybe,
     Record,
     Term,
     Translator,
     Value,
     all_texts,
+    as_maybe,
+    equal,
     fresh,
+    is_plain,
+    none_symbol_of,
     symbol_of,
 )
 from pyfv.witness import Parameter, is_short
@@ -200,12 +206,19 @@ def used_by(function: Function) -> dict[Place, str]:
             node, types = function_node(current), function_types(current)
             found[place] = f"{module.name}.{current.__name__}"
             found |= constants_in(node, module.inside(current))
-        new += [tp for tp in (item_type(tp) or tp for tp in types.values()) if is_record(tp)]
+        new += [record for tp in types.values() if (record := record_in(tp))]
         for call in (part for part in ast.walk(node) if isinstance(part, ast.Call)):
             with suppress(Untranslatable):  # the proof has read each call that can run
                 target = object_of(find(call.func, module))
                 new += [target] if type(target) is FunctionType or is_record(target) else []
     return found
+
+
+def record_in(tp: Any) -> Any | None:
+    """Return the dataclass of a type such as `Job | None` or `tuple[Job, ...]`."""
+    if other := item_type(tp) or other_than_none(tp):
+        return record_in(other)
+    return tp if is_record(tp) else None
 
 
 def constants_in(function: ast.FunctionDef, module: Module) -> dict[Place, str]:
@@ -269,7 +282,13 @@ def parameters(function: Function) -> list[tuple[str, Any, Any]]:
 def parameters_of(function: Function) -> tuple[Parameter, ...]:
     """Describe the parameters for another process."""
     return tuple(
-        Parameter(name, symbol_of(name), kind.name.lower(), *exact_type(tp))
+        Parameter(
+            name,
+            symbol_of(name),
+            kind.name.lower(),
+            *exact_type(other_than_none(tp) or tp),
+            none_symbol=none_symbol_of(name) if other_than_none(tp) else None,
+        )
         for name, tp, kind in parameters(function)
         if kind is not None
     )
@@ -277,6 +296,8 @@ def parameters_of(function: Function) -> tuple[Parameter, ...]:
 
 def fields_of(tp: Any, path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
     """Return the path of each value in a result of this type, as in `compare`."""
+    if other := other_than_none(tp):  # the complete value, and the fields of a dataclass
+        return [path, *(field for field in fields_of(other, path) if field != path)]
     if not is_record(tp):
         return [path]
     return [f for name, part in field_types(tp).items() for f in fields_of(part, (*path, name))]
@@ -332,7 +353,8 @@ def require_rules(t: Translator, rules: Function | None, result: Value, inputs: 
 
 
 def like(value: Value, name: str) -> Value:
-    """Create an unknown value with the same type as a loop total."""
+    """Create an unknown value with the same type as a loop total. `flatten` permits no other."""
+    assert not isinstance(value, Maybe)
     if isinstance(value, Record):
         return fresh(value.cls, f"total {name}")
     return z3.Const(f"total {name}", value.sort())
@@ -344,7 +366,9 @@ def flatten(state: Env) -> dict[str, Term]:
     for name, value in state.items():
         parts = value.fields if isinstance(value, Record) else {name: value}
         for key, part in parts.items():
-            if key in flat or isinstance(part, Record):
+            if isinstance(part, Maybe):
+                raise Untranslatable(f"loop total {key} can be None, and this is not supported yet")
+            if key in flat or not is_plain(part):
                 raise Untranslatable(f"loop total {key} is nested or used twice")
             flat[key] = part
     return flat
@@ -377,7 +401,18 @@ def compare(
     is_result: bool = False,
     path: tuple[str, ...] = (),
 ) -> None:
-    if isinstance(code, Record) and isinstance(model, Record) and code.cls is model.cls:
+    if isinstance(code, Maybe) or isinstance(model, Maybe):
+        a, b = as_maybe(code), as_maybe(model)
+        is_record = isinstance(a.value, Record) and isinstance(b.value, Record)
+        # For two objects, first compare which one is None. The fields can then assume it.
+        claim = a.is_none == b.is_none if is_record else equal(a, b)
+        if claim is None:
+            raise Untranslatable(f"{name}: the code and the model have different types")
+        t.require(name_of_goal(name), "", claim, is_result=is_result, path=path)
+        if is_record:
+            with t.assuming(z3.Not(b.is_none)):
+                compare(t, name, a.value, b.value, is_result=is_result, path=path)
+    elif isinstance(code, Record) and isinstance(model, Record) and code.cls is model.cls:
         for key in model.fields:
             ours, theirs = code.fields[key], model.fields[key]
             compare(t, f"{name}.{key}", ours, theirs, is_result=is_result, path=(*path, key))

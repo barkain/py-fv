@@ -16,7 +16,15 @@ from typing import Any
 import z3
 from annotated_types import Ge, Gt, Le, Lt
 
-from pyfv.annotations import field_types, function_types, is_record, item_type, signature
+from pyfv.annotations import (
+    field_types,
+    function_types,
+    is_none,
+    is_record,
+    item_type,
+    other_than_none,
+    signature,
+)
 from pyfv.constants import Constant, is_global, read_constant
 from pyfv.isolation import Untranslatable, state
 from pyfv.source import (
@@ -30,7 +38,7 @@ from pyfv.source import (
 )
 
 type Term = Any  # a z3 expression; z3 has no type stubs
-type Value = Term | Record
+type Value = Term | Record | Maybe
 type Env = dict[str, Value]
 
 
@@ -40,6 +48,16 @@ class Record:
 
     cls: type
     fields: dict[str, Value]
+
+
+@dataclass(frozen=True, slots=True)
+class Maybe:
+    """A symbolic value of the type `X | None`."""
+
+    is_none: Term
+    # If `is_none` is true, then this value has no meaning, and nobody may use it. It is None if
+    # no path gives another value than None.
+    value: Term | Record | None
 
 
 class Origin(Enum):
@@ -151,7 +169,9 @@ def text_of(term: Term, texts: Sequence[str] = _texts) -> str | None:
     return texts[number] if number < len(texts) else None
 
 
-def constant_term(value: Constant) -> Term:
+def constant_term(value: Constant) -> Term | Maybe:
+    if value is None:
+        return Maybe(z3.BoolVal(True, state()), None)
     if isinstance(value, str):
         return text_term(value)
     is_truth = isinstance(value, bool)
@@ -160,9 +180,13 @@ def constant_term(value: Constant) -> Term:
 
 # --- Types ---------------------------------------------------------------------------------
 
+NONE = " is None"  # the end of the name of a condition
+
 
 def fresh(tp: Any, name: str) -> Value:
     """Create a symbolic value that stands for every value of a type."""
+    if (other := other_than_none(tp)) is not None:
+        return Maybe(z3.Const(none_symbol_of(name), z3.BoolSort(state())), fresh(other, name))
     if is_record(tp):
         return Record(tp, {k: fresh(h, f"{name}.{k}") for k, h in field_types(tp).items()})
     return z3.Const(symbol_of(name), sort_of(tp))
@@ -174,6 +198,11 @@ def symbol_of(name: str) -> str:
     The space makes it different from the words of the solvers, such as `store`.
     """
     return f"{name} "
+
+
+def none_symbol_of(name: str) -> str:
+    """Return the name of the condition that this value is None."""
+    return symbol_of(name + NONE)
 
 
 def shown_name(term: Any) -> str:
@@ -194,7 +223,15 @@ def sort_of(tp: Any) -> Any:
 
 
 def rules_of(tp: Any, value: Value) -> list[Rule]:
-    """Return what a type promises about a value. The names say which part of the type it is."""
+    """Return what a type promises about a value. The names say which part of the type it is.
+
+    The value has the form of this type, as `Translator.fitted` returns it.
+    """
+    if isinstance(value, Maybe):
+        if (other := other_than_none(tp)) is None:
+            raise Untranslatable(f"a value does not match its type {tp}")
+        rules = [] if value.value is None else rules_of(other, value.value)
+        return [dataclasses.replace(r, claim=z3.Or(value.is_none, r.claim)) for r in rules]
     if is_record(tp):
         if not isinstance(value, Record) or value.cls is not tp:
             raise Untranslatable(f"expected a {tp.__name__}")
@@ -247,8 +284,51 @@ def limit_rule(limit: Any, value: Term) -> Term:
 # --- Symbolic execution --------------------------------------------------------------------
 
 
+def is_plain(value: Value) -> bool:
+    """Return True for a number, a bool or a text."""
+    return not isinstance(value, Record | Maybe)
+
+
+def as_maybe(value: Value) -> Maybe:
+    return value if isinstance(value, Maybe) else Maybe(z3.BoolVal(False, state()), value)
+
+
+def decided(condition: Term) -> bool | None:
+    """Return the value of a condition that depends on no input, for example `None is None`."""
+    if z3.is_true(condition):
+        return True
+    if z3.is_false(condition):
+        return False
+    if z3.is_not(condition):
+        opposite = decided(condition.children()[0])
+        return None if opposite is None else not opposite
+    return None
+
+
+def equal(a: Value, b: Value) -> Term | None:
+    """Return the meaning of `a == b`, or None if it is not supported for these types."""
+    if isinstance(a, Maybe) or isinstance(b, Maybe):
+        a, b = as_maybe(a), as_maybe(b)
+        if a.value is None or b.value is None:  # this side is always None
+            return b.is_none if a.value is None else a.is_none
+        if (same := equal(a.value, b.value)) is None:
+            return None
+        both, neither = z3.And(a.is_none, b.is_none), (z3.Not(a.is_none), z3.Not(b.is_none))
+        return z3.Or(both, z3.And(*neither, same))
+    if isinstance(a, Record) or isinstance(b, Record) or a.sort() != b.sort():
+        return None
+    return a == b
+
+
 def choose(condition: Term, a: Value, b: Value) -> Value:
     """Return the symbolic value of `a if condition else b`."""
+    if isinstance(a, Maybe) or isinstance(b, Maybe):
+        a, b = as_maybe(a), as_maybe(b)
+        is_same = a.is_none.eq(b.is_none)
+        is_none = a.is_none if is_same else z3.If(condition, a.is_none, b.is_none)
+        if a.value is None or b.value is None:  # this side has a value only if it is not None
+            return Maybe(is_none, b.value if a.value is None else a.value)
+        return Maybe(is_none, choose(condition, a.value, b.value))
     if isinstance(a, Record) and isinstance(b, Record) and a.cls is b.cls:
         return Record(a.cls, {k: choose(condition, a.fields[k], b.fields[k]) for k in a.fields})
     if isinstance(a, Record) or isinstance(b, Record) or a.sort() != b.sort():
@@ -260,7 +340,24 @@ def shape(value: Value) -> Any:
     """Return the type of a value. The proof of a loop keeps the rules of the first type."""
     if isinstance(value, Record):
         return value.cls, {key: shape(part) for key, part in value.fields.items()}
+    if isinstance(value, Maybe):
+        return None, None if value.value is None else shape(value.value)
     return str(value.sort())
+
+
+def facts_in(premise: Term) -> Iterator[Term]:
+    """Return the parts of a premise that are true too: each part of an `and`."""
+    yield premise
+    if z3.is_and(premise):
+        for part in premise.children():
+            yield from facts_in(part)
+    elif z3.is_not(premise):
+        [opposite] = premise.children()
+        if z3.is_not(opposite):
+            yield from facts_in(opposite.children()[0])
+        elif z3.is_or(opposite):
+            for part in opposite.children():
+                yield from facts_in(z3.Not(part))
 
 
 def merge(paths: list[tuple[tuple[Term, ...], Value]]) -> Value:
@@ -307,6 +404,10 @@ class Translator:
         rules = [(name, rule) for name, tp, value in values for rule in rules_of(tp, value)]
         with self.assuming(*[rule.claim for _, rule in rules if rule.assumable]):
             self.check_possible(what)
+            for name, _, value in values:
+                if isinstance(value, Maybe):  # None must not hide a type without values
+                    with self.assuming(z3.Not(value.is_none)):
+                        self.check_possible(f"{name}, except None")
             for name, rule in rules:
                 if not rule.assumable:
                     self.require(f"{name}: {rule.name}", "", rule.claim)
@@ -324,50 +425,85 @@ class Translator:
     ) -> None:
         """Add a goal. Later goals in the same scope may assume it.
 
-        This is sound because a case passes only if every goal is proved.
+        This is sound because a case passes only if every goal is proved. A goal about the results
+        is always necessary, because a case without a goal proves nothing.
         """
         known = (*self.premises, *self.claimed)
-        if any(claim.eq(other) for other in known):
+        if not is_result and any(claim.eq(other) for other in known):
             return
         goal = Goal(name, where, known, claim, origin, self.is_inside_loop, is_result, path)
         self.goals.append(goal)
         self.claimed.append(claim)
 
-    def require_type(self, name: str, where: str, tp: Any, value: Value) -> None:
+    def require_type(self, name: str, where: str, tp: Any, value: Value) -> Value:
+        """Require everything that a type promises, and return the value in the form of the type."""
+        value = self.fitted(name, where, tp, value)
         for rule in rules_of(tp, value):
             title = f"{name}: {rule.name}" if rule.name else name
             self.require(title, where, rule.claim, rule.origin)
+        return value
+
+    def fitted(self, name: str, where: str, tp: Any, value: Value) -> Value:
+        """Return the same value in the form of a type: a `Maybe` only for `X | None`."""
+        return as_maybe(value) if other_than_none(tp) else self.existing(name, where, value)
+
+    def existing(self, name: str, where: str, value: Value) -> Value:
+        """Require that a value is not None, because Python stops with an error for None."""
+        value = self.narrowed(value)
+        if not isinstance(value, Maybe):
+            return value
+        if value.value is None:
+            raise Untranslatable(f"{where}: {name}: this value is always None")
+        self.require(f"{name} is not None", where, z3.Not(value.is_none))
+        return value.value
+
+    def narrowed(self, value: Value) -> Value:
+        """Return X for a value of the type `X | None`, if this path has compared it with None."""
+        if isinstance(value, Maybe) and value.value is not None:
+            fact = z3.Not(value.is_none)
+            if z3.is_false(value.is_none) or any(
+                fact.eq(part) for premise in self.premises for part in facts_in(premise)
+            ):
+                return value.value
+        return value
 
     # Expressions
 
     def expr(self, node: ast.expr, env: Env, module: Module) -> Value:
         try:
-            return self._expr(node, env, module)
+            return self.narrowed(self._expr(node, env, module))
         except z3.Z3Exception as error:
             raise reject(node, module, "types do not match") from error
 
+    def used(self, node: ast.expr, env: Env, module: Module) -> Term | Record:
+        """Return a value that Python uses at this place. So it cannot be None."""
+        name = f"`{ast.unparse(node).splitlines()[0]}`"
+        return self.existing(name, location(node, module), self.expr(node, env, module))
+
     def number(self, node: ast.expr, env: Env, module: Module) -> Term:
-        value = self.expr(node, env, module)
+        value = self.used(node, env, module)
         if isinstance(value, Record) or not z3.is_int(value):
             raise reject(node, module, "expected an int")
         return value
 
     def truth(self, node: ast.expr, env: Env, module: Module) -> Term:
         value = self.expr(node, env, module)
+        if isinstance(value, Maybe):  # None is false, but `a and b` returns it, and not a bool
+            raise reject(node, module, "this value can be None, so compare it with None first")
         if isinstance(value, Record) or not z3.is_bool(value):
             raise reject(node, module, "expected a bool")
         return value
 
     def _expr(self, node: ast.expr, env: Env, module: Module) -> Value:
         match node:
-            case ast.Constant(value=int() | str() as constant):
+            case ast.Constant(value=int() | str() | None as constant):
                 return constant_term(constant)
             case ast.Name(id=name) if name in env:
                 return env[name]
             case ast.Name() | ast.Attribute() if is_global(node, module):
                 return constant_term(read_constant(node, module))
             case ast.Attribute(value=owner, attr=name):
-                record = self.expr(owner, env, module)
+                record = self.used(owner, env, module)
                 if isinstance(record, Record) and name in record.fields:
                     return record.fields[name]
             case ast.UnaryOp(op=ast.Not(), operand=operand):
@@ -378,6 +514,8 @@ class Translator:
                 return self._bool_op(op, values, env, module)
             case ast.IfExp(test=test, body=body, orelse=orelse):
                 condition = self.truth(test, env, module)
+                if (answer := decided(condition)) is not None:  # the other part never runs
+                    return self.expr(body if answer else orelse, env, module)
                 with self.assuming(condition):
                     a = self.expr(body, env, module)
                 with self.assuming(z3.Not(condition)):
@@ -388,7 +526,7 @@ class Translator:
                 for a, comparison, b in zip([left, *rest], ops, rest, strict=False):
                     with self.assuming(*terms):  # `a < b < c` runs `c` only if `a < b` is true
                         terms.append(self._compare(a, comparison, b, env, module))
-                return z3.And(*terms)
+                return terms[0] if len(terms) == 1 else z3.And(*terms)
             case ast.BinOp():
                 return self._arithmetic(node, env, module)
             case ast.Call(func=ast.Name(id=name)) if name not in env:
@@ -399,6 +537,8 @@ class Translator:
         is_and = isinstance(op, ast.And)
         terms: list[Term] = []
         for value in values:  # later operands run only if the earlier ones did not decide
+            if terms and decided(terms[-1]) is (not is_and):
+                break
             with self.assuming(*[t if is_and else z3.Not(t) for t in terms]):
                 terms.append(self.truth(value, env, module))
         return z3.And(*terms) if is_and else z3.Or(*terms)
@@ -406,11 +546,18 @@ class Translator:
     def _compare(self, a: ast.expr, op: ast.cmpop, b: ast.expr, env: Env, module: Module) -> Term:
         if type(op) in COMPARE:
             return COMPARE[type(op)](self.number(a, env, module), self.number(b, env, module))
-        x, y = self.expr(a, env, module), self.expr(b, env, module)
-        if isinstance(x, Record) or isinstance(y, Record) or x.sort() != y.sort():
+        x = self.expr(a, env, module)
+        if isinstance(op, ast.Is | ast.IsNot) and is_none(b):
+            found = as_maybe(x).is_none
+            return found if isinstance(op, ast.Is) else z3.Not(found)
+        y = self.expr(b, env, module)
+        found = equal(x, y)
+        if found is None:
             raise reject(a, module, "these values cannot be compared")
-        if isinstance(op, ast.Eq | ast.NotEq):
-            return x == y if isinstance(op, ast.Eq) else x != y
+        if isinstance(op, ast.Eq):
+            return found
+        if isinstance(op, ast.NotEq):
+            return x != y if is_plain(x) and is_plain(y) else z3.Not(found)
         raise reject(a, module, "this comparison is not supported")
 
     def _arithmetic(self, node: ast.BinOp, env: Env, module: Module) -> Term:
@@ -448,9 +595,11 @@ class Translator:
             raise reject(node, module, str(error)) from error
         where = location(node, module)
         if is_record(target):
-            record = Record(target, dict(bound))
-            self.require_type(f"{name} is valid", where, target, record)
-            return record
+            fields = {
+                key: self.fitted(f"{name}.{key}", where, tp, bound[key])
+                for key, tp in field_types(target).items()
+            }
+            return self.require_type(f"{name} is valid", where, target, Record(target, fields))
         return self.checked_call(target, dict(bound), where, name)
 
     # Statements
@@ -485,6 +634,8 @@ class Translator:
     def _branch(
         self, choice: Term, branch: list[ast.stmt], rest: list[ast.stmt], env: Env, module: Module
     ) -> Iterator[Outcome]:
+        if decided(choice) is False:
+            return  # no input leads here. For example, a name is always None on this path
         with self.assuming(choice):
             for end in self.block(branch, env, module):
                 conditions = (choice, *end.conditions)
@@ -505,9 +656,13 @@ class Translator:
     def checked_call(self, function: Any, env: Env, where: str, name: str) -> Value:
         """Require the declared type of each argument, and run the function."""
         types = function_types(function)
-        for parameter, value in env.items():
-            self.require_type(f"{name}({parameter}) type", where, types[parameter], value)
-        return self.call(function, env)
+        arguments = {
+            parameter: self.require_type(
+                f"{name}({parameter}) type", where, types[parameter], value
+            )
+            for parameter, value in env.items()
+        }
+        return self.call(function, arguments)
 
     def call(self, function: Any, env: Env) -> Value:
         """Run a function without loops, and require its declared return type.
@@ -523,8 +678,7 @@ class Translator:
         finally:
             self.active.pop()
         returns, where = function_types(function)["return"], location(node, module)
-        self.require_type(f"{function.__name__} return type", where, returns, result)
-        return result
+        return self.require_type(f"{function.__name__} return type", where, returns, result)
 
     def split_loop(self, function: Any, env: Env) -> Loop | None:
         """Split a function at its only top-level loop. Return None if it has no loop."""
@@ -573,7 +727,7 @@ class Translator:
             # Names first assigned inside the loop stay unknown: the tuple can be empty.
             result = self.returned(function, after, {**setup, **state})
             where = location(node, module)
-            self.require_type(f"{function.__name__} return type", where, types["return"], result)
-            return result
+            name = f"{function.__name__} return type"
+            return self.require_type(name, where, types["return"], result)
 
         return Loop(iterable, element, {n: setup[n] for n in carried}, step, finish)

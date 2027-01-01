@@ -13,6 +13,7 @@ import copy
 import dis
 import inspect
 import sys
+import typing
 import warnings
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -40,7 +41,7 @@ SPECIAL = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERAT
 # The names from libraries that have a meaning in the subset. py-fv does not read these files.
 KNOWN: dict[str, dict[str, object]] = {
     "builtins": {"int": int, "bool": bool, "tuple": tuple, "min": min, "max": max},
-    "typing": {"Annotated": Annotated, "Literal": Literal},
+    "typing": {"Annotated": Annotated, "Literal": Literal, "Optional": typing.Optional},
     "annotated_types": {"Ge": Ge, "Gt": Gt, "Le": Le, "Lt": Lt},
     "dataclasses": {"dataclass": dataclass},
 }

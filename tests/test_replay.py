@@ -271,7 +271,7 @@ def run_code(
         ("    return x + 1\n", "different", "returns 2"),
         ("    return x == 1\n", "different", "returns True"),
         ("    return x / 1\n", "different", "returns a value of the type float"),
-        ("    pass\n", "different", "returns a value of the type NoneType"),
+        ("    pass\n", "different", "returns None"),
         ("    raise KeyError(x)\n", "different", "raises KeyError"),
         ("    raise SystemExit(0)\n", "different", "raises SystemExit"),
         ("    return f(x)\n", "different", "raises RecursionError"),
@@ -325,7 +325,7 @@ def test_the_output_of_a_function(tmp_path: Path, capsys: pytest.CaptureFixture[
     ("body", "expected", "reason"),
     [
         ("    assert x > 1\n    return x\n", "model error", "the model raises AssertionError"),
-        ("    return None\n", "model error", "the type NoneType"),
+        ("    return 1.5\n", "model error", "the type float"),
         ("    return hash('a')\n", "unstable", "the model returns"),
         ("    __import__('os')._exit(3)\n", "failed", "the model: its process stops"),
     ],
@@ -677,7 +677,7 @@ def test_a_loop_has_no_input(tmp_path: Path) -> None:
 
 
 TWO = {"returned": {"type": "int", "value": "2"}}
-NONE = {"returned": {"type": "other", "class": "builtins.NoneType"}}
+OTHER = {"returned": {"type": "other", "class": "builtins.float"}}
 ERROR = {"raised": "builtins.KeyError"}
 
 
@@ -689,14 +689,14 @@ ERROR = {"raised": "builtins.KeyError"}
         (ONE, TWO, {"program": None}, "different", False),
         (ONE, TWO, {"goal": None, "expected": ONE}, "different", False),
         (ONE, ERROR, {}, "different", True),
-        (ONE, NONE, {}, "different", True),
+        (ONE, OTHER, {}, "different", True),
         (ONE, ONE, {"program": "f" * 64}, "equal", False),
         (ONE, ONE, {}, "contradiction", False),
         (ONE, ONE, {"goal": None, "expected": ONE}, "contradiction", False),
         (ONE, ONE, {"goal": None, "expected": TWO, "program": None}, "unstable", False),
         (ERROR, ERROR, {}, "model error", False),
-        (NONE, NONE, {}, "model error", False),
-        (NONE, ONE, {}, "model error", False),
+        (OTHER, OTHER, {}, "model error", False),
+        (OTHER, ONE, {}, "model error", False),
     ],
 )
 def test_the_decision_about_one_input(
@@ -826,7 +826,7 @@ def saved_input(**changes: Any) -> Json:
         {"arguments": [{**NUMBER, "value": "__import__('os').abort()"}]},
         {"arguments": ...},
         {"expected": ERROR},
-        {"expected": NONE},
+        {"expected": OTHER},
         {"expected": {"returned": {"type": "int", "value": 1}}},
         {"expected": ONE | ERROR},
         {"origin": {}},
@@ -1137,7 +1137,7 @@ def test_values_with_exact_types(make_module: Callable[[str], Any]) -> None:
             i != j for j in range(len(outcomes))
         ]
     is_known = [is_comparable(outcome) for outcome in outcomes]
-    assert is_known == [True] * 4 + [False] * 4 + [True, False, True, False, True]
+    assert is_known == [True] * 5 + [False] * 3 + [True, False, True, True, True]
     assert shown(outcomes[-1]) == "returns Paid(bill=Bill(price=1, tax=2), by='x')"
     paid = [returned(found.Paid(each, "x"), every) for each in (bill, found.Bill(1, 3))]
     paths: list[tuple[str, ...]] = [(), ("bill",), ("bill", "tax"), ("bill", "price"), ("by",)]

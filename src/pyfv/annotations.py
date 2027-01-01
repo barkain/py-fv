@@ -1,15 +1,15 @@
 """Read types as text.
 
 py-fv never evaluates an annotation, because an annotation can run any code. It reads a small
-language: `int`, `bool`, `Literal`, `Annotated` with limits, `tuple[X, ...]`, frozen dataclasses,
-and names for these. Then it compares the result with the type that Python stores.
+language: `int`, `bool`, `Literal`, `Annotated` with limits, `tuple[X, ...]`, `X | None`, frozen
+dataclasses, and names for these. Then it compares the result with the type that Python stores.
 """
 
 import ast
 import gc
 import inspect
 import typing
-from types import FunctionType, GenericAlias
+from types import FunctionType, GenericAlias, NoneType, UnionType
 from typing import Annotated, Any, ForwardRef, Literal, TypeAliasType
 
 from annotated_types import Ge, Gt, Le, Lt
@@ -56,6 +56,11 @@ def read_type(node: ast.expr, module: Module) -> Any:
                 return found
             if isinstance(found, Definition):
                 return defined_type(found)
+        case ast.BinOp(left=left, op=ast.BitOr(), right=right):
+            parts = [part for part in (left, right) if not is_none(part)]
+            if len(parts) == 1:
+                return optional(read_type(parts[0], module))
+            raise reject(node, module, "the only supported union is `X | None`")
         case ast.Subscript(value=value, slice=part):
             parts = part.elts if isinstance(part, ast.Tuple) else [part]
             found = find(value, module)
@@ -65,10 +70,16 @@ def read_type(node: ast.expr, module: Module) -> Any:
             is_text = len(texts) == len(parts) and all(type(text) is str for text in texts)
             if found is Literal and is_text and texts:  # `Literal[()]` has no value at all
                 return Literal[*texts]
+            if found is typing.Optional and len(parts) == 1:
+                return optional(read_type(parts[0], module))
             if found is Annotated and len(parts) > 1:
                 limits = [read_limit(p, module) for p in parts[1:]]
                 return Annotated[read_type(parts[0], module), *limits]
     raise reject(node, module, "this type is not supported")
+
+
+def is_none(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
 
 
 def parse(text: str) -> ast.expr:
@@ -195,6 +206,11 @@ def as_text(live: Any, module: Module) -> Any:
             return GenericAlias(tuple, (as_text(item, module), ...))
     if kind is type(Literal[""]) and all(type(t) is str for t in plain(live.__args__, tuple)):
         return live
+    if kind is UnionType or kind is type(optional(int)):  # Python 3.14 has only one of them
+        parts = plain(live.__args__, tuple)
+        others = [part for part in parts if part is not NoneType]
+        if (len(parts), len(others)) == (2, 1):
+            return optional(as_text(others[0], module))
     if kind is type(Annotated[int, 0]):
         limits = [limit_as_text(limit, module) for limit in plain(live.__metadata__, tuple)]
         return Annotated[as_text(live.__origin__, module), *limits]
@@ -285,6 +301,18 @@ def signature(target: Any) -> inspect.Signature:
 def item_type(tp: Any) -> Any | None:
     """Return X for `tuple[X, ...]`, else None."""
     return typing.get_args(tp)[0] if typing.get_origin(tp) is tuple else None
+
+
+def optional(tp: Any) -> Any:
+    """Return the type `X | None`. For some types, `|` gives an object of another class."""
+    return typing.Optional[tp]  # noqa: UP045
+
+
+def other_than_none(tp: Any) -> Any | None:
+    """Return X for `X | None`, else None."""
+    if typing.get_origin(tp) is not typing.Union:
+        return None
+    return next(part for part in typing.get_args(tp) if part is not NoneType)
 
 
 def is_record(tp: Any) -> bool:

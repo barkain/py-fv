@@ -11,7 +11,7 @@ from typing import Any
 
 from pyfv.source import Definition, Module, find, reject
 
-type Constant = int | str  # a bool is an int too
+type Constant = int | str | None  # a bool is an int too
 
 MOST_BITS = 10_000  # Python does not show a number with more than 4300 digits
 
@@ -33,7 +33,7 @@ def read_constant(node: ast.expr, module: Module) -> Constant:
 
 def calculated(node: ast.expr, module: Module) -> Constant:
     match node:
-        case ast.Constant(value=int() | str() as value):
+        case ast.Constant(value=int() | str() | None as value):
             return value
         case ast.UnaryOp(op=ast.USub(), operand=operand):
             return -read_number(operand, module)
@@ -49,7 +49,7 @@ def calculated(node: ast.expr, module: Module) -> Constant:
                 if type(found.value) is type(constant) and found.value == constant:
                     return constant
                 raise reject(node, module, "Python uses another value than the source file")
-    raise reject(node, module, "a constant must be an int, a bool or a text, without a call")
+    raise reject(node, module, "a constant must be an int, a bool, a text or None, without a call")
 
 
 def read_number(node: ast.expr, module: Module) -> int:

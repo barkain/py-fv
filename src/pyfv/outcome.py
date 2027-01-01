@@ -30,6 +30,8 @@ def check_outcome(data: Any) -> Data:
 def check_value(data: Any, depth: int = 0) -> None:
     kind = data.get("type") if type(data) is dict else None
     match kind:
+        case "None":
+            is_correct, keys = data.get("value", ...) is None, {"type", "value"}
         case "bool" | "str" | "int":
             value = data.get("value")
             is_correct = type(value) is (bool if kind == "bool" else str)

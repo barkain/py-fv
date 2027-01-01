@@ -65,6 +65,8 @@ def value_as_data(value: object, is_known: "Callable[[type], bool]", depth: int 
         return {"type": kind.__name__, "value": value}
     if kind is int:
         return {"type": "int", "value": str(value)}
+    if value is None:
+        return {"type": "None", "value": None}
     fields = vars(kind).get("__dataclass_fields__")
     if type(fields) is not dict or depth == DEEPEST or not is_known(kind):
         return {"type": OTHER, "class": name_of(kind)}

@@ -9,23 +9,25 @@ from z3 and checks them.
 
 import operator
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from types import NoneType
 from typing import Any
 
 import z3
 
 from pyfv.plain import is_text
 
-type Exact = int | bool | str
+type Exact = int | bool | str | None
 
 # Python can always read a number of this length. `sys.set_int_max_str_digits` allows no less.
 MOST_DIGITS = 640
 TOO_BIG: int = 10**MOST_DIGITS
 # Exactly one text for each number.
 NUMBER = re.compile(rf"0|-?[1-9][0-9]{{0,{MOST_DIGITS - 1}}}")
-TYPES: dict[str, type] = {"int": int, "bool": bool, "str": str}
+TYPES: dict[str, type] = {"int": int, "bool": bool, "str": str, "None": NoneType}
+NO_VALUE = object()  # z3 or a file gave nothing that is an exact value
 LIMITS: dict[str, Callable[[int, int], bool]] = {
     "ge": operator.ge,
     "gt": operator.gt,
@@ -50,6 +52,8 @@ class Parameter:
     type: str | None
     limits: tuple[tuple[str, int], ...] = ()  # for example `("ge", 0)`
     choices: tuple[str, ...] = ()  # the texts of a `Literal`
+    # For `X | None`: the name of the condition that it is None. All other fields are about X.
+    none_symbol: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,8 +142,9 @@ def holds(
     middle of a loop has other values too. This is a calculation and not a search.
     """
     values = [
-        (constant(parameter, claims.ctx), literal(argument.value, claims.ctx))
+        pair
         for parameter, argument in zip(parameters, arguments, strict=True)
+        for pair in replacements(parameter, argument.value, claims.ctx)
     ]
     is_certain = True
     for claim in reversed(claims):  # the last claim is the opposite of the goal
@@ -148,6 +153,14 @@ def holds(
             return True
         is_certain = is_certain and z3.is_true(found)
     return False if is_certain else None
+
+
+def replacements(parameter: Parameter, value: Exact, state: Any) -> Iterator[tuple[Any, Any]]:
+    """Return each constant of the problem that belongs to a parameter, with its exact value."""
+    if parameter.none_symbol is not None:
+        yield z3.Bool(parameter.none_symbol, state), z3.BoolVal(value is None, state)
+    if value is not None:  # else the other constant has no meaning
+        yield constant(parameter, state), literal(value, state)
 
 
 def constant(parameter: Parameter, state: Any) -> Any:
@@ -160,11 +173,16 @@ def literal(value: Exact, state: Any) -> Any:
 
 
 def value_in(found: Any, parameter: Parameter) -> Any:
-    """Return the value of a parameter in a z3 model, or None. This can add to the model."""
+    """Return the value of a parameter in a z3 model, or NO_VALUE. This can add to the model."""
+    if parameter.none_symbol is not None:
+        is_none = found.eval(z3.Bool(parameter.none_symbol, found.ctx), model_completion=True)
+        if z3.is_true(is_none):
+            return None
     value = found.eval(constant(parameter, found.ctx), model_completion=True)
     if z3.is_int_value(value):
-        return number_from(value.as_string())
-    return z3.is_true(value) if z3.is_true(value) or z3.is_false(value) else None
+        number = number_from(value.as_string())
+        return NO_VALUE if number is None else number
+    return z3.is_true(value) if z3.is_true(value) or z3.is_false(value) else NO_VALUE
 
 
 # --- Checks for both directions --------------------------------------------------------------
@@ -175,8 +193,10 @@ def problem_with(value: Any, parameter: Parameter) -> str | None:
     name = parameter.name
     if parameter.type is None:
         return f"{name} has a type without exact values"
-    if value is None:
+    if value is NO_VALUE:
         return f"{name} has no exact value"
+    if value is None and parameter.none_symbol is not None:
+        return None
     kind = type(value)  # `True` is also an `int` for `isinstance`
     if kind is not TYPES[parameter.type]:
         return f"{name} has another type than {parameter.type}"
@@ -213,7 +233,7 @@ def arguments_as_data(arguments: Iterable[Argument]) -> list[dict[str, Any]]:
         {
             "name": argument.name,
             "kind": argument.kind,
-            "type": type(argument.value).__name__,
+            "type": "None" if argument.value is None else type(argument.value).__name__,
             "value": str(argument.value) if type(argument.value) is int else argument.value,
         }
         for argument in arguments
@@ -245,10 +265,9 @@ def argument_in(data: Any) -> Argument:
         raise WitnessError("the name, the kind and the type of an argument must be texts")
     name, kind = data["name"], data["type"]
     if kind not in TYPES:
-        raise WitnessError(f"{name} has another type than int, bool and str")
-    value: Exact | None = number_from(data["value"]) if kind == "int" else data["value"]
-    is_exact = is_text(value) if type(value) is str else value is not None
-    if value is None or type(value) is not TYPES[kind] or not is_exact:
+        raise WitnessError(f"{name} has another type than int, bool, str and None")
+    value: Exact = number_from(data["value"]) if kind == "int" else data["value"]
+    if type(value) is not TYPES[kind] or (type(value) is str and not is_text(value)):
         raise WitnessError(f"{name} has no exact value")
     return Argument(name, data["kind"], value)
 

@@ -42,6 +42,8 @@ For example, a test does not find an error that exists only for `x == 7777`, if 
 | `int`, also with limits | `-1`, `0`, `1`, each limit, and the number next to it | In a domain with an end, half of the numbers can be anywhere. The other ones are near an edge. The distance has 0 to 64 bits, and each number of bits is equally frequent. |
 | `str` | The empty text, `a`, one space, `a` between spaces of several kinds, a zero character, an emoji, and a text with 20 characters | 0 to 20 characters. One third are ASCII, one third are spaces, and one third can be any Unicode character. |
 
+For `X | None`, `None` is the first edge. One of eight random values is `None`, and the other ones are values of X.
+
 - **Spaces** are all characters that `str.strip` removes, and also U+200B and U+FEFF.
 - **Never generated:** a random text with more than 20 characters, and surrogates (U+D800 to U+DFFF), because they are only parts of a character.
 - **Edges come first.** Each edge runs, and the other parameters then have their simplest value. These inputs count for the target.
@@ -114,7 +116,7 @@ Some parts of the modules above also use something else. `chdir` needs a folder.
 
 ## Limits
 
-- **Types.** The parameters and the result can be only `int`, `bool`, `str` and `Literal`. A dataclass, a list, `None` or `float` gives `ERROR`.
+- **Types.** The parameters and the result can be only `int`, `bool`, `str`, `Literal`, and each of these as `X | None`. A dataclass, a list or `float` gives `ERROR`.
 - **Rules.** A case with `rules` cannot require tests, because a test does not check them yet.
 - **The function itself.** The code and the model must be plain functions at the top level of a module. They cannot have decorators, default values, `*args`, `**kwargs` or type parameters, and they cannot be generators. They cannot call a local name, for example a nested function or a function from an `import` in their body. Each line must be able to run, so there can be no line after a `return`. Functions that they call do not have these limits.
 - **Independent functions.** If a function of your project runs for the model and also for the code, the result is `ERROR`. This includes a generator or a thread that started during the import. Nothing would compare this function. It is the same for other code that runs for both sides, such as a script or an expression with `eval`. This rule is for all runs of a case together. It includes the methods of a shared class, such as `__post_init__`. A shared class without its own methods is permitted, if it is a dataclass, a named tuple or a class of `attrs`. The library writes the other methods of such a class. If you tell Python to omit the columns (`PYTHONNODEBUGRANGES`), two functions in one line can count as one function. py-fv does not notice what both sides share during the import, such as a constant or a `partial` of a built-in function. It also does not look at installed packages, at compiled extensions, or at other processes and interpreters that a function starts.
