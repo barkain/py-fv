@@ -16,7 +16,7 @@ from typing import Any
 
 import z3
 
-from pyfv.outcome import is_text
+from pyfv.plain import is_text
 
 type Exact = int | bool | str
 

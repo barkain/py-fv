@@ -5,24 +5,44 @@ its model and rules. This includes the shared types, because a proof assumes the
 specification is the same as in the base version, then the normal check already proves the new
 code against the base model. If it is different, a person must approve the change.
 
-py-fv does the same work for both versions, each in a process of its own (`worker`). This process
-imports neither of them.
+Each version runs in processes of its own (`worker`), and this process imports neither of them. All
+processes share the databases and the files outside of git. So py-fv reads the models of both
+versions before any production code can change what they mean.
 """
 
 import os
 import shutil
 import tempfile
-from contextlib import suppress
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 
-from pyfv.config import Case, ProgramError, System, read_cases, read_systems
-from pyfv.git import checkout, common_version, files, git, link_other_files, reason_against
+from pyfv.config import PROVE, TEST, Case, ProgramError, System, read_cases, read_systems
+from pyfv.git import (
+    GitError,
+    checkout,
+    common_version,
+    files,
+    git,
+    link_other_files,
+    reason_against,
+)
 from pyfv.proving import Report, decide
 from pyfv.snapshot import MISSING, File, Snapshot, Tree, fingerprint
 from pyfv.tla import spec_files
-from pyfv.worker import Cases, Described, Specification, Systems, run
+from pyfv.worker import (
+    Answer,
+    Described,
+    ImportFails,
+    Registered,
+    Specification,
+    read_models,
+    run,
+    with_same_entries,
+)
 
 
 class Summary(StrEnum):
@@ -107,7 +127,23 @@ class BaseError(Exception):
     """The base version cannot be read."""
 
 
-type Registered = tuple[Cases, Systems]
+class StateError(Exception):
+    """The base version changed something, or nobody knows it. So no later result is certain."""
+
+
+PROBLEMS = (BaseError, GitError, RuntimeError, OSError)  # the other results stay certain
+
+
+@dataclass(frozen=True, slots=True)
+class Base:
+    """The base version. The worker described it before all production code."""
+
+    commit: str
+    tree: Tree
+    registered: Registered
+    described: Described | str  # a text says why py-fv cannot compare this version
+    others: list[Comparison]  # the other projects in the repository
+    changes: list[str] = field(default_factory=list)  # by the proofs with an old model
 
 
 def in_repository(tree: Tree) -> Tree:
@@ -116,11 +152,42 @@ def in_repository(tree: Tree) -> Tree:
     return replace(tree, root=root, tracked=files(root, "ls-files"))
 
 
-def compare_with_base(tree: Tree, ref: str, after: Described) -> tuple[str, list[Comparison]]:
-    """Return the base commit, and one comparison for each case in either version.
+def translate_and_compare(
+    tree: Tree, ref: str, new: Registered, translate: Callable[..., Answer]
+) -> tuple[Answer, tuple[str, list[Comparison]] | str]:
+    """Translate the new version, and compare it with the base version.
 
-    `after` describes the checked version. The worker did this after the proofs.
+    Return the base commit with all comparisons, or the reason why there are none. `new` is the
+    registration that planned the run, because an import can change the file. `translate` is `run`
+    with its arguments. It reads the new models first, and then the old ones.
     """
+    answer: Answer | None = None
+    base: Base | str = ""  # a text says why there is none
+    try:
+        with ExitStack() as stack:
+
+            def read_base() -> None:
+                nonlocal base
+                try:
+                    base = stack.enter_context(base_version(tree, ref, new))
+                except PROBLEMS as error:
+                    base = str(error)
+
+            answer = translate(before_code=read_base)
+            if isinstance(base, str):
+                return answer, base
+            if isinstance(answer.described, str):
+                return answer, answer.described
+            return answer, (base.commit, compare_with_base(base, tree, new, answer.described))
+    except PROBLEMS as error:
+        if answer is None:
+            raise
+        return answer, str(error)
+
+
+@contextmanager
+def base_version(tree: Tree, ref: str, new: Registered) -> Iterator[Base]:
+    """Make a checkout of the base version, and read its models."""
     if reason := reason_against(tree.root):
         raise BaseError(reason)
     commit = common_version(tree.project, ref)
@@ -128,35 +195,58 @@ def compare_with_base(tree: Tree, ref: str, after: Described) -> tuple[str, list
         link_other_files(tree.root, directory)
         tracked = files(tree.root, "ls-tree", "-r", "--name-only", commit)
         base = tree.moved_to(directory, tracked)
-        new = old = registered(tree)
+        try:
+            check_registration(tree)
+        except ProgramError as error:
+            raise BaseError(str(error)) from error
+        old = new
         before: Described | str = {}
+        if missing:
+            before = f"these submodules are not available: {', '.join(missing)}"
         try:
             old = registered(base)
-            if missing:
-                before = f"these submodules are not available: {', '.join(missing)}"
-            elif any(old):
-                before = run(base, {}, {}, compare=True).described
         except ProgramError as error:  # a pull request must be able to correct this
             before = str(error)
-        comparisons = [
-            compare_case(name, old[0].get(name), case, before, after[f"case {name}"], base, tree)
-            for name, case in new[0].items()
-        ]
-        comparisons += [
-            Comparison(name, Summary.CASE_REMOVED) for name in old[0] if name not in new[0]
-        ]
-        comparisons += [
-            compare_system(name, old[1].get(name), new[1].get(name), before, after, base, tree)
-            for name in old[1] | new[1]
-        ]
         is_new = bool(new[0].keys() - old[0] or new[1].keys() - old[1])
-        comparisons += other_projects(base, tree, is_new=is_new)
-    return commit, comparisons
+        others = other_projects(base, tree, is_new=is_new)
+        if any(old) and not before:
+            try:
+                # The checked version uses the same files outside of git.
+                before = with_same_entries(tree, partial(read_models, base, *old))
+            except ImportFails as error:
+                before = str(error)
+            except ProgramError as error:
+                raise StateError(str(error)) from error
+        yield Base(commit, base, old, before, others)
+
+
+def compare_with_base(
+    base: Base, tree: Tree, new: Registered, after: Described
+) -> list[Comparison]:
+    """Return one comparison for each case and each system in either version.
+
+    `after` describes the new version.
+    """
+    old = base.registered
+    comparisons = [
+        compare_case(name, old[0].get(name), case, after[f"case {name}"], base, tree)
+        for name, case in new[0].items()
+    ]
+    comparisons += [Comparison(name, Summary.CASE_REMOVED) for name in old[0] if name not in new[0]]
+    comparisons += [
+        compare_system(name, old[1].get(name), new[1].get(name), after, base, tree)
+        for name in old[1] | new[1]
+    ]
+    return comparisons + base.others
+
+
+def check_registration(tree: Tree) -> None:
+    if not (tree.project / "pyproject.toml").resolve().is_relative_to(tree.root):
+        raise ProgramError("pyproject.toml is not in this git repository")
 
 
 def registered(tree: Tree) -> Registered:
-    if not (tree.project / "pyproject.toml").resolve().is_relative_to(tree.root):
-        raise ProgramError("pyproject.toml is not in this git repository")
+    check_registration(tree)
     return read_cases(tree.project), read_systems(tree.project)
 
 
@@ -167,11 +257,12 @@ def other_projects(base: Tree, tree: Tree, *, is_new: bool) -> list[Comparison]:
     perhaps nobody checks its old project any more.
     """
     found = []
+    own = Path(os.path.relpath(base.project.resolve(), base.root))
     # The submodules are a part of this checkout too.
     for file in sorted(base.root.rglob("pyproject.toml")):
         folder = file.parent.relative_to(base.root)
         before, after = (content(each.root / folder / file.name) for each in (base, tree))
-        if folder == place(base, ".") or b"pyfv" not in before:
+        if folder == own or b"pyfv" not in before:
             continue
         # A link in the place of the old project leads to another project.
         is_same_place = real_place(base, folder) == real_place(tree, folder)
@@ -211,9 +302,8 @@ def compare_system(
     name: str,
     old: System | None,
     new: System | None,
-    before: Described | str,
     after: Described,
-    base: Tree,
+    base: Base,
     tree: Tree,
 ) -> Comparison:
     if new is None:
@@ -224,11 +314,11 @@ def compare_system(
     current = readable(after[f"system {name}"])
     if current.installed:
         return installed(name, Summary.SPECIFICATION_NOT_COMPARED, current)
-    if isinstance(before, str):
-        return not_compared(name, Summary.SPECIFICATION_NOT_COMPARED, before)
-    earlier = before[f"system {name}"]
+    if isinstance(base.described, str):
+        return not_compared(name, Summary.SPECIFICATION_NOT_COMPARED, base.described)
+    earlier = base.described[f"system {name}"]
     changes = [] if old == new else ["registration"]
-    files_before = earlier.files | tla_files(base, old)
+    files_before = earlier.files | tla_files(base.tree, old)
     files_after = current.files | tla_files(tree, new)
     changes += sorted(changed_files(files_before, files_after).values())
     changes += [earlier.problem] if earlier.problem else []
@@ -271,13 +361,25 @@ def not_compared(name: str, summary: Summary, reason: str) -> Comparison:
 
 
 def compare_case(
-    name: str,
-    old: Case | None,
-    new: Case,
-    before: Described | str,
-    after: Specification,
-    base: Tree,
-    tree: Tree,
+    name: str, old: Case | None, new: Case, after: Specification, base: Base, tree: Tree
+) -> Comparison:
+    """Compare the model, and also what the case requires. A person must always see both."""
+    before = base.described
+    found = compare_model(name, old, new, after, base, tree)
+    changes = changed_requirement(old, new) if old else []
+    summary = found.summary
+    outside = after.outside
+    if summary is Summary.MODEL_UNCHANGED and not outside and not isinstance(before, str):
+        outside = before[f"case {name}"].outside  # for example, a file that does not exist now
+    if outside and summary is not Summary.MODEL_DEPENDS_ON_THE_CODE:
+        summary = Summary.MODEL_NOT_COMPARED
+    elif changes and summary is Summary.MODEL_UNCHANGED:
+        summary = Summary.MODEL_CHANGED
+    return replace(found, summary=summary, details=(*found.details, *outside, *changes))
+
+
+def compare_model(
+    name: str, old: Case | None, new: Case, after: Specification, base: Base, tree: Tree
 ) -> Comparison:
     # Compare the paths too, because one file can have two module names.
     if after.code in {file.path for file in after.files.values()}:
@@ -288,12 +390,19 @@ def compare_case(
         return installed(name, Summary.MODEL_NOT_COMPARED, after)
     if old is None:
         return Comparison(name, Summary.NEW_CASE, ("review the model and its types",))
-    if isinstance(before, str):
-        return not_compared(name, Summary.MODEL_NOT_COMPARED, before)
+    if isinstance(base.described, str):
+        return not_compared(name, Summary.MODEL_NOT_COMPARED, base.described)
 
-    earlier = before[f"case {name}"]
-    changes = [f"registration: {k}" for k in ("code", "model", "rules") if old[k] != new[k]]
-    changes += sorted(changed_files(earlier.files, after.files).values())
+    earlier, parts = base.described[f"case {name}"], old.by_part()
+    changes = [f"registration: {k}" for k, own in new.by_part().items() if parts[k] != own]
+    files_before, files_after = earlier.files, after.files
+    is_same_way = (PROVE in old.require) == (PROVE in new.require)
+    if not is_same_way:  # a proof and a test do not use the same list of files
+        common = files_before.keys() & files_after.keys()
+        files_before, files_after = (
+            {module: files[module] for module in common} for files in (files_before, files_after)
+        )
+    changes += sorted(changed_files(files_before, files_after).values())
     if not changes and not earlier.problem:
         return Comparison(name, Summary.MODEL_UNCHANGED)
     old_model = None
@@ -301,9 +410,30 @@ def compare_case(
         changes.append(f"The old model is not complete: {earlier.problem}")
     elif any(file.digest == MISSING for file in earlier.files.values()):
         changes.append("The old model needs files that are not in the base version.")
-    elif old.code == new.code:
-        old_model = check_old_model(name, earlier.files, after, base, tree)
+    elif old.code == new.code and PROVE in new.require and is_same_way:
+        old_model = check_old_model(name, old, earlier.files, after, base, tree)
     return Comparison(name, Summary.MODEL_CHANGED, tuple(changes), old_model)
+
+
+def changed_requirement(old: Case, new: Case) -> list[str]:
+    """Describe each change of the methods and of the plan, and what the new version loses."""
+    names = {PROVE: "a proof", TEST: "generated tests"}
+    changes = []
+    if old.require != new.require:
+        before, after = (", ".join(case.require) for case in (old, new))
+        changes.append(f"registration: require = {after} (before: {before})")
+        lost = [names[method] for method in old.require if method not in new.require]
+        changes += [f"This version does not require {what} any more" for what in lost]
+    if old.testing and new.testing:
+        plan, present = asdict(old.testing), asdict(new.testing)
+        changes += [
+            f"registration: testing.{name} = {value} (before: {plan[name]})"
+            for name, value in present.items()
+            if value != plan[name]
+        ]
+        if present["samples"] < plan["samples"]:
+            changes.append("This version requires fewer inputs")
+    return changes
 
 
 def changed_files(before: Snapshot, after: Snapshot) -> dict[str, str]:
@@ -319,32 +449,32 @@ def changed_files(before: Snapshot, after: Snapshot) -> dict[str, str]:
 
 
 def check_old_model(
-    name: str, before: Snapshot, after: Specification, base: Tree, new: Tree
+    name: str, old: Case, before: Snapshot, after: Specification, base: Base, new: Tree
 ) -> OldModel:
     """Tell the reviewer if the new code still agrees with the old specification.
 
     This uses a copy of the new version, in which all files of the specification are the old ones.
     """
+    unknown = "py-fv does not know whether the new code agrees with the old specification"
+    if base.changes:
+        return OldModel(f"{unknown}, because an earlier check changed something")
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
-        copy = new.moved_to(Path(directory).resolve(), new.tracked | base.tracked)
-        for file in files(new.root, "ls-files", "--cached", "--others", "--exclude-standard"):
-            source = new.root / file
-            is_real = source.parent == source.parent.resolve()  # else git lists an old file
-            if is_real and (source.is_symlink() or source.is_file()):
-                put(copy, Path(file), source)
-        link_other_files(new.root, copy.root)
-        for module, own in after.files.items():
-            is_moved = module in before and before[module].path != own.path
-            if is_moved and not own.is_installed:  # it can hide the old file
-                put(copy, place(new, own.path), None)
-        old_files = [file.path for file in before.values() if not file.is_installed]
-        for path in ("pyproject.toml", *old_files):
-            put(copy, place(base, path), base.root / place(base, path))
+        root = Path(directory).resolve()
         try:
-            answer = run(copy, {name: read_cases(copy.project)[name]}, {}, compare=True)
+            fill(root, before, after, base.tree, new)
+        except BaseError:  # for example, an old file is a folder now
+            return OldModel("The old specification does not fit into the folders of the new code.")
+        copy = new.moved_to(root, new.tracked | base.tree.tracked)
+        try:
+            if registered(copy)[0].get(name) != old:
+                return OldModel("The new code does not run with the old registration.")
+            answer = with_same_entries(new, partial(run, copy, {name: old}, {}, compare=True))
         except ProgramError as error:
+            if not isinstance(error, ImportFails):
+                base.changes.append(str(error))
             return OldModel(f"The new code does not run with the old specification: {error}")
-    # The program can choose its files, so look at the ones that it really uses.
+    # The program can choose its files, so look at the ones that it really uses. Production code
+    # ran before this, and it can change the choice of the old model, for example in a database.
     used = answer.described
     if isinstance(used, str):
         return OldModel(f"The new code does not run with the old specification: {used}")
@@ -357,6 +487,28 @@ def check_old_model(
         reason = f"The old specification contains {after.code}, the file of the code"
         return OldModel(f"{reason}. So it cannot check the new code.")
     return old_model_of(decide(answer.cases[name]), tuple(sorted(replaced)))
+
+
+def fill(root: Path, before: Snapshot, after: Specification, base: Tree, new: Tree) -> None:
+    """Write the new version with the old specification into an empty folder.
+
+    A link can move the project to another folder. So the old files have their place in the project
+    of the new version.
+    """
+    for file in files(new.root, "ls-files", "--cached", "--others", "--exclude-standard"):
+        source = new.root / file
+        is_real = source.parent == source.parent.resolve()  # else git lists an old file
+        if is_real and (source.is_symlink() or source.is_file()):
+            put(root, Path(file), source)
+    link_other_files(new.root, root)
+    for module, own in after.files.items():
+        is_moved = module in before and before[module].path != own.path
+        if is_moved and not own.is_installed:  # it can hide the old file
+            put(root, place(new, own.path), None)
+    old_files = [file.path for file in before.values() if not file.is_installed]
+    for path in ("pyproject.toml", *old_files):
+        source = base.root / place(base, path)
+        put(root, place(new, path), source.resolve())  # a link would use a new file
 
 
 def old_model_of(report: Report, old_files: tuple[str, ...]) -> OldModel:
@@ -373,15 +525,20 @@ def old_model_of(report: Report, old_files: tuple[str, ...]) -> OldModel:
 
 def place(tree: Tree, path: str) -> Path:
     """Return the path from the root of the repository for a path from the project."""
-    return Path(os.path.normpath(tree.project.resolve() / path)).relative_to(tree.root)
+    found = Path(os.path.normpath(tree.project.resolve() / path))
+    if not found.is_relative_to(tree.root):
+        raise BaseError(f"{path} is not in this git repository")
+    return found.relative_to(tree.root)
 
 
-def put(copy: Tree, path: Path, source: Path | None) -> None:
+def put(root: Path, path: Path, source: Path | None) -> None:
     """Replace a file of a copy. Never write through a link, because it can leave the copy."""
     for parent in reversed(path.parents):
-        if (copy.root / parent).is_symlink() or (copy.root / parent).is_file():
-            (copy.root / parent).unlink()
-    target = copy.root / path
+        if (root / parent).is_symlink() or (root / parent).is_file():
+            (root / parent).unlink()
+    target = root / path
+    if target.is_dir() and not target.is_symlink():
+        raise BaseError(f"{path} is a folder")
     target.unlink(missing_ok=True)
     if source:
         target.parent.mkdir(parents=True, exist_ok=True)

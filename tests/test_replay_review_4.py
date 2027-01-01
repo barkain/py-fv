@@ -353,7 +353,7 @@ def answer(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Json]:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(worker, "decode", keep)
         worker.run(tree, read_cases(project), {"s": system}, compare=False)
-    [found] = content
+    found = content[0]  # the other processes give the same answers
     failed_report(project, *F)
     return project, found
 
@@ -362,7 +362,7 @@ def test_an_answer_becomes_exactly_its_objects(answer: tuple[Path, Json]) -> Non
     """Change each part alone. The reader rejects the answer, or it loses nothing."""
     file = {"path": "a.py", "digest": "0", "package": "", "is_installed": False}
     described: Json = {"files": {"a": file}, "problem": None, "code": None}
-    described |= {"files_of_code": {}, "installed": ["a"]}
+    described |= {"files_of_code": {}, "installed": ["a"], "outside": ["a"]}
     genuine = answer[1] | {"described": {"case f": described}}
     assert decode(encode(asdict(read_as(Answer, genuine)))) == genuine
     results = []

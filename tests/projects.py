@@ -25,6 +25,18 @@ type Edit = Callable[[Path], None]
 type Json = dict[str, Any]
 
 
+def log_line(file: Path, text: str) -> str:
+    """Return code for an import that adds a line to a file. `text` is an expression.
+
+    A change of a file stops the check. But Python does not report what a function in C does.
+    """
+    flags = "os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600"
+    return (
+        f"import ctypes, os\nlog_file = ctypes.CDLL(None).open({bytes(file)!r}, {flags})\n"
+        f"os.write(log_file, (str({text}) + '\\n').encode())\nos.close(log_file)\n"
+    )
+
+
 def closed(schema: Any) -> Any:
     """Reject each field that the schema does not describe. A reader must accept a new one."""
     if isinstance(schema, list):
@@ -68,6 +80,13 @@ def write_case(folder: Path, code: str, model: str) -> Path:
     (folder / "reference.py").write_text(model)
     return folder
 
+
+# py-fv cannot read these functions, and each call writes a file.
+WRITES = "def f(x: int) -> int:\n    open('runs', 'a').write('x')\n"
+NOT_READ = {
+    "a decorator": f"from functools import cache\n\n@cache\n{WRITES}    return x\n",
+    "a local name": f"{WRITES}    from math import floor\n    return floor(x)\n",
+}
 
 DEFECT = replace("shop/billing.py", "price - paid if", "price if")
 BILLING = ("--only", "billing")

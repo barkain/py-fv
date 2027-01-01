@@ -13,22 +13,19 @@ import hashlib
 import json
 import os
 import re
-import sys
 import sysconfig
 import tomllib
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib import metadata
-from importlib.machinery import BuiltinImporter, FrozenImporter, ModuleSpec, PathFinder
-from importlib.util import spec_from_file_location
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from pyfv import plain
 from pyfv.isolation import is_trusted
 from pyfv.source import Module, package_of
 
@@ -72,17 +69,25 @@ class Tree:
     new: "Tree | None" = None  # the checked version, if this is a copy with other files
 
     def moved_to(self, root: Path, tracked: frozenset[str]) -> "Tree":
-        """Use the same folders in another copy, also for shared code outside the project."""
-        copy = replace(self, root=root, tracked=tracked, new=self)
-        folders = [(folder, copy.twin(Path(folder))) for folder in self.search_path]
-        project, folder = path_in(self.root, self.project), path_in(self.root, self.folder)
+        """Use the same folders in another copy, also for shared code outside the project.
+
+        The copy must already contain its files, because its links can lead to other folders.
+        """
+        copy = plain.Copy(str(root), str(self.root), tracked | self.tracked)
+        folders = [(folder, copy.twin(folder)) for folder in self.search_path]
+        project, folder = (
+            plain.path_in(copy.new, str(path), copy.tracked) for path in (self.project, self.folder)
+        )
         if project is None:
             raise RuntimeError(f"{self.project} is not in this git repository")
         return replace(
-            copy,
-            project=root / project,
-            folder=root / folder if folder else self.folder,
-            search_path=tuple(str(twin or folder) for folder, twin in folders),
+            self,
+            root=root,
+            tracked=tracked,
+            new=self,
+            project=Path(copy.place(project)),
+            folder=Path(copy.place(folder)) if folder else self.folder,
+            search_path=tuple(twin or folder for folder, twin in folders),
         )
 
     def twin(self, path: Path) -> Path | None:
@@ -90,11 +95,16 @@ class Tree:
 
         Return None for a path that is in no version, for example a virtual environment.
         """
-        inside = path_in(self.new.root, path) if self.new else None
-        if self.new is None or inside is None:
+        copy = copy_of(self)
+        found = copy.twin(str(path)) if copy else None
+        return Path(found) if found else None
+
+    @property
+    def parts_of_copy(self) -> tuple[str, str, frozenset[str]] | None:
+        """Return what `plain.py` needs to find the files of this copy."""
+        if self.new is None:
             return None
-        is_part = is_in_git(inside, self.new.tracked) or is_in_git(inside, self.tracked)
-        return self.root / inside if is_part else None
+        return str(self.root), str(self.new.root), self.tracked | self.new.tracked
 
     def environment(self, variables: dict[str, str]) -> dict[str, str]:
         """Return the environment variables for this version.
@@ -117,80 +127,29 @@ class Tree:
         return PATH.sub(lambda found: str(self.twin(Path(found[0])) or found[0]), text)
 
 
-def path_in(root: Path, path: Path) -> Path | None:
-    """Return a path from the root, or None if it is outside.
-
-    Links in the repository stay in the path, because another version can have other links.
-    """
-    path = path.absolute()
-    if ".." in path.parts:
-        end = len(path.parts) - path.parts[::-1].index("..")
-        path = Path(*path.parts[:end]).resolve().joinpath(*path.parts[end:])
-    if path.resolve().is_relative_to(root):
-        for parent in reversed([path, *path.parents]):
-            if (real := parent.resolve()).is_relative_to(root):
-                return real.relative_to(root) / path.relative_to(parent)
-    return None
+@cache
+def copy_of(tree: Tree) -> plain.Copy | None:
+    return plain.Copy(*tree.parts_of_copy) if tree.parts_of_copy else None
 
 
 def is_in_git(inside: Path, tracked: frozenset[str]) -> bool:
-    """Return True for a file in git, a folder with files in git, or a path through a link."""
-    is_through_link = any(parent.as_posix() in tracked for parent in inside.parents)
-    return is_through_link or any(inside.as_posix() in s for s in (tracked, folders(tracked)))
+    return plain.is_in_git(inside.as_posix(), tracked, folders(tracked))
 
 
 @cache
 def folders(tracked: frozenset[str]) -> frozenset[str]:
-    return frozenset(parent.as_posix() for file in tracked for parent in Path(file).parents)
+    return plain.folders_of(tracked)
 
 
-@dataclass(frozen=True, slots=True)
-class CopyFinder:
-    """Let an import hook find the files of a copy.
-
-    A hook can know only the paths of the new version. For example, this is true for a package
-    that is installed as editable, and for a link in `site-packages`.
-    """
-
-    hook: Any
-    copy: Tree
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.hook, name)  # for example `find_distributions`
-
-    def find_spec(
-        self, name: str, path: Sequence[str] | None = None, target: ModuleType | None = None
-    ) -> ModuleSpec | None:
-        if self.hook is PathFinder:  # the copy can have files that the new version does not have
-            path = [self.place(folder) for folder in (sys.path if path is None else path)]
-        spec: ModuleSpec | None = self.hook.find_spec(name, path, target)
-        if spec is None:
-            return None
-        places = spec.submodule_search_locations
-        if places is not None:
-            moved = [self.place(folder) for folder in places]
-            is_in_copy = any(Path(folder).is_relative_to(self.copy.root) for folder in moved)
-            places = moved if is_in_copy else places
-        file = self.copy.twin(Path(spec.origin)) if spec.origin else None
-        if file is None:
-            spec.submodule_search_locations = places
-            return spec
-        found = spec_from_file_location(name, file, submodule_search_locations=places)
-        return found if file.exists() else None
-
-    def place(self, folder: str) -> str:
-        return str(self.copy.twin(Path(folder)) or folder)
+def path_in(tree: Tree, path: Path) -> Path | None:
+    """Return a path from the root, or None if it is outside."""
+    inside = plain.path_in(str(tree.root), str(path), tree.tracked)
+    return None if inside is None else Path(inside)
 
 
 def enter(tree: Tree) -> None:
     """Let this process import the files of a version. It must not have imported any yet."""
-    sys.path[:] = tree.search_path
-    if tree.new is None:
-        return
-    sys.meta_path[:] = [
-        hook if hook is BuiltinImporter or hook is FrozenImporter else CopyFinder(hook, tree)
-        for hook in sys.meta_path
-    ]
+    plain.enter(tree.search_path, copy_of(tree))
 
 
 # --- Files of a specification ----------------------------------------------------------------
@@ -254,7 +213,7 @@ def hidden_file(tree: Tree, module: str) -> Path | None:
     for folder in {str(tree.project): None, **dict.fromkeys(tree.search_path)}:
         for end in (".py", "/__init__.py"):
             file = Path(folder, f"{module.replace('.', '/')}{end}")
-            inside = path_in(tree.root, file) if file.is_file() else None
+            inside = path_in(tree, file) if file.is_file() else None
             if inside and is_in_git(inside, tree.tracked):
                 return file
     return None
@@ -279,7 +238,7 @@ def repository_file(tree: Tree, module: str, file: Path) -> Path | None:
     package = installed_copies(checked.root, checked.tracked).get(path)
     if path.is_relative_to(tree.root) and not package:
         inside = path.relative_to(tree.root)
-        ignored = is_installed(path, inside) and inside.as_posix() not in tree.tracked
+        ignored = is_installed(path, inside) and not is_in_git(inside, tree.tracked)
         return None if ignored else path
     if not package and (is_installed(path, path) or is_installed(file, file)):
         return None
@@ -302,11 +261,18 @@ def is_installed(path: Path, folders: Path) -> bool:
     return is_package or any(path.is_relative_to(folder) for folder in STANDARD)
 
 
-def is_library(file: str) -> bool:
-    """Return True for a file from Python, py-fv or an installed package."""
-    if file.startswith(FROZEN):
+def is_library(file: str, tree: Tree) -> bool:
+    """Return True for a file from Python, py-fv or an installed package.
+
+    A file in git or in a submodule is never a library. A link can give it the path of a package.
+    """
+    if file.startswith(FROZEN) or is_trusted(file):
         return True
-    return is_trusted(file) or is_installed(Path(file).resolve(), Path(file))
+    real = Path(file).resolve()
+    is_inside = real.is_relative_to(tree.root)
+    if is_inside and is_in_git(real.relative_to(tree.root), tree.tracked):
+        return False
+    return is_installed(real, Path(file))
 
 
 @cache

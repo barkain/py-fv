@@ -30,6 +30,30 @@ raise SystemExit(main(*{arguments!r}))
 """
 
 
+def options_of(command: list[str]) -> list[str]:
+    """Return the options of Python in a command line.
+
+    The project can see each of them, so its process needs the same ones. Some of them are not in
+    `sys.flags`, for example `-u`.
+    """
+    found, rest = [], iter(command[1:])
+    for text in rest:
+        if not text.startswith("-") or text in ("-", "--"):
+            break
+        found.append(text)
+        if text.startswith("--"):  # `--check-hash-based-pycs` has a value
+            found.append(next(rest))
+            continue
+        for place, letter in enumerate(text[1:], 1):
+            if letter in "cm":  # the program follows
+                found[-1:] = [text[:place]] if place > 1 else []
+                return found
+            if letter in "WX":  # the value is the rest of this text, or the next one
+                found += [] if text[place + 1 :] else [next(rest)]
+                break
+    return found
+
+
 def folders() -> list[str]:
     """Return the folders of py-fv and its libraries.
 
@@ -53,9 +77,10 @@ def program(module: str, *arguments: object, path: list[str] | None = None) -> s
 
 
 def main(argv: list[str] | None = None) -> int:
-    options = ["-O"] * sys.flags.optimize
-    options += [f"-W{option}" for option in sys.warnoptions]
-    options += [f"-X{k}" if v is True else f"-X{k}={v}" for k, v in sys._xoptions.items()]
+    if sys.flags.inspect:
+        print("py-fv does not support the option -i of Python", file=sys.stderr)
+        return 2
+    options = options_of(sys.orig_argv)
     arguments = sys.argv[1:] if argv is None else argv
     code = program("checker", arguments, sys.path, options)
     command = [sys.executable, *options, "-I", "-c", code]

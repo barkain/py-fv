@@ -10,7 +10,7 @@ from typing import Any, Literal, get_args, get_origin
 
 from pyfv.config import Case, import_modules
 from pyfv.isolation import Untranslatable, one_proof
-from pyfv.outcome import is_text
+from pyfv.plain import is_text
 from pyfv.proving import exact_type, parameters, require_equal_signatures
 from pyfv.snapshot import Tree
 from pyfv.source import load

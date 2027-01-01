@@ -229,6 +229,7 @@ def test_a_system(project: Path) -> None:
 # --- The text form does not change -----------------------------------------------------------
 
 
+TESTED = "coupon: TESTED (1000 generated inputs, this is not a proof)\n"
 SKIPPED = "job_queue: NOT CHECKED (use --tla)\n"
 PROVED = (
     "checkout: PROVED (116/116 goals)\nbilling: PROVED (3/3 goals)\njob: PROVED (70/70 goals)\n"
@@ -241,6 +242,7 @@ billing: MODEL CHANGED
   models/billing.py
   The new code agrees with the old specification.
 job: MODEL UNCHANGED
+coupon: MODEL UNCHANGED
 job_queue: SPECIFICATION UNCHANGED
 
 A person must approve the changes to the specification.
@@ -250,8 +252,8 @@ A person must approve the changes to the specification.
 @pytest.mark.parametrize(
     ("edit", "options", "code", "expected", "message"),
     [
-        (None, [], 0, PROVED + SKIPPED, ""),
-        (SAME_MODEL, ["--base", "HEAD"], 3, PROVED + SKIPPED + COMPARED, ""),
+        (None, [], 0, PROVED + SKIPPED + TESTED, ""),
+        (SAME_MODEL, ["--base", "HEAD"], 3, PROVED + SKIPPED + TESTED + COMPARED, ""),
         (None, ["--only", "job_queue"], 2, SKIPPED, "Nothing was checked\n"),
         (
             replace("shop/billing.py", "price - paid if", "round(price) - paid if"),

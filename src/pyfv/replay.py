@@ -13,30 +13,29 @@ import platform
 import tempfile
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from pyfv.config import Case
 from pyfv.domain import Question
-from pyfv.git import environment
 from pyfv.inputs import Input, Source, Unused, save
 from pyfv.limits import SECONDS, run_limited
 from pyfv.outcome import (
-    Data,
-    OutcomeError,
     check_classes,
     check_outcome,
     is_comparable,
     is_different,
     shown,
 )
+from pyfv.plain import Data, OutcomeError
 from pyfv.snapshot import Tree
 from pyfv.strict_json import decode, read_as
-from pyfv.trial import Trial
+from pyfv.trial import Trial, request_for
 from pyfv.witness import Argument, WitnessError, arguments_as_data, check_arguments
-from pyfv.worker import Identity, command_for
+from pyfv.worker import Identity, command_for, plain_command, variables_of
 
 LONGEST_ANSWER = 1_000_000  # bytes
 MODEL, CODE = "the model", "the code"
@@ -251,6 +250,9 @@ def run_both(
 ) -> list[tuple[Data, Data]]:
     """Return what the model and the code did for each input."""
     functions = {MODEL: (case.model, case.code), CODE: (case.code, case.model)}
+    for name, (function, _) in functions.items():
+        if function in identity.refused:
+            raise TrialError(f"{name}: {identity.refused[function]}")
     outcomes = []
     for name, (function, other) in functions.items():
         place = identity.functions.get(other)
@@ -332,7 +334,7 @@ def save_differences(
         if item.arguments in goals and item.outcome is Outcome.DIFFERENT and item.input.goal:
             assert identity.specification and item.model and item.code
             origin = {
-                "references": asdict(case),
+                "references": case.by_part(),
                 "program": identity.program,
                 "code": item.code,
                 "python": platform.python_version(),
@@ -362,20 +364,39 @@ class Answer:
 
 def run_trial(trial: Trial, *, show: bool) -> Answer:
     """Run one function in a new process, and stop everything that it started."""
-    content = ask(trial, show=show, longest=LONGEST_ANSWER * max(1, len(trial.inputs)))
+    number = len(trial.inputs)
+    command = partial(plain_command, trial.tree, is_alone=trial.is_alone)
+    variables = variables_of(trial.tree, is_alone=trial.is_alone)
+    longest = LONGEST_ANSWER * max(1, number)
+    content = answer_of(trial, request_for(trial), command, variables, longest, show=show)
     try:
-        return read_trial(content, len(trial.inputs))
+        return read_trial(content, number)
     except ValueError as error:
         raise TrialError(f"its answer is not valid: {error}") from error
 
 
-def ask(asked: Trial | Question, *, show: bool, longest: int = LONGEST_ANSWER) -> Any:
+def ask(asked: Question) -> Any:
+    command = partial(command_for, asked.tree, "trial")
+    variables = variables_of(asked.tree)
+    return answer_of(asked, pickle.dumps(asked), command, variables, LONGEST_ANSWER, show=True)
+
+
+def answer_of(
+    asked: Trial | Question,
+    content: bytes,
+    command: Callable[[str, str], list[str]],
+    variables: dict[str, str],
+    longest: int,
+    *,
+    show: bool,
+) -> dict[str, Any]:
+    """Start a process that reads a file with a request, and writes another one with its answer."""
     with tempfile.TemporaryDirectory(prefix="pyfv-") as directory:
         request, answer = Path(directory, "ask"), Path(directory, "answer")
-        request.write_bytes(pickle.dumps(asked))
-        command = command_for(asked.tree, "trial", str(request), str(answer))
+        request.write_bytes(content)
+        started = command(str(request), str(answer))
         folder, seconds = asked.tree.folder, asked.seconds
-        status, text = run_limited(command, folder, environment(), seconds, show=show)
+        status, text = run_limited(started, folder, variables, seconds, show=show)
         if status is None:
             raise TimeOver(f"no answer after {seconds} seconds")
         if status != 0 or not answer.exists():

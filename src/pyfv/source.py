@@ -15,7 +15,7 @@ import inspect
 import sys
 import warnings
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import cache
 from importlib.util import resolve_name
@@ -116,13 +116,10 @@ def defined_names(statement: ast.stmt) -> list[str]:
     return []
 
 
-def imports(tree: ast.Module, package: str) -> set[str]:
-    """Return all modules that can give a name to a module.
-
-    A name needs one definition at the top level, so an `import` in another place cannot count.
-    """
+def imports(statements: Iterable[ast.AST], package: str) -> set[str]:
+    """Return all modules that these statements can import."""
     found: set[str] = set()
-    for statement in tree.body:
+    for statement in statements:
         match statement:
             case ast.Import(names=aliases):
                 for parts in (alias.name.split(".") for alias in aliases):
@@ -181,7 +178,8 @@ class Module:
 
         Without this rule, `shop.domain` could work only because another file imports it.
         """
-        if name not in imports(self.source.tree, package_of(self)):
+        # A name needs one definition at the top level, so no other `import` can count.
+        if name not in imports(self.source.tree.body, package_of(self)):
             raise Untranslatable(f"{self.name} uses {name} without an import of this module")
         return Module(name)
 

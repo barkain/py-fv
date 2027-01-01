@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from pyfv.plain import Copy, path_in
+
 type Files = dict[str, str]
 
 CASE = '[tool.pyfv.cases.c]\ncode = "impl:charge"\nmodel = "{}:charge"\n'
@@ -156,7 +158,7 @@ def test_the_same_file_in_another_package(make: Make, extra: str) -> None:
 
 
 @pytest.mark.parametrize("part", ["helper", "type"])
-def test_the_code_chooses_an_installed_file(make: Make, tmp_path: Path, part: str) -> None:
+def test_the_project_chooses_an_installed_file(make: Make, tmp_path: Path, part: str) -> None:
     """Both versions have the same environment, but not the same `sys.path`."""
     fee = "from typing import Annotated\nfrom annotated_types import Ge\n"
     fee += "Fee = Annotated[int, Ge({})]\ndef fee(n: int) -> int:\n    return {}\n"
@@ -165,13 +167,13 @@ def test_the_code_chooses_an_installed_file(make: Make, tmp_path: Path, part: st
         folder.mkdir(parents=True)
         (folder / "fees.py").write_text(fee.format(low, value))
     kind, call = ("int", "fee(n)") if part == "helper" else ("Fee", "n")
-    policy = f"from fees import Fee, fee\n\ndef charge(n: {kind}) -> int:\n    return {call}\n"
+    head = f"import start\nfrom fees import Fee, fee\n\ndef charge(n: {kind}) -> int:\n    return "
     path = f"import sys\nsys.path.insert(0, {str(tmp_path)!r} + '/{{}}/site-packages')\n"
-    impl = f"{path}from fees import Fee\n\ndef charge(n: {kind}) -> int:\n    return {{}}\n"
-    repository = make({"impl.py": impl.format("old", "max(n, 0)"), "policy.py": policy})
+    files = {"impl.py": f"{head}max(n, 0)\n", "start.py": path.format("old")}
+    repository = make({**files, "policy.py": f"{head}{call}\n"})
     repository.commit()
     repository.unchanged()
-    repository.add({"impl.py": impl.format("new", "n")})
+    repository.add({"impl.py": f"{head}n\n", "start.py": path.format("new")})
     code, output = repository.check()
     assert code == 3, output
     assert "c: PROVED" in output
@@ -223,6 +225,20 @@ def test_a_changed_submodule(with_submodule: Repository) -> None:
     repository.git("commit", "-qam", "new price", cwd=vendor)
     repository.add({"impl.py": charge(2)})
     assert "vendor/prices.py" in repository.changed()
+
+
+def test_a_submodule_with_the_name_of_a_folder_for_packages(make: Make) -> None:
+    prices = make({"prices.py": extra(1)}, name="prices")
+    prices.commit()
+    start = "import sys\nsys.path.append('site-packages')\n"
+    repository = make({"policy.py": start + uses("prices")})
+    repository.git("submodule", "add", "-q", str(prices.root), "site-packages")
+    repository.commit()
+    repository.unchanged()
+    (repository.root / "site-packages/prices.py").write_text(extra(2))
+    repository.git("commit", "-qam", "new price", cwd=repository.root / "site-packages")
+    repository.add({"impl.py": charge(2)})
+    assert "site-packages/prices.py" in repository.changed()
 
 
 def test_a_removed_submodule(with_submodule: Repository) -> None:
@@ -567,12 +583,12 @@ def test_a_specification_behind_a_link(make: Make, tmp_path: Path, target: str) 
 # --- A normal project must not need an approval ----------------------------------------------
 
 ROOT = """
-import subprocess
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = next(folder for folder in HERE.parents if (folder / ".git").exists())
-subprocess.run(["git", "rev-parse", "HEAD"], cwd=HERE, check=True, capture_output=True)
+GIT = ROOT / ".git"  # a worktree has a file with the place of the folder
+HEAD = ((Path(GIT.read_text().split()[1]) if GIT.is_file() else GIT) / "HEAD").read_text()
 DATA = (ROOT / "secret.txt").read_text()
 """
 
@@ -649,6 +665,61 @@ def test_a_clone_without_all_objects(make: Make, tmp_path: Path, options: tuple[
     origin.git("clone", "-q", *options, origin.root.as_uri(), str(tmp_path / "clone"))
     origin.root = tmp_path / "clone"
     origin.changed(base="HEAD^1")
+
+
+@pytest.mark.parametrize(
+    ("path", "inside"),
+    [
+        ("root", "."),
+        ("root/a/link/x.py", "a/link/x.py"),  # another version can have another link
+        ("root/a/link/../x.py", "a/link/../x.py"),
+        ("root/alias/../x.py", "a/link/../x.py"),  # only the second link is in git
+        ("root/local/../b/c", "b/c"),
+        ("root/local/c/../x.py", "b/x.py"),
+        ("root/circle", None),
+        ("root/a/../b/c/x.py", "b/c/x.py"),
+        ("other/a/x.py", "a/x.py"),
+        ("root/a/outside/x.py", None),
+        ("rooted/x.py", None),
+    ],
+)
+def test_a_path_from_the_root(tmp_path: Path, path: str, inside: str | None) -> None:
+    root = tmp_path.resolve() / "root"
+    for folder in ("a", "b/c", "../rooted"):
+        (root / folder).mkdir(parents=True)
+    (root / "a/link").symlink_to("../b/c")
+    (root / "a/outside").symlink_to(tmp_path / "rooted")
+    (tmp_path / "other").symlink_to("root")
+    (root / "alias").symlink_to("a/link")
+    (root / "local").symlink_to(root / "b")
+    (root / "circle").symlink_to("circle")
+    assert path_in(str(root), str(tmp_path / path), frozenset({"a/link", "a/outside"})) == inside
+
+
+@pytest.mark.parametrize(
+    ("path", "place"),
+    [
+        ("active/..", "v1"),  # in the new version, this is v2
+        ("active/../rates.py", "v1/rates.py"),
+        ("v2/../active/../rates.py", "v1/rates.py"),
+        ("../new/active/../rates.py", "v1/rates.py"),
+        ("active/x.py", "active/x.py"),
+        ("v2/bin/..", "v2"),
+        ("own/..", "v2"),  # this link is not in git, so all versions use the same one
+        ("active/../../..", None),
+    ],
+)
+def test_each_version_has_its_own_links(tmp_path: Path, path: str, place: str | None) -> None:
+    tmp_path = tmp_path.resolve()
+    for name, target in (("old", "v1/bin"), ("new", "v2/bin")):
+        for folder in ("v1/bin", "v2/bin"):
+            (tmp_path / name / folder).mkdir(parents=True)
+        (tmp_path / name / "active").symlink_to(target)
+    (tmp_path / "new/own").symlink_to("v2/bin")
+    tracked = frozenset({"active", "v1/rates.py", "v2/rates.py", "v1/bin/x.py", "v2/bin/x.py"})
+    copy = Copy(str(tmp_path / "old"), str(tmp_path / "new"), tracked)
+    expected = str(tmp_path / "old" / place) if place else None
+    assert copy.twin(str(tmp_path / "new" / path)) == expected
 
 
 # --- py-fv must not change other files --------------------------------------------------------

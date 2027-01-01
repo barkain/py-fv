@@ -1,25 +1,24 @@
 """Run the code and the model with generated inputs, and compare the results.
 
 This is a finite observation and never a proof. It does not use the translation, so it also finds
-errors in Python that the proof does not support. The command cannot start it yet, because the
-registration of a case has no protected plan. `docs/TESTS.md` explains the inputs and the results.
+errors in Python that the proof does not support. `docs/TESTS.md` explains the inputs and the
+results.
 """
 
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from math import ceil
-from typing import Any
 
 from pyfv.config import Case
 from pyfv.domain import Domain, Question
-from pyfv.generator import VERSION, GeneratorError, Plan, Row, Sample, generate, smaller, weight
+from pyfv.generator import GeneratorError, Plan, Row, Sample, generate, smaller, weight
 from pyfv.inputs import Input
 from pyfv.limits import SECONDS
-from pyfv.outcome import RAISED, RETURNED, Data, is_comparable, is_different, shown
+from pyfv.outcome import is_comparable, is_different, shown
+from pyfv.plain import RAISED, RETURNED, Data, Entries
 from pyfv.replay import CODE, MODEL, Answer, Outcome, TimeOver, TrialError, ask, run_both, run_twice
-from pyfv.reporting import versions
 from pyfv.snapshot import Tree
 from pyfv.strict_json import read_as
 from pyfv.trial import UNKNOWN
@@ -29,18 +28,17 @@ from pyfv.witness import (
     Exact,
     Parameter,
     WitnessError,
-    arguments_as_data,
     check_arguments,
 )
 from pyfv.witness import problem_with as problem_of_value
-from pyfv.worker import Identity
+from pyfv.worker import Digests, Identity
 
-MOST_IN_JSON = 2**53  # many programs cannot read a larger number exactly
 SEARCH_SECONDS = 10  # for a smaller input, after the case has already failed
 
 # The outcomes of the method `test` in `gate`.
 TESTED, MISMATCH, MODEL_ERROR = "TESTED", "MISMATCH", "MODEL_ERROR"
 EXHAUSTED, ERROR = "EXHAUSTED", "ERROR"
+NOT_TESTED = "NOT TESTED"  # the summary if a part of the run is missing
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +68,16 @@ class GeneratedRun:
         if not self.findings and self.sample and self.sample.rows:
             return (TESTED,)
         return tuple(dict.fromkeys(finding.outcome for finding in self.findings)) or (ERROR,)
+
+    @property
+    def ok(self) -> bool:
+        return self.outcomes == (TESTED,)
+
+    @property
+    def summary(self) -> str:
+        if self.ok:
+            return TESTED
+        return NOT_TESTED if ERROR in self.outcomes else "FAILED"
 
 
 class RunError(Exception):
@@ -178,14 +186,16 @@ def run_tests(
     plan: Plan = Plan(),  # noqa: B008 (it never changes)
     saved: Sequence[Input] = (),
     specification: str | None = None,
+    files: Digests | None = None,
 ) -> GeneratedRun:
     """Run all saved inputs and the complete plan. Only then a case is `TESTED`.
 
     `specification` is the hash of the present model. Each saved input must have the same one.
+    `files` are the files that another part of the check used. The test must use the same ones.
     """
     try:
         left = clock(plan.seconds)
-        domain = read_domain(tree, case, left())
+        domain = with_files(read_domain(tree, case, left()), files or {})
         sample = generate(domain.parameters, plan)
         known = regressions_in(saved, specification, domain.parameters)
     except (RunError, TrialError, GeneratorError) as error:
@@ -242,12 +252,23 @@ def is_over(left: Callable[[], int]) -> bool:
 def read_domain(tree: Tree, case: Case, seconds: int) -> Domain:
     if case.rules is not None:  # a test without them would look like a check of the rules
         raise RunError("the generated tests cannot check the rules of a case yet")
-    content = ask(Question(uuid.uuid4().hex, tree, case, seconds), show=True)
+    entries = Entries(str(tree.root))
+    content = ask(Question(uuid.uuid4().hex, tree, case, seconds))
+    if changed := entries.problem():
+        raise RunError(changed)
     try:
         found: Domain = read_as(Domain, content.get("domain"))
     except ValueError as error:
         raise RunError(f"the answer about the types is not valid: {error}") from error
     return found
+
+
+def with_files(domain: Domain, files: Digests) -> Domain:
+    """Let all processes also check these files. They can change after the proof read them."""
+    for module in domain.files.keys() & files.keys():
+        if domain.files[module] != files[module]:
+            raise RunError(f"{module} changed during the check")
+    return replace(domain, files=files | domain.files)
 
 
 def regressions_in(
@@ -331,43 +352,3 @@ def row_in(finding: Finding) -> Row:
 def error_of(finding: Finding) -> str | None:
     """Return which error the code raises, if it raises one. Another error is another defect."""
     return (finding.code or {}).get(RAISED)
-
-
-# --- Data ------------------------------------------------------------------------------------
-
-
-def as_data(tested: GeneratedRun) -> dict[str, Any]:
-    """Return a form for JSON. The seed alone is not enough to run a failure again."""
-    sample = tested.sample
-    size = sample.size if sample else None
-
-    def arguments(row: Row | None) -> list[dict[str, Any]] | None:
-        return None if row is None else arguments_as_data(row)
-
-    return {
-        "outcomes": [*tested.outcomes],
-        "replay": tested.replay,
-        "plan": asdict(tested.plan),
-        "versions": {"generator": VERSION, **versions()},
-        "regressions": tested.regressions,
-        "sample": sample
-        and {
-            "unique": len(sample.rows),
-            "domain_size": size if size is not None and size <= MOST_IN_JSON else None,
-            "edges": sample.edges,
-            "attempts": sample.attempts,
-            "rejected": sample.rejected,
-            "duplicates": sample.duplicates,
-        },
-        "findings": [
-            {
-                "outcome": finding.outcome,
-                "reason": finding.reason,
-                "arguments": arguments(finding.arguments),
-                "model": finding.model,
-                "code": finding.code,
-                "original": arguments(finding.original),
-            }
-            for finding in tested.findings
-        ],
-    }

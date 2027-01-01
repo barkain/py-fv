@@ -17,13 +17,15 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from pyfv.config import Case
-from pyfv.outcome import Data, OutcomeError, check_outcome, is_comparable, is_different
+from pyfv.outcome import check_outcome, is_comparable, is_different
+from pyfv.plain import Data, OutcomeError
 from pyfv.proving import Report, Translation, field_in, name_of_goal
 from pyfv.reports import (
     Proof,
     arguments_of,
     check_proofs,
     check_signature,
+    failed_tests_in,
     functions_in,
     proofs_in,
 )
@@ -57,7 +59,7 @@ class Reported:
 class Input:
     """One failed goal of a report, or one saved input.
 
-    `goal` and `expected` are None for a proof that failed without any goal.
+    `goal` and `expected` are None for a proof that failed without any goal, and for a failed test.
     """
 
     file: str
@@ -164,6 +166,10 @@ def read_inputs(place: Path, name: str, cases: Mapping[str, Case]) -> Found:
                 check_names(data, name, cases)
                 reports += [Source(str(file), digest, proof) for proof in proofs]
                 inputs += [given for proof in proofs for given in inputs_of(str(file), proof)]
+                inputs += [
+                    Input(str(file), test.name, None, None, test.functions, problem=test.problem)
+                    for test in failed_tests_in(data)
+                ]
                 exact |= dict.fromkeys(arguments_of(data), str(file))
                 continue
             saved = from_saved(str(file), data)

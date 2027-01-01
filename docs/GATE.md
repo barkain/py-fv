@@ -25,7 +25,7 @@ Each method has its own outcomes:
 | `test` | `TESTED` | `MISMATCH` | `EXHAUSTED`, `MODEL_ERROR` | `ERROR`, `NOT_CHECKED` |
 | `tlc` | `CHECKED` | | `VIOLATION`, `WARNING`, `ZERO_STATES` | `ERROR`, `NOT_CHECKED` |
 
-`TESTED` is never enough for a required proof. The results of `test` come from [generated tests](TESTS.md), but the command cannot run them yet.
+`TESTED` is never enough for a required proof. The results of `test` come from [generated tests](TESTS.md). In a report, they are in `methods.test.outcomes`.
 
 ## Order of the rules
 
@@ -66,4 +66,4 @@ An approval never changes a failed check. A failed check gives the exit code 1 o
 
 - **The rules trust the facts.** For example, they do not know the old plan. If somebody removes a case, then `comparison` must say `weakened`.
 - **The rules do not limit a repair.** The program that starts an agent must also check the number of attempts and the files that the agent changed.
-- **The facts are not complete yet.** The command cannot run generated tests. The program in [`pilot`](../pilot/README.md) collects the facts from the report of a check and the report of a replay, but only for the repair of one case. The result of TLC does not name its cause as a fixed value, and nobody must read it from the text.
+- **The facts are not complete yet.** The program in [`pilot`](../pilot/README.md) collects the facts from the report of a check and the report of a replay, but only for the repair of one case. The result of TLC does not name its cause as a fixed value, and nobody must read it from the text.

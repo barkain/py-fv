@@ -28,10 +28,9 @@ from test_replay import CODE, MODEL, NUMBER, ONE, run_code
 
 from pyfv import checker, inputs
 from pyfv.config import Case
-from pyfv.isolation import Untranslatable
+from pyfv.plain import OutcomeError, Watch
 from pyfv.replay import Replay
 from pyfv.strict_json import decode, encode
-from pyfv.trial import watch
 
 F = ("--only", "f")
 HEAD = "from typing import Annotated\nfrom annotated_types import Ge\n"
@@ -288,6 +287,15 @@ USES_THREAD = """    found = []
 AT_IMPORT = "from reference import f as ref\n\nKNOWN = {x: ref(x) for x in range(3)}\n"
 
 
+def test_a_module_that_calls_its_own_function(tmp_path: Path) -> None:
+    """The second process imports both modules. This does not mean that one uses the other one."""
+    ends = "\n\nKNOWN = f(1)\n"
+    project = write_case(tmp_path / "project", CODE.format("x") + ends, MODEL + ends)
+    save(project, 1, ONE)
+    exit_code, _, report = replay(project, "saved")
+    assert (exit_code, outcomes(report)) == (0, ["equal"])
+
+
 @pytest.mark.parametrize(
     ("head", "body"),
     [
@@ -343,7 +351,7 @@ def test_no_place_for_the_monitor() -> None:
     for number in free:
         sys.monitoring.use_tool_id(number, "test")
     try:
-        with pytest.raises(Untranslatable, match="all places"), watch():
+        with pytest.raises(OutcomeError, match="all places"), Watch([]):
             pass
     finally:
         for number in free:

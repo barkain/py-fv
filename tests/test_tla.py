@@ -2,6 +2,7 @@
 
 import dataclasses
 import importlib
+import os
 import random
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ from pyfv.tla import (
     java,
     operators_of,
     read_output,
+    spec_files,
     tlc,
 )
 
@@ -978,3 +980,13 @@ def test_a_keyword_of_a_newer_tlc(tmp_path: Path, make_module: MakeModule, keywo
     result = check_rows(tmp_path, make_module, START + f"INVARIANTS\n{keyword} Known\n")
     assert not result.ok
     assert result.details == (f"the .cfg file contains `{keyword}`, which py-fv does not read",)
+
+
+@pytest.mark.parametrize("name", ["Queue.tla", "Queue.cfg", "Other.tla"])
+def test_a_pipe_is_not_a_specification(tmp_path: Path, name: str) -> None:
+    """A read of a pipe can wait without an end."""
+    for file in {"Queue.tla", "Queue.cfg"} - {name}:
+        (tmp_path / file).touch()
+    os.mkfifo(tmp_path / name)
+    with pytest.raises(OSError, match=f"{name} is not a file"):
+        spec_files(tmp_path, System("Queue.tla", {}))

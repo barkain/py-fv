@@ -129,6 +129,17 @@ def text_term(text: str) -> Term:
     return z3.BitVecVal(_texts.index(text), TEXT_BITS, state())
 
 
+@contextmanager
+def own_texts() -> Iterator[None]:
+    """In this block, the numbers do not depend on the texts of other functions."""
+    before = _texts[:]
+    _texts.clear()
+    try:
+        yield
+    finally:
+        _texts[:] = before
+
+
 def all_texts() -> tuple[str, ...]:
     """Return the texts in the order of their numbers."""
     return tuple(_texts)

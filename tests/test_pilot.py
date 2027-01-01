@@ -173,7 +173,7 @@ def test_the_complete_example(tmp_path: Path) -> None:
     result = fixture.repair(REPAIR)
     complete = fixture.read("complete.json")
     names = [subject["name"] for subject in complete["subjects"]]
-    assert names == ["checkout", "billing", "job", "job_queue"]
+    assert names == ["checkout", "billing", "job", "coupon", "job_queue"]
     assert complete["comparison"]["commit"] == result["base"]
     [failure] = fixture.read("attempt-1/task.json")["failures"]
     assert failure["model"] != failure["code"]
@@ -213,6 +213,14 @@ def test_a_system_with_the_same_name(tmp_path: Path) -> None:
     assert done.returncode == 0, done.stdout
     results = {s["kind"]: s["methods"] for s in fixture.read("complete.json")["subjects"]}
     assert results["system"]["tlc"]["summary"] == "CHECKED"
+
+
+def test_a_case_without_a_proof(tmp_path: Path) -> None:
+    """There is no failed goal, so the pilot has nothing for the agent."""
+    fixture = create_small(
+        tmp_path, CASES.replace("billing = {", 'billing = { require = ["test"],')
+    )
+    assert fixture.reason(REPAIR).startswith("wrong_plan: the pilot repairs only a case")
 
 
 def test_the_records_of_a_wrong_repair(small: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:

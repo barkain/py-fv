@@ -609,7 +609,7 @@ def test_a_method_of_the_wrong_kind(with_system: str, kind: str, method: str, va
     subject["methods"]["another method"] = value
     assert proofs_in(report), "a later version can have more methods"
     subject["methods"][method] = value
-    with pytest.raises(FormError, match=f"{subject['name']}: a {kind} has only the method"):
+    with pytest.raises(FormError, match=f"{subject['name']}: the methods are not the"):
         proofs_in(report)
 
 

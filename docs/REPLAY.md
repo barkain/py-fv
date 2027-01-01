@@ -5,7 +5,7 @@ A failed proof can give an exact input for which the code is wrong. The option `
 1. **Confirm a failure.** Python shows the same difference as the solvers.
 2. **Keep a regression.** After a repair, run the same input again.
 
-> **Warning:** A normal check never calls your functions. `--replay` does. So use it only for functions without side effects.
+> **Warning:** A proof never calls your functions. `--replay` does. So use it only for functions without side effects.
 
 A replay is about single inputs. It is never a proof, and it does not replace one.
 
@@ -69,9 +69,9 @@ pyfv examples --only billing
 | `equal` | The code and the model do the same. | 0 |
 | `different` | They return different values, or the code raises an error. | 1 |
 | `contradiction` | They do the same now. But this exact program had a difference before, in the proof or in an earlier replay. A file that does not run can also say this. So py-fv, a solver or the environment is wrong. | 1 |
-| `unstable` | A function did not do the same two times. For example, the module of the model changes a value that the code uses. Or a saved input says something else about the present model or exactly this program, also one that does not run. | 1 |
+| `unstable` | A function did not always do the same. For example, the module of the model changes a value that the code uses, or an `import` is missing. Or a saved input says something else about the present model or exactly this program, also one that does not run. | 1 |
 | `model error` | The model raises an error, or its result has a type that py-fv cannot compare. A person must look at the model. | 1 |
-| `no input` | A goal of the report is not proved, but no comparison of results can confirm it. For example, it is about the argument of a helper function or the middle of a loop, or a solver gave no answer. Or the proof failed without any goal, or it did not run. | 1 |
+| `no input` | A goal of the report is not proved, but no comparison of results can confirm it. For example, it is about the argument of a helper function or the middle of a loop, or a solver gave no answer. Or the proof failed without any goal, or it did not run. Or the report has a [generated test](TESTS.md) without a success. `--replay` cannot use the inputs of a test yet. | 1 |
 | `stale` | The input or the goal belongs to another version of the model. This is more important than `no input`. | 2 |
 | `failed` | A process gave no correct answer. For example, the time was over, the process stopped, or the arguments are not valid. Or the code used the model, or it returned [another class with the same name](#how-it-works). | 2 |
 
@@ -84,6 +84,8 @@ A report about the case gives one result for each goal that is not proved, and a
 ## How it works
 
 - **One process for each run.** py-fv calls the model and the code in different processes. It calls both two times, so one input needs four new processes. Both functions must do the same in both runs. In the first run, a process imports only the module of its own function. In the second run, it imports all modules of the case, in the same order as the proof. So a replay also notices a module that changes something in another one. A module can call its own function while Python imports it, for example `example = f(0)`. In the second run, such a call of the model happens in the process of the code, and the opposite too.
+- **The first process is like production.** For its own work, py-fv loads many modules of Python, for example `urllib.parse`. A program with only `import urllib` works then, but it fails in production. So the first process of each function loads py-fv only after the last call. Then py-fv checks what happened. This process also has exactly the options of Python and the environment that you gave to py-fv. The second process has the settings of py-fv, and it loads py-fv before the project. If a function depends on this, the result is `unstable`.
+- **The recursion limit.** Python limits how many functions can call each other at one time. In production, nobody knows how many other functions already run. So the first process permits a few calls more than Python, and the second one 100 calls less. If a function depends on this, the result is `unstable`.
 - **The checker decides.** The processes with your functions only send back what happened, as data with exact types. The process that compares never imports the project.
 - **Exact types.** `True` and `1` are different results. For an error, only its class counts, and not its text.
 - **Exact classes.** Two processes can only compare the name of a class. So py-fv compares each dataclass in a result with its source file, with the same check as in the proof. For example, `importlib.reload` makes a second class with the same name. Two records of these classes are never equal in Python, also with equal fields. The result is then `failed`, also if only one of the two modules loads the class again. It is also `failed` if the function itself imports the module of the class, because py-fv cannot know if this is the first import.
@@ -177,5 +179,7 @@ The job must have a fixed plan: the project, all required cases and systems with
 - **An input that does not run.** If no other input has the same arguments, py-fv cannot know if the two results in this file are correct. It only compares them with the other files, and the arguments with the goals. The output shows how many inputs did not run.
 - **A saved input without its report.** A saved input names each report only with its hash. Without the report, py-fv cannot check an entry about another program than the present one.
 - **Other cases in a report.** py-fv compares a proof of another case only in the ways that [How it works](#how-it-works) describes. It does not check what such a proof says about functions that the selected case does not have. Two cases with the same functions but other rules have different hashes. Without a report about both, a saved input of one of them says nothing about the other one.
+- **The recursion limit.** The two runs permit a different number of calls. So most results that depend on the limit are `unstable`, but not all of them. For example, a function can catch `RecursionError` two times. The import of a module always has the normal limit.
+- **The start of a program.** `sys.argv` and `__main__` are not the ones of your program. If a function reads a file next to its start file, the replay uses another folder. Use `__file__` of the module, or a parameter.
 - **Two equal runs** do not show that a function is always stable.
 - **No rules.** A replay compares only the results. It does not check the rules of the case.

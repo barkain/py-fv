@@ -199,6 +199,7 @@ You must have [uv](https://docs.astral.sh/uv/) and Python 3.12 or later.
    billing: PROVED (3/3 goals)
    job: PROVED (70/70 goals)
    job_queue: NOT CHECKED (use --tla)
+   coupon: TESTED (1000 generated inputs, this is not a proof)
    ```
 
 The [example guide](examples/README.md) shows you how to change the code and read the results.
@@ -217,7 +218,22 @@ The [example guide](examples/README.md) shows you how to change the code and rea
 
 4. Run `pyfv` with the path of your project.
 
-The exit code is 0 only if py-fv proves all goals. Use this exit code to stop an incorrect change in CI.
+The exit code is 0 only if each required check succeeds. For this case, py-fv must prove all goals. Use this exit code to stop an incorrect change in CI.
+
+### If the proof does not support the function
+
+A case can require generated tests in place of a proof, or in addition to it:
+
+```toml
+[tool.pyfv.cases.coupon]
+code = "shop.coupon:normalize"
+model = "models.coupon:normalize"
+require = ["test"]  # or ["prove", "test"]
+```
+
+py-fv then **runs** the code and the model with many inputs, and compares the results. The functions can use almost all of Python, but their parameters and results can be only `int`, `bool`, `str` and `Literal`. The result is `TESTED`, and never `PROVED`. The [test guide](docs/TESTS.md) describes the inputs and the limits.
+
+Without `require`, a case needs a proof. py-fv never replaces a required proof with tests.
 
 ## Protect the model
 
@@ -227,7 +243,7 @@ A pull request can weaken the code and the model together. To find this, compare
 uv run pyfv examples --base origin/main
 ```
 
-If the model, its rules or its types are different, the exit code is 3. Then a person must review the change. The [CI guide](docs/CI.md) shows how to set this up in GitHub Actions.
+If the model, its rules, its types or its required methods are different, the exit code is 3. Then a person must review the change. The [CI guide](docs/CI.md) shows how to set this up in GitHub Actions.
 
 ## Results
 
@@ -237,6 +253,9 @@ If the model, its rules or its types are different, the exit code is 3. Then a p
 | `refuted` | A solver found values that cause a difference. | Correct the code or the model. |
 | `open` | A solver did not give an answer in time. | Make the function simpler. |
 | `conflict` | The two solvers do not agree. | Do not trust the result. One solver has an error. |
+| `TESTED` | The code and the model gave the same results for all generated inputs. This is not a proof. | Continue. |
+| `FAILED (generated tests)` | At least one input shows a problem, for example two different results. | Correct the code or the model. |
+| `NOT TESTED` | A part of the tests did not run. The exit code is 2. | Read the reason. |
 | `CHECKED` | TLC examined all states of a TLA+ system and found no error. | Continue. |
 | `NOT CHECKED` (system) | You did not use `--tla`. | Use `--tla` in CI. |
 | `NOT CHECKED` (case) | The model uses the code, or the code uses the model. So the proof is trivial. | Write both independently. |
@@ -244,7 +263,7 @@ If the model, its rules or its types are different, the exit code is 3. Then a p
 
 If the code and the model call the same function, the result names it. The proof does not compare this function.
 
-Exit code 0 means that all cases are `PROVED`. With `--tla`, all systems must also be `CHECKED`. If py-fv checked nothing, the exit code is 2.
+Exit code 0 means that each case has a success for each required method: `PROVED`, `TESTED` or both. With `--tla`, all systems must also be `CHECKED`. If py-fv checked nothing, the exit code is 2.
 
 If the proof fails, py-fv can run both functions with the input that it found. This confirms the difference in real Python, and saves the input for later:
 
@@ -264,8 +283,8 @@ A program can read the same results as JSON with `--format json`. The [report gu
 - **Two solvers.** [z3](https://github.com/Z3Prover/z3) and [cvc5](https://cvc5.github.io/) are different programs. py-fv accepts a goal only if both prove it.
 - **Protected model.** The option `--base` finds each change to the model, its rules and its types.
 - **No silent skip.** py-fv stops if it finds Python that it does not support.
-- **Separate verdict.** Your project runs in a process of its own, which only translates. Another process runs the solvers and prints the results.
-- **No calls.** A check imports your modules, but it never calls your functions. Only the option `--replay` does.
+- **Separate verdict.** Your project runs in processes of its own, which only translate. Another process runs the solvers and prints the results.
+- **No calls.** A check imports your modules, but it never calls your functions. There are two exceptions: the option `--replay`, and a case that requires generated tests.
 - **Tested translation.** The tests compare the translation with real Python on random inputs.
 
 ## What a proof does not include
@@ -273,11 +292,14 @@ A program can read the same results as JSON with `--format json`. The [report gu
 - **An incorrect model.** py-fv proves that the code agrees with the model. People must review the model.
 - **An error in the translation.** Both solvers use the same translation from Python. It is tested, but it is not proved.
 - **Invalid inputs.** Python does not check limits such as `Cents` when it runs. Validate the data before you call the function.
+- **Another import.** A module can do something else if your program loaded other modules before it, or if it has another environment. py-fv imports the project in different ways, also the code alone and the model alone, but not in each possible way.
 - **Other code.** Databases, external services and callers are not in the proof. A TLA+ specification describes how a lock must work, but it does not test your SQL. Continue to test these parts.
 
 > **Warning:** py-fv imports the modules that it checks. Do not use it on code that you do not trust.
 
 ## Supported Python
+
+This list is for proofs. [Generated tests](docs/TESTS.md#limits) have other limits.
 
 - **Types:** `int`, `bool`, `Literal` strings, frozen dataclasses, and integer limits with `Annotated`.
 - **Statements:** assignment, `if`, `return`, `continue`, and one `for` loop.

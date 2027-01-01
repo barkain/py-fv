@@ -13,6 +13,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import IO
 
+from pyfv.plain import set_limits
+
 SECONDS = 30  # for one process, with the import of the project
 MEMORY = 4 * 2**30  # bytes of address space. Only Linux enforces it
 LARGEST_FILE = 10 * 2**20  # bytes, also for the output of the project
@@ -68,7 +70,11 @@ def last_part(output: IO[bytes]) -> str:
 
 
 def limit_resources(seconds: int) -> None:
-    """Set limits that the project cannot remove. The checker stops the process after its time."""
+    """Limit this process. The checker stops it after its time."""
+    set_limits(limits_for(seconds))
+
+
+def limits_for(seconds: int) -> dict[int, int]:
     import resource  # Windows does not have it, and the checker reads this file too
 
     limits = {resource.RLIMIT_FSIZE: LARGEST_FILE, resource.RLIMIT_CORE: 0}
@@ -76,7 +82,4 @@ def limit_resources(seconds: int) -> None:
     limits[resource.RLIMIT_CPU] = (seconds + 5) * (os.cpu_count() or 1)
     if sys.platform == "linux":
         limits[resource.RLIMIT_AS] = MEMORY
-    for kind, limit in limits.items():
-        _, most = resource.getrlimit(kind)
-        limit = limit if most == resource.RLIM_INFINITY else min(limit, most)
-        resource.setrlimit(kind, (limit, limit))
+    return limits

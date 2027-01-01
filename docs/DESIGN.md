@@ -91,6 +91,8 @@ rules = "models.checkout:rules"   # optional
 
 `pyfv PROJECT` checks every case. The exit code is 0 only if all goals of all cases are proved.
 
+A case can also say which methods it needs: `require = ["prove"]` (the default), `["test"]` for [generated tests](TESTS.md), or both. Each required method needs its own success.
+
 ## 4. How the proof works
 
 ### 4.1 Functions without a loop
@@ -231,21 +233,41 @@ pyfv ─▶ checker ─▶ worker: imports the project, translates it ─▶ goa
 - **The command `pyfv`** only starts the checker, in the isolated mode of Python (`python -I`). This mode ignores the current folder and `PYTHONPATH`. So a file of the project with the name of a library, such as `tomllib.py`, cannot take the place of this library. The command itself uses only modules that are a part of the interpreter.
 - **The checker** reads the registration and starts the workers. It runs both solvers and TLC, compares the versions, and prints the results as text or as [JSON](REPORT.md).
 - **A worker** imports one version, translates its cases, and describes the files of the specification. Each worker starts with the same folder, environment and search path, so one version cannot change the other one. It writes its answer to a file as its last step.
+- **Two workers translate each case.** The import of a project can depend on its process. For example, a package uses another file if `urllib.parse` is not there, or if a variable of the environment is set. So the first worker has the settings of py-fv, such as `-P` and `-B`, and it loads py-fv before the project. The second one is exactly the Python that started py-fv, with the same options and the same environment. It imports the project before py-fv. Both answers must be exactly equal. If they are not, the case is `NOT TRANSLATABLE`. This is also true for the proof with an [old model](CI.md).
+- **Each side also has a worker of its own.** One module can change what another one means. For example, the code loads `rates.py`, and then the model does not find its own `legacy/rates.py`. So there is one more worker for each module of a case: it imports only the module of the code, only the one of the model, or only the ones of the model and its rules. It compares the function with itself, and this gives the meaning of the function: its goals and its files. This meaning must be the same in the worker with all modules. So a proof is about the code and the model as they are alone, and Python must be able to import each of them alone.
+- **The models come first.** All processes share the databases, the services and the files outside of git. So production code could change what a model means, for example with a database. To prevent this, the complete check has a fixed order:
+  1. The workers that import only a model of the checked version, or its rules, run at the same time. So nothing of the project ran before them.
+  2. With `--base`, one worker then reads the models of the base version. It does not import the production code of this version.
+  3. After they stop, the workers with production code run, also at the same time.
+  4. For a changed model, the proof with the [old model](CI.md#the-old-model) runs. The old model must still use the same files as in step 2. If not, there is no statement about it.
+  5. The generated tests run last, because only they call a function of the project.
+- **No old bytecode.** Python does not notice each change of a file. So a worker always compiles the source of a project and of an installed package, and it writes no bytecode: a check changes no file of the project. A proof is about the source, so your program must not use older bytecode. This is possible if a tool replaces a file with another one of the same size and the same time in seconds. Then delete `__pycache__`. Only the standard library uses its bytecode, because py-fv never translates its functions. The project does not see this rule in the settings of Python.
 - The checker accepts only a complete answer: each field must exist and have the correct type. The worker must also stop with the exit code 0. If the project stops the worker, also after its answer, the exit code of `pyfv` is 2.
+- **The import changes nothing outside of its process.** The import of the code can write a file, for example a module from a template. Then the next worker perhaps loads this file, and nobody sees the file with which your program starts. So all workers must find the same state.
+  - Python reports each action of Python code to an audit hook (`sys.addaudithook`), before the action. So py-fv knows each path that the import wants to change: a new, changed, moved or deleted file, a folder, a link, a mode or a time. It does not matter where the path is.
+  - py-fv asks the file system for the state of this path before each action, and also after the import. This state contains the type, the mode, the owner, the size, the times of the last change, and the inode, but not the time of the last access. This is also true for a named pipe. Only a device has no times there, because other programs use it too. So each action that is not a normal write is a change of a device. py-fv looks at the real path, without links and `..`. If the state is different, there is no verdict and the exit code is 2. The rule is strict: the same text again, one line in a log file, and a file for a short time are also changes.
+  - An action without an effect is not a change, for example `mkdir` for a folder that exists. Two other actions are free. Python itself can write bytecode: py-fv looks for the function of Python that does this, and the name of a file or a folder is not enough. And `tempfile` can make new files and folders in the folder for temporary files.
+  - Python does not report each new file, for example the one of `os.mkfifo`. So the checker also compares the names and the inodes of all files of the project, before the first worker and after the last one. It ignores only `.git` and bytecode files. This finds a file that appears, disappears or is replaced, also if another tool did it at this time. A generated test and a replay compare them again after the import, before the first call. If a program can use a folder of the project but cannot list it (for example with the mode `0o300`), there is no verdict, because a new file there stays unknown.
+  - If the import starts another program or a second process, there is also no verdict. Python does not report what this program does.
+
+  The rule is for each worker, also for a replay, for a generated test, for the base version and for the proof with an old model. A thread of the project can continue after the import. So for a proof, the rule stays until the worker writes its answer. Before the last comparison, the worker also writes the text that still waits in the standard streams, because a project can replace them by a file. For a replay and a test, it ends before the call of a function, because a function can write a file. If the models of the base version break the rule, the check stops with the exit code 2, because the production code then starts in another state. The registration that planned the run is also the one that py-fv compares with the base version.
 - An error in one case does not change the verdicts of the other cases.
 - The standard output contains only the results of the checker. The output of the project goes to the standard error.
 
 `tests/test_process.py` tests these rules. One test looks at the loaded modules of the checker after a run. The other tests contain projects that change their process on purpose.
 
-Three limits stay:
+Six limits stay:
 
 - A proof is about the files that Python loads. py-fv rejects a production function from an installed package. It also rejects each file from an installed copy of the project. But the code can use functions of another installed package, and its version belongs to the environment.
 - Python itself can load files before py-fv starts, for example `sitecustomize.py` and the `.pth` files of installed packages. These files belong to the environment.
+- Your program can start in another way than all workers. For example, it loads other modules before it imports a function, or it has another environment, `sys.path` or `sys.argv`, other options of Python, or other streams: py-fv writes the output of a worker to a file, and your program can have a terminal or a pipe. Your program can also have files in `__pycache__` that a worker does not have. If this changes the import, for example with another file or another constant, the proof says nothing about it. This is also true for an import that is random or depends on the time, for example on the order of a set of strings. Write each `import` of a project in a way that always does the same.
+- Python does not report each change that an import can make. It does not report what a function in C does by itself, for example a database or a package with native code. It also does not report the work of a second interpreter in the same process, a change in another service, or a new file that `os.mknod` or `os.mkfifo` makes outside of the project. And py-fv does not compare the time of the last access: each `import` and each list of a folder can change it, also in py-fv itself. So do not use this time in an import. In a proof, production code cannot change in such a way what a model means, because the models come first. This is also true for the old model. But three other ways stay possible. The import of a model, also of an old one, can change what a later module means. One production module can change what another one means. And for a case with only generated tests, the import of the code comes before the first run of the model. Then the result is perhaps about the state after the change.
+- Only the first worker describes the files for the comparison with the base version.
 - The Python function `prove` has no other process, because its caller has already imported the program. In CI, use the command.
 
-### 5.4 A replay is the only place that runs a function
+### 5.4 Only a replay and a generated test run a function
 
-The option [`--replay`](REPLAY.md) runs the code and the model with the exact input of a failed goal. It is the only part of py-fv that calls a function of the project, and only the command line can start it.
+The option [`--replay`](REPLAY.md) runs the code and the model with the exact input of a failed goal. [Generated tests](TESTS.md) run them with many inputs, but only for a case that requires them. No other part of py-fv calls a function of the project. Both use the same processes:
 
 ```
 checker ─▶ worker: describes the model ─▶ parameters and hashes
@@ -256,7 +278,7 @@ checker ─▶ worker: describes the model ─▶ parameters and hashes
 ```
 
 - **The checker** reads the input, compares its hash with the present model, and checks each argument. It accepts only a report that py-fv can write: the file has the form of the published schema, and each derived part is correct. A report about the present program must have exactly the goals of its translation, and each input must break its goal. No exact input of all files can break a proved goal. A hash says what a file is about, and not the name of its case, because two cases can have the same functions. So two files with the same hash must agree with each other. z3 calculates this in a process of its own, because it can stop its process if the memory is not enough. Only then the checker starts a function.
-- **A trial** is a new process for one function. In a replay, it calls the function one time. In a [generated test](TESTS.md), it calls the function one time for each input. It compiles the source again, compares the hashes of its files, limits its own resources, calls the function, and writes the outcome as its last step. It gives no outcome if the other function of the case starts too. In the second trial of a function, this check starts after all imports, because a module can call its own function there. An outcome is data: the exact type and value, or the class of the error. A dataclass must be exactly the one in its source file, because the checker can only compare its name. Its module must also have this class before the call, because a function can load a module two times. The second trial of a function also imports the other modules of the case, in the order of the proof. A change by another module then gives another outcome.
+- **A trial** is a new process for one function. In a replay, it calls the function one time. In a [generated test](TESTS.md), it calls the function one time for each input. It compiles the source again, compares the hashes of its files, limits its own resources, calls the function, and writes the outcome as its last step. It gives no outcome if the other function of the case starts too. In the second trial of a function, this check starts after all imports, because a module can call its own function there. An outcome is data: the exact type and value, or the class of the error. A dataclass must be exactly the one in its source file, because the checker can only compare its name. Its module must also have this class before the call, because a function can load a module two times. The second trial of a function also imports the other modules of the case, in the order of the proof. A change by another module then gives another outcome. A function can also depend on the modules that py-fv loads for its own work. So `plain.py` calls the function, and it only uses modules that Python always loads. In the first trial, it is exactly the Python that started py-fv. It loads py-fv after the last call, and then `trial.py` checks what happened. In the second trial, it has the settings of py-fv, and it loads py-fv before the project.
 - **The checker compares** the outcomes of two complete runs. It accepts only a complete answer of the correct trial.
 
 A replay can never improve a verdict. It confirms a failed goal, or shows a contradiction: if the program is the same and Python shows no difference, then py-fv itself, a solver or the environment has an error.
@@ -276,13 +298,13 @@ There are two situations:
 1. **The specification is the same.** Then the normal check has already proved the new code against the base model.
 2. **The specification is different.** Then a person must approve it, and the exit code is 3. For the reviewer, the checker also checks the new code with the old files of the specification, and shows any difference.
 
-A changed specification always needs approval, even if the new code agrees with the old specification. The reason is that this second proof can use the old types and helpers in the new code. Then it is not a proof about the exact new code, and the message names these files. If the old specification contains the file of the code itself, the checker makes no statement. It would compare the old code.
+A changed specification always needs approval, even if the new code agrees with the old specification. The reason is that this second proof can use the old types and helpers in the new code. Then it is not a proof about the exact new code, and the message names these files. If the old specification contains the file of the code itself, the checker makes no statement. It would compare the old code. The copy for this second proof has the links of the new version, and it checks the case that the base version registers. So the second proof can be impossible, for example if an old link led to the old specification, or if an old file is a folder now. The message says this.
 
-Section 5.1 explains why this list of files is complete. A program can change where Python searches for a module. So a worker imports each version (section 5.3), and does the same work for both. The base version is a real checkout, made with `git worktree`. It is the version in which the work on the branch started. If git finds more than one such version, or if the clone does not have the complete history, the check stops. So the checker also notices a new file that hides an old one, a link to another folder, a changed submodule, and a change of `sys.path`.
+Section 5.1 explains why this list of files is complete. A program can change where Python searches for a module. So a worker imports the models of each version (section 5.3), and it does the same work for both. The base version is a real checkout, made with `git worktree`. It is the version in which the work on the branch started. If git finds more than one such version, or if the clone does not have the complete history, the check stops. So the checker also notices a new file that hides an old one, a link to another folder, a changed submodule, and a change of `sys.path`.
 
 The checker cannot see one thing: git does not contain the environment of the CI job. Both versions run with the present environment, for example with the same `PYTHONPATH`. The [CI guide](CI.md) explains this limit.
 
-If the base version does not run, its meaning is not known. Then a person must approve the change.
+If the models of the base version do not run, their meaning is not known. Then a person must approve the change.
 
 The code and the model must be independent:
 
@@ -350,7 +372,7 @@ A proof makes example tests of the same calculation unnecessary. These tests sta
 6. **Python runs the `assert` lines.** The options `-O` and `-OO` remove them. py-fv rejects a dataclass with an `assert` if it runs with such an option itself. It cannot see how production runs. If production uses `-O`, validate the same rules in the callers, also if CI runs without it.
 7. **Nothing replaces functions at run time**, such as monkeypatching.
 
-The checker imports the modules that it checks, so their top-level code runs. With `--base`, this includes the base version. Do not use it on untrusted code.
+The checker imports the modules that it checks, so their top-level code runs. With `--base`, this includes the models of the base version. Do not use it on untrusted code.
 
 ## 9. Decisions
 
@@ -366,19 +388,21 @@ The checker imports the modules that it checks, so their top-level code runs. Wi
 | D8 | TLA+ operators are generated from the Python models for each run. | A state machine that people write two times can become different. A generated file in the repository can become outdated. |
 | D9 | TLC runs only with `--tla`. | TLC needs Java. Without the option, the output says `NOT CHECKED`. |
 | D10 | py-fv compares the source of each function with the code that Python compiled. | A proof about source text is worthless if Python runs something else. |
-| D11 | The process that imports the project only translates. | Code of the project could otherwise change the verdict or its output. The cost is one more start of Python for each run. |
+| D11 | The process that imports the project only translates. | Code of the project could otherwise change the verdict or its output. The cost is two more starts of Python for each run, and one more for each module of a case. These run at the same time. |
 | D12 | The text and the JSON report come from the same objects. | Nobody has to read a verdict from printed text. Text of the project could look like a verdict. |
 | D13 | The decision about a merge is a [pure function](GATE.md), separate from the checks. | Its rules can then be tested without a project or a solver. An approval is a fact for the decision, and never changes a result. |
 | D14 | An exact input is separate from the text for a person, and py-fv calculates the goal again with it. | A program must never read a printed value as code. The source of a value is then not important: z3 gives no value for a parameter that does not change the failure. |
-| D15 | A run of the functions needs its own option and the name of the case. | A proof runs no code of the project, and this must stay true. The project must not decide what runs. |
+| D15 | A replay needs its own option and the name of the case. | A proof runs no code of the project, and this must stay true. |
 | D16 | A saved input belongs to a hash of the model. | An input for another model says nothing. A person must decide about it, so py-fv stops and never ignores it. |
 | D17 | Generated tests have their own generator, and they do not use the translation. | Then an error in the translation cannot hide a difference. The generator is small, needs no other package, and gives the same inputs in each version of Python. |
+| D18 | A case says which methods it needs, and py-fv never changes a method. | A failed proof with 1000 equal samples is still a failed proof. If a project wants a weaker check, its registration must say it, and a person reviews this change. |
+| D19 | For a model without a proof, py-fv compares all files that it imports. If its text uses something outside these files and a fixed list of Python modules, a person must always look at it. | The proof knows the meaning of each line, and a test does not. An additional review is better than a wrong `MODEL UNCHANGED`. A run shows only some of the ways to use a file, and it depends on the inputs, their order and the folder. A text does not. |
 
 D1 to D3 replace the design of draft v0.2, which used annotations in the code and specs in the language of each prover.
 
 ## 10. Status and next steps
 
-The prototype covers sections 3 to 6 with z3 and cvc5. It proves the checkout and job examples and rejects the wrong edits in `tests/test_edits.py` and `tests/test_jobs.py`. It also checks the job queue with TLA+.
+The prototype covers sections 3 to 6 with z3 and cvc5. It proves the checkout and job examples and rejects the wrong edits in `tests/test_edits.py` and `tests/test_jobs.py`. It also checks the job queue with TLA+. A case can require [generated tests](TESTS.md) for code that the proof does not support.
 
 | Step | Content | Why |
 | --- | --- | --- |

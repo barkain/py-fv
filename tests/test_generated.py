@@ -3,16 +3,19 @@
 import hashlib
 import json
 import random
+import subprocess
 import sys
 from collections.abc import Sequence
+from os import utime
 from pathlib import Path
+from py_compile import compile as compile_file
 from typing import Any
 
 import pytest
-from projects import BILLING, CASE, DEFECT, edit, pyfv, report_of, write_case
+from projects import BILLING, CASE, DEFECT, edit, log_line, pyfv, report_of, write_case
 
 from pyfv import gate, testing
-from pyfv.config import Case, read_cases
+from pyfv.config import read_cases
 from pyfv.gate import Action, Evidence, Facts, Obligation, Reason
 from pyfv.generator import (
     LONGEST,
@@ -27,10 +30,13 @@ from pyfv.generator import (
     weight,
 )
 from pyfv.inputs import Input, read_inputs
-from pyfv.replay import TrialError
+from pyfv.limits import LARGEST_FILE
+from pyfv.replay import TrialError, run_both
+from pyfv.reporting import generated_as_json
 from pyfv.snapshot import Tree
-from pyfv.testing import GeneratedRun, as_data, run_tests
+from pyfv.testing import GeneratedRun, run_tests
 from pyfv.witness import Argument, Parameter, arguments_in
+from pyfv.worker import Identity
 
 WAY = "positional_or_keyword"
 DIGEST = "0d2c45fe23827918ff4d210a214bdd2033d87fcca26209997566a136d7e9eefa"
@@ -251,7 +257,7 @@ def test_code_that_the_proof_does_not_support(tmp_path: Path) -> None:
 def test_a_run_again_from_the_data_of_a_failure(tmp_path: Path) -> None:
     """The report has the exact input. The seed is not necessary, and not sufficient."""
     wrong = run_case(tmp_path / "project", STRIP.format(""), LABEL)
-    [finding] = json.loads(json.dumps(as_data(wrong)))["findings"]
+    [finding] = json.loads(json.dumps(generated_as_json(wrong)))["findings"]
     row = arguments_in(finding["arguments"])
     given = Input("saved.json", "f", None, None, CASE, row, expected=finding["model"])
     plan = Plan(samples=1, max_attempts=1, seed=7)
@@ -384,6 +390,131 @@ def test_each_reason_stays(tmp_path: Path) -> None:
     assert len(found.sample.rows) < 99
 
 
+# --- A run as in production ------------------------------------------------------------------
+
+TEXT = "def f(text: str) -> str:\n    return "
+QUOTED = f"from urllib.parse import quote\n{TEXT}quote(text)"
+
+
+@pytest.mark.parametrize(
+    ("code", "outcome", "reason"),
+    [
+        (f"import urllib\n{TEXT}urllib.parse.quote(text)", "MISMATCH", "raises AttributeError"),
+        (
+            f"def g(text):\n    import urllib\n    return urllib.parse.quote(text)\n{TEXT}g(text)",
+            "MISMATCH",
+            "raises AttributeError",
+        ),
+        (
+            f"import urllib\nquote = urllib.parse.quote\n{TEXT}quote(text)",
+            "ERROR",
+            "Cannot import implementation: AttributeError",
+        ),
+    ],
+)
+def test_a_missing_import(tmp_path: Path, code: str, outcome: str, reason: str) -> None:
+    """py-fv itself loads `urllib.parse`, and the model does it too. The code must do it itself."""
+    found = run_case(tmp_path / "project", code, QUOTED)
+    assert (found.outcomes, found.ok) == ((outcome,), False)
+    assert reason in found.findings[0].reason
+
+
+LATE = 'import urllib\nparse = getattr(urllib, "parse", None)\nimport urllib.parse\n'
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        f"import sys\n{TEXT}text if 'ssl' in sys.modules else ''",  # py-fv loads this module
+        f"{LATE}{TEXT}text if parse else ''",  # the last import comes too late
+    ],
+)
+def test_a_result_that_only_exists_with_pyfv(tmp_path: Path, code: str) -> None:
+    found = run_case(tmp_path / "project", code, f"{TEXT}text", Plan(samples=5))
+    assert (found.outcomes, found.replay) == (("MISMATCH",), "unstable")
+    assert found.findings[0].reason.startswith("the code returns '', and then it returns")
+    turned = run_case(tmp_path / "turned", f"{TEXT}text", code, Plan(samples=5))
+    assert turned.outcomes == ("MISMATCH",)
+    assert turned.findings[0].reason.startswith("the model returns ''")
+
+
+def test_code_that_calls_the_model_only_in_production(tmp_path: Path) -> None:
+    code = f"import urllib\nfrom reference import f as other\n{TEXT}"
+    code += "text if hasattr(urllib, 'parse') else other(text)"
+    found = run_case(tmp_path, code, f"{TEXT}text")
+    assert found.outcomes == ("ERROR",)
+    assert "it uses the other function" in found.findings[0].reason
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        "import urllib.parse",
+        "import urllib, urllib.request",  # it loads `urllib.parse` too
+        "import inspect, urllib.parse\nimport importlib\nimportlib.machinery.ModuleSpec",
+        # In Python 3.12, `typing` needs `collections.abc`, and only its own import loads it.
+        "import collections, urllib.parse\ndef g():\n    import typing\n"
+        "    assert typing.get_args(list[int]) == (int,)",
+    ],
+)
+def test_an_import_in_another_module(tmp_path: Path, start: str) -> None:
+    """The module that the code needs is there, because another `import` loads it."""
+    call = "g() or " if "def g" in start else ""
+    code = f"{start}\n{TEXT}{call}urllib.parse.quote(text)"
+    assert run_case(tmp_path / "project", code, QUOTED).outcomes == ("TESTED",)
+
+
+def test_old_bytecode(tmp_path: Path) -> None:
+    """Python uses the file in `__pycache__` if the source has the same size and time."""
+    project = write_case(tmp_path, f"{TEXT}'old'", f"{TEXT}'new'")
+    file = project / "implementation.py"
+    time = file.stat().st_mtime
+    compile_file(str(file))
+    file.write_text(f"{TEXT}'new'")
+    utime(file, (time, time))
+    assert printed(project, "implementation.f('')") == "old"
+    assert run_tests(tree_of(project), CASE, SMALL).outcomes == ("TESTED",)
+
+
+def test_each_process_has_limits(tmp_path: Path) -> None:
+    limits = tmp_path / "limits"
+    code = "import resource\nkinds = resource.RLIMIT_FSIZE, resource.RLIMIT_CORE\n"
+    code += log_line(limits, "[resource.getrlimit(kind)[0] for kind in kinds]")
+    found = run_case(tmp_path / "project", f"{code}{TEXT}text", f"{TEXT}text")
+    assert found.outcomes == ("TESTED",)
+    # Two processes for the code, one that reads the types, and one of the model.
+    assert limits.read_text().splitlines() == [f"[{LARGEST_FILE}, 0]"] * 4
+
+
+def printed(project: Path, value: str) -> str:
+    """Return a value from a usual start of Python."""
+    (project / "main.py").write_text(f"import implementation\nprint({value}, end='')\n")
+    command = [sys.executable, "-B", str(project / "main.py")]
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+
+def test_the_first_process_is_like_production(tmp_path: Path) -> None:
+    """If it loaded only one more module, then a missing `import` of it could work."""
+    code = f"import sys\nmodules, path = sorted(sys.modules), [*sys.path]\n{TEXT}"
+    code += "repr({'': modules, 'path': path, 'later': sorted(sys.modules)}[text])"
+    tree = tree_of(write_case(tmp_path, code, code))
+    domain = testing.read_domain(tree, CASE, 20)
+    rows = [(Argument("text", WAY, value),) for value in ("", "path", "later")]
+    identity = Identity(files=domain.files, functions=domain.functions)
+    first = run_both(tree, CASE, identity, rows, lambda: 20)
+    modules, path, later = (code["returned"]["value"] for _, code in first)
+    assert modules == printed(tmp_path, "implementation.f('')")
+    assert path == repr([*tree.search_path])
+    assert later == modules
+
+
+def test_a_class_that_pyfv_does_not_know(tmp_path: Path) -> None:
+    start = "from dataclasses import make_dataclass\nResult = make_dataclass('Result', ['x'])\n"
+    model = f"{start}def f(x: int) -> int:\n    return Result(x)"
+    [finding] = run_case(tmp_path, NUMBER + "return x", model).findings
+    assert (finding.outcome, finding.is_unstable) == ("MODEL_ERROR", False)
+
+
 # --- A run that is not complete --------------------------------------------------------------
 
 
@@ -422,7 +553,8 @@ def test_each_reason_stays(tmp_path: Path) -> None:
     ],
 )
 def test_a_run_without_a_conclusion(tmp_path: Path, code: str, model: str, reason: str) -> None:
-    found = run_case(tmp_path / "project", code, model, Plan(samples=50, seconds=3))
+    seconds = 6 if "while" in code else 60  # only an endless function needs the complete time
+    found = run_case(tmp_path / "project", code, model, Plan(samples=50, seconds=seconds))
     assert (found.outcomes, found.sample, found.regressions) == (("ERROR",), None, 0)
     assert reason in found.findings[0].reason
 
@@ -525,13 +657,3 @@ def test_only_a_complete_run_can_pass(outcome: str, replay: str) -> None:
     assert found.outcomes == (outcome,)
     assert decision(found).action is not Action.ELIGIBLE
     assert GeneratedRun(Plan(), ()).outcomes == ("ERROR",), "nothing ran"
-
-
-def test_the_command_cannot_start_it(tmp_path: Path) -> None:
-    """It needs a protected registration first."""
-    project = write_case(tmp_path / "project", NUMBER + "return x", NUMBER + "return x")
-    edit(project / "pyproject.toml", '"reference:f"', '"reference:f", require = ["test"]')
-    run = pyfv(project)
-    assert (run.returncode, "require" in run.stderr) == (2, True)
-    assert "TESTED" not in pyfv(project, "--help").stdout
-    assert not hasattr(Case("a:f", "b:f"), "require")

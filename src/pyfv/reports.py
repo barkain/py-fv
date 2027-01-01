@@ -12,7 +12,7 @@ from itertools import chain
 from typing import Any
 
 from pyfv.base import Comparison, OldModel, Summary
-from pyfv.config import Case
+from pyfv.config import PROVE, TEST, Case
 from pyfv.evaluation import Question, evaluate
 from pyfv.proving import Report, Translation, name_of_goal
 from pyfv.schema import REPORT, check_form
@@ -29,15 +29,26 @@ from pyfv.witness import (
 )
 
 NOT_RUN, SKIPPED, NOT_CHECKED = "NOT RUN", "SKIPPED", "NOT CHECKED"
+NOT_TESTED, TESTED = "NOT TESTED", "TESTED"
 WITHOUT_GOALS = ("NOT TRANSLATABLE", NOT_CHECKED)
-SUCCESSES = ("PROVED", "CHECKED")
+SUCCESSES = ("PROVED", "CHECKED", TESTED)
 DID_NOT_RUN = "the proof did not run"
 HASHES = "the fingerprints of two cases do not agree with their functions"
-METHODS = {"case": "prove", "system": "tlc"}
+METHODS = (PROVE, TEST, "tlc", "replay")
 RESULTS = {  # the fields of a check that ran
+    *("outcomes", "confirmation", "plan", "generator_version", "sample", "findings"),
     *("reason", "goal_count", "goals", "not_compared"),
     *("states", "checks_deadlock", "details", "omitted_details"),
 }
+
+
+@dataclass(frozen=True, slots=True)
+class FailedTest:
+    """A generated test in a report that did not succeed."""
+
+    name: str
+    functions: Case
+    problem: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,30 +104,36 @@ def proofs_in(report: dict[str, Any]) -> list[Proof]:
     require(options.get("save") is None, "the option --save needs --replay")
     names = [(subject["kind"], subject["name"]) for subject in report["subjects"]]
     require(len({*names}) == len(names), "a case or a system appears two times")
-    proofs, summaries = list[Proof](), list[str]()
+    proofs, results = list[Proof](), list[tuple[tuple[str, str], str]]()
     for (kind, name), subject in zip(names, report["subjects"], strict=True):
         only = options["only"]
         require(only in (None, name), f"{name}: the run was only about {only}")
         require(subject["project"] == run["project"], f"{name}: it belongs to another project")
-        methods = subject["methods"].keys() & {*METHODS.values(), "replay"}
-        require(methods == {METHODS[kind]}, f"{name}: a {kind} has only the method {METHODS[kind]}")
+        methods = subject["methods"].keys() & {*METHODS}
+        is_correct = methods == {*subject["required"]}
+        require(is_correct, f"{name}: the methods are not the required ones")
         has_hashes = kind == "case" and not is_old
         require(("fingerprints" in subject) == has_hashes, f"{name}: fingerprints is not correct")
-        result = subject["methods"][METHODS[kind]]
-        summaries.append(result["summary"])
-        if result["summary"] in (NOT_RUN, SKIPPED):
-            require(RESULTS.isdisjoint(result), f"{name}: it has results, but it did not run")
-            hashes = subject.get("fingerprints", {})
-            require(not any(hashes.values()), f"{name}: it has hashes, but it did not run")
-        elif kind == "system":
-            check_system(name, result)
-        if kind == "case":
-            proofs.append(proof_in(name, subject, result, is_old=is_old))
-        is_skipped = kind == "system" and not options["tla"]  # only a system can be skipped
-        require((summaries[-1] == SKIPPED) == is_skipped, f"{name}: the summary is not correct")
+        own = [(method, subject["methods"][method]) for method in subject["required"]]
+        for method, result in own:
+            results.append(((kind, name), result["summary"]))
+            if result["summary"] in (NOT_RUN, SKIPPED):
+                require(RESULTS.isdisjoint(result), f"{name}: it has results, but it did not run")
+            elif method == "tlc":
+                check_system(name, result)
+            elif method == TEST:
+                check_tests(name, result)
+            if method == PROVE:
+                proofs.append(proof_in(name, subject, result, is_old=is_old))
+            is_skipped = kind == "system" and not options["tla"]  # only a system can be skipped
+            is_correct = (result["summary"] == SKIPPED) == is_skipped
+            require(is_correct, f"{name}: the summary is not correct")
+        has_run = any(result["summary"] not in (NOT_RUN, SKIPPED) for _, result in own)
+        hashes = subject.get("fingerprints", {})
+        require(has_run or not any(hashes.values()), f"{name}: it has hashes, but it did not run")
     check_hashes(proofs)
-    check_issues(report, names, summaries)
-    check_end(report, names, summaries, is_old=is_old)
+    check_issues(report, names, results)
+    check_end(report, names, [summary for _, summary in results], is_old=is_old)
     return proofs
 
 
@@ -155,8 +172,23 @@ def check_system(name: str, result: dict[str, Any]) -> None:
     require(found == {is_ok}, f"{name}: only a complete search has states")
 
 
+def check_tests(name: str, result: dict[str, Any]) -> None:
+    """Calculate the summary again. The results of the single inputs are not in the report."""
+    outcomes, sample = result["outcomes"], result["sample"]
+    is_correct = outcomes == [*dict.fromkeys(f["outcome"] for f in result["findings"])]
+    if outcomes == [TESTED]:
+        has_inputs = sample is not None and sample["unique"] > 0
+        is_correct = not result["findings"] and has_inputs and result["confirmation"] == "none"
+    require(is_correct and bool(outcomes), f"{name}: the findings do not give these outcomes")
+    failure = NOT_TESTED if "ERROR" in outcomes else "FAILED"
+    summary = TESTED if outcomes == [TESTED] else failure
+    require(result["summary"] == summary, f"{name}: the summary must be {summary}")
+
+
 def check_issues(
-    report: dict[str, Any], names: Sequence[tuple[str, str]], summaries: Sequence[str]
+    report: dict[str, Any],
+    names: Sequence[tuple[str, str]],
+    results: Sequence[tuple[tuple[str, str], str]],
 ) -> None:
     """Compare each reason for the exit code 2 with the results that it names."""
     found = [
@@ -165,11 +197,13 @@ def check_issues(
     ]
     for code, items in found:
         require({*items} <= {*names}, f"the issue {code} names a case or a system without a result")
-    results = zip(names, summaries, strict=True)
     trivial = [name for name, summary in results if summary == NOT_CHECKED]
     named = [items for code, items in found if code == "not_independent"]
     is_correct = named == ([trivial] if trivial else [])
     require(is_correct, f"the issues do not agree with the summary {NOT_CHECKED}")
+    untested = [[name] for name, summary in results if summary == NOT_TESTED]
+    is_correct = untested == [items for code, items in found if code == "not_tested"]
+    require(is_correct, f"the issues do not agree with the summary {NOT_TESTED}")
 
 
 def check_end(
@@ -266,6 +300,16 @@ def proof_in(name: str, subject: dict[str, Any], result: dict[str, Any], *, is_o
     has_program = specification is not None and result["summary"] != "NOT TRANSLATABLE"
     require((program is not None) == has_program, f"{name}: the fingerprints are not complete")
     return Proof(name, case, report, problem, specification, program)
+
+
+def failed_tests_in(report: dict[str, Any]) -> list[FailedTest]:
+    """Return each required test without a success. `proofs_in` must have accepted the report."""
+    reason = "the generated tests did not succeed, and --replay cannot use their inputs yet"
+    return [
+        FailedTest(subject["name"], functions_in(subject["references"]), reason)
+        for subject in report["subjects"]
+        if TEST in subject["required"] and subject["methods"][TEST]["summary"] != TESTED
+    ]
 
 
 def functions_in(references: dict[str, Any]) -> Case:

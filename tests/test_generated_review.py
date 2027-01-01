@@ -17,9 +17,11 @@ from pyfv import replay, testing
 from pyfv.gate import Action
 from pyfv.generator import LONGEST, Plan, Row, smaller, weight
 from pyfv.inputs import Input
+from pyfv.plain import CHANGED
 from pyfv.replay import TrialError
+from pyfv.reporting import generated_as_json
 from pyfv.source import read
-from pyfv.testing import as_data, run_tests
+from pyfv.testing import run_tests
 from pyfv.trial import identities_of
 from pyfv.witness import Argument, Parameter
 
@@ -62,12 +64,11 @@ folder = tempfile.TemporaryDirectory()
 pathlib.Path(folder.name, "made.py").write_text(text)
 sys.path.insert(0, folder.name)
 from made import twice""",
-    "new file": TEXT
-    + """import pathlib
+}
+NEW_FILE = f"""{TEXT}import pathlib
 pathlib.Path(__file__).with_name("new.py").write_text(text)
 pathlib.Path(__file__).with_name("new.py").replace("tools/shared.py")
-from tools.shared import twice""",
-}
+from tools.shared import twice"""
 SHARED = "def twice(x):\n    return 2 * x\n\n\ncalc = None\n"
 
 
@@ -133,6 +134,17 @@ def test_a_shared_function_without_a_normal_import(
     found = run_case(tmp_path, code, model, ONE)
     assert found.outcomes == (("ERROR",) if is_equal else ("ERROR", "MISMATCH"))
     assert found.findings[0].reason.startswith("the model uses twice in ")
+    assert decision(found).action is Action.HOLD
+
+
+def test_a_shared_function_in_a_new_file(tmp_path: Path) -> None:
+    """The import of the model replaces the file. Then no function runs."""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools/shared.py").write_text(SHARED)
+    code = "from tools.shared import twice\n" + NUMBER + "return twice(x)"
+    found = run_case(tmp_path, code, f"{NEW_FILE}\n\n\n" + NUMBER + "return twice(x) + 1", ONE)
+    assert found.outcomes == ("ERROR",)
+    assert found.findings[0].reason.startswith(f"{CHANGED}: new.py, tools/shared.py. ")
     assert decision(found).action is Action.HOLD
 
 
@@ -498,7 +510,7 @@ def test_a_very_large_domain(tmp_path: Path) -> None:
     function = f"{TYPES}type N = Annotated[int, Ge(0), Le(10**550)]\ndef f({names}) -> int:\n"
     found = run_case(tmp_path, function + "    return 0", function + "    return 0", ONE)
     assert found.outcomes == ("TESTED",)
-    assert json.loads(json.dumps(as_data(found)))["sample"]["domain_size"] is None
+    assert json.loads(json.dumps(generated_as_json(found)))["sample"]["domain_size"] is None
 
 
 def test_the_function_itself_has_limits(tmp_path: Path) -> None:

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from conftest import MakeModule
+from projects import log_line
 from test_versions import CASE, Files, Repository, charge
 
 import pyfv
@@ -115,9 +116,10 @@ def test_the_new_version_does_not_change_the_old_one(tmp_path: Path, text: str) 
     repository = Repository(tmp_path / "repository")
     files = {"old/fee.py": charge(1), "new/fee.py": charge(2), "impl.py": charge(1)}
     head = "import start\n"
-    registration = CASE.format("fee").replace("impl:", "entry:")
-    entry = f"{head}from impl import charge\n"
-    files |= {"pyproject.toml": registration, "entry.py": entry, "start.py": text.format("old")}
+    registration = CASE.format("model").replace("impl:", "entry:")
+    entry, model = (f"{head}from {name} import charge\n" for name in ("impl", "fee"))
+    files |= {"pyproject.toml": registration, "entry.py": entry, "model.py": model}
+    files["start.py"] = text.format("old")
     repository.commit(files)
     code, output = repository.check()
     assert (code, "MODEL UNCHANGED" in output) == (0, True), output
@@ -146,7 +148,7 @@ def test_the_checker_never_imports_the_project(tmp_path: Path, options: list[str
     repository = Repository(tmp_path / "repository")
     files = {"pyproject.toml": CASE.format("policy"), "policy.py": charge(1)}
     log = tmp_path / "log"
-    note = f"import os\nopen({str(log)!r}, 'a').write(str(os.getpid()) + '\\n')\n"
+    note = log_line(log, "os.getpid()")
     repository.commit({**files, "impl.py": note + charge(1)})
     repository.add({"policy.py": charge(1).replace("+ 1", "+ 1 + 0")})
     script = f"""
@@ -163,7 +165,8 @@ print([code, os.getpid(), [place for place in places if {str(tmp_path)!r} in pla
     assert (code, imported) == (3 if options else 0, []), result.stdout
     used = log.read_text().split()
     assert str(process) not in used
-    assert len(used) == len(set(used)) == (3 if options else 1)  # also: new code, old model
+    count = 6 if options else 3  # also three processes with the old model
+    assert len(used) == len(set(used)) == count
 
 
 def test_an_installed_module_in_the_place_of_the_model(tmp_path: Path) -> None:
@@ -210,8 +213,12 @@ def test_a_program_that_continues_does_not_stop_the_check(tmp_path: Path) -> Non
     repository.commit({**files, "impl.py": charge(1)})
     command = [sys.executable, "-B", "-m", "pyfv.cli", ".", "--base", "HEAD"]
     with (tmp_path / "output").open("w") as output:
-        result = subprocess.run(command, cwd=repository.root, stdout=output, timeout=30)
-    assert result.returncode == 0
+        result = subprocess.run(
+            command, cwd=repository.root, stdout=output, stderr=output, timeout=30
+        )
+    assert result.returncode == 2
+    text = "the import of the project starts another program: subprocess.Popen sleep. "
+    assert text in (tmp_path / "output").read_text()
 
 
 def test_a_thread_that_continues_does_not_stop_the_check(tmp_path: Path) -> None:
@@ -223,9 +230,11 @@ def test_a_thread_that_continues_does_not_stop_the_check(tmp_path: Path) -> None
 
 
 @pytest.mark.skipif(os.name != "posix", reason="uses signals")
-def test_a_signal_stops_the_complete_check(tmp_path: Path) -> None:
+@pytest.mark.parametrize("condition", ["True", "'pyfv' not in sys.modules"])
+def test_a_signal_stops_the_complete_check(tmp_path: Path, condition: str) -> None:
     """For example, `timeout 60 pyfv .` must not leave a process that continues to work."""
-    wait = "import os, time\nopen('started', 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+    wait = "open('started', 'w').write(str(os.getpid())), time.sleep(60)"
+    wait = f"import os, sys, time\nif {condition}: {wait}\n"
     files = {"pyproject.toml": CASE.format("policy"), "policy.py": charge(1)}
     write(tmp_path, {**files, "impl.py": wait + charge(1)})
     command = [sys.executable, "-B", "-m", "pyfv.cli", "."]
@@ -371,8 +380,11 @@ def test_files_with_the_names_of_libraries(
 
 KILL = """
 import os, signal
-parent = os.getppid()
-os.kill(parent, signal.SIGKILL)
+try:  # only one of the workers can do this, because the others then have another parent
+    os.close(os.open("killed", os.O_CREAT | os.O_EXCL))
+except FileExistsError:
+    os._exit(1)
+os.kill(os.getppid(), signal.SIGKILL)
 """
 OUTPUT = {
     "closes all files": "import os\nos.closerange(0, 64)\n",

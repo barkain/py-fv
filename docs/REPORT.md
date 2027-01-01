@@ -38,6 +38,8 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 | Question | Answer in the report |
 | --- | --- |
 | Is the code proved? | `methods.prove.summary` is `PROVED`. |
+| Did the generated tests succeed? | `methods.test.summary` is `TESTED`. See [The result of generated tests](#the-result-of-generated-tests). |
+| Which methods does the case need? | `required`. `methods` contains exactly these methods, and also `replay` after `--replay`. |
 | Which goal failed? | The entries of `methods.prove.goals` with a `status` other than `proved`. The text form shows equal failures only one time, but this list contains all of them. If the list is empty, `reason` says why. |
 | For which input did the goal fail? | `witness` of this goal. See [The witness of a failed goal](#the-witness-of-a-failed-goal). |
 | Did TLC check the system? | `methods.tlc.summary` is `CHECKED`. `SKIPPED` means that `--tla` is missing. |
@@ -85,14 +87,29 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 - **An old report has no `witness`, no `is_result` and no `result_path`.** Then treat the input as `unavailable`.
 - **Check the arguments before you use them.** `arguments_from` in [`witness.py`](../src/pyfv/witness.py) does this. It needs the parameters of the approved model, and rejects each other name, type, order or form. The option `--replay` does all of this for you.
 
+## The result of generated tests
+
+A case with `require = ["test"]` has [generated tests](TESTS.md), and `methods.test` contains the result:
+
+| Field | Content |
+| --- | --- |
+| `summary` | `TESTED`, `FAILED`, or `NOT TESTED` if a part of the run is missing. |
+| `outcomes` | Each different [result](TESTS.md#the-results). `TESTED` is always alone. |
+| `confirmation` | The fact `replay` for the [strict rules](GATE.md). |
+| `plan`, `generator_version` | The complete plan, also with the default values. The same plan and version give the same inputs. |
+| `sample` | How many inputs ran. It is `null` if not all of them ran. |
+| `findings` | One example for each kind of problem: the outcome, the reason, the input, and what both functions did. `original` is the input of the plan, if `arguments` is a simpler one. |
+
+`TESTED` is only about these inputs. So it is not enough if `required` also contains `prove`.
+
 ## The result of a replay
 
-With [`--replay`](REPLAY.md), `methods.replay` contains the result, and `methods.prove.summary` is always `NOT RUN`.
+With [`--replay`](REPLAY.md), `methods.replay` contains the result, and the summary of each required method is `NOT RUN`.
 
 | Field | Content |
 | --- | --- |
 | `summary` | `SAME RESULTS`, `DIFFERENT RESULTS` or `NO CONCLUSION`. One difference is enough for `DIFFERENT RESULTS`. So look at each input. |
-| `inputs` | One entry for each goal of a report that is not proved, and for each saved input. If the proof failed without any goal, there is one entry without a `goal`. `outcome` is one of the [results](REPLAY.md#the-result-for-each-input). `model` and `code` contain what the functions did. |
+| `inputs` | One entry for each goal of a report that is not proved, and for each saved input. If the proof failed without any goal, or if a generated test in the report did not succeed, there is one entry without a `goal`. `outcome` is one of the [results](REPLAY.md#the-result-for-each-input). `model` and `code` contain what the functions did. |
 | `inputs[].confirms_goal` | `true` if this input shows the failure of exactly this goal, for exactly the program of the report. |
 | `confirmation` | The fact `replay` for the [strict rules](GATE.md). It is `confirmed` only if `confirms_goal` is `true` for each entry. It says nothing about the end of the run. So also look at `exit_code` and `issues`. |
 | `reports` | Each JSON report that gave an input, with its SHA-256 hash. The confirmation is only about these files. A report that says that the case is proved is not in the list. |
@@ -109,15 +126,16 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 | `project_not_found` | The folder of the project does not exist. |
 | `invalid_registration` | `pyproject.toml` contains an error. |
 | `no_match` | No case or system has the name after `--only`, or nothing is registered. |
-| `program_error` | Python cannot import the project, or the project stops its process, also after the answer. Or the answer is not complete. With `--replay`, the import can also need too much time. |
+| `program_error` | Python cannot import the project, or the project stops its process, also after the answer. Or the answer is not complete. Or the import [changes a file or starts a program](DESIGN.md#53-the-project-never-decides-the-verdict): then the processes could load different files. With `--replay`, the import can also need too much time. |
 | `not_independent` | The code and the model of a case use each other. |
-| `tool_error` | TLC cannot run, for example because Java is missing. |
+| `not_tested` | The generated tests of a case are not complete. `findings` contains the reason. |
+| `tool_error` | TLC cannot run, for example because Java is missing. Or the generated tests cannot start, for example on Windows. Or py-fv stopped, because it has a mistake: then the message starts with `py-fv stopped`. |
 | `base_unavailable` | The comparison with `--base` is not possible. |
 | `nothing_checked` | No selected case or system was checked. Or the path after `--replay` has no input for the case. |
 | `invalid_input` | A file after `--replay` does not exist or is not valid. Or its functions do not belong to its hashes or to its case. Or a report contradicts the present program: it has other goals, an input does not break its goal, an input breaks a proved goal, or another report refutes it. Or two files contradict each other. Or a file about the present model has arguments or result fields that this model cannot have. Or a saved input names a goal that did not fail for its arguments. |
 | `incomplete_replay` | At least one input is `stale` or `failed`. |
 | `not_saved` | The path after `--save` is not a folder, or py-fv cannot read or write it. Or a file with the new name exists, but it is not a saved input. |
-| `replay_unavailable` | `--replay` does not work on Windows. |
+| `replay_unavailable` | `--replay` does not work on Windows. It also needs a case that requires a proof. |
 
 ## Limits of version 1
 

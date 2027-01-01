@@ -19,6 +19,7 @@ from projects import (
     CASE,
     DEFECT,
     DOCS,
+    NOT_READ,
     ORIGIN,
     RUN,
     SAVED,
@@ -34,19 +35,12 @@ from projects import (
     write_case,
 )
 
-from pyfv import gate, inputs
+from pyfv import gate, inputs, plain
 from pyfv import replay as module
 from pyfv.config import Case
 from pyfv.inputs import Input, InputError, Source, key_of, save
-from pyfv.outcome import (
-    OutcomeError,
-    check_outcome,
-    is_comparable,
-    is_different,
-    raised,
-    returned,
-    shown,
-)
+from pyfv.outcome import check_outcome, is_comparable, is_different, shown
+from pyfv.plain import OutcomeError, raised, returned
 from pyfv.proving import Report
 from pyfv.replay import (
     Answer,
@@ -250,11 +244,15 @@ X = Parameter("x", "x", "positional_or_keyword", "int")
 HASH = "0" * 64
 
 
-def run_code(folder: Path, code: str, model: str = MODEL, *, seconds: int = 20) -> Item:
+def run_code(
+    folder: Path, code: str, model: str = MODEL, *, seconds: int = 20, **others: str
+) -> Item:
     """Run both functions with `x = 1`, also if py-fv cannot translate them."""
     project = write_case(folder.resolve(), code, model)
     files = {}
-    for name in ("implementation", "reference"):
+    for name, text in others.items():
+        (project / f"{name}.py").write_text(text)
+    for name in ("implementation", "reference", *others):
         file = project / f"{name}.py"
         files[name] = str(file), fingerprint(file.read_bytes(), is_python=True)
     tree = Tree(project, project, frozenset(), (str(project), *sys.path), project)
@@ -404,6 +402,90 @@ def test_code_that_py_fv_cannot_translate(tmp_path: Path) -> None:
     assert outcomes(report_of(project, "--only", "f", "--replay", "saved")) == ["equal"]
 
 
+def test_code_with_a_missing_import(tmp_path: Path) -> None:
+    """py-fv itself loads `urllib.parse`. In production, the code must do this itself."""
+    code = "import urllib\n\n\ndef f(x: int) -> int:\n    return x if urllib.parse else 0\n"
+    item = run_code(tmp_path / "project", code)
+    reason = "the code raises AttributeError, and then it returns 1"
+    assert (item.outcome, item.reason) == ("unstable", reason)
+    item = run_code(tmp_path / "next", code.replace("import urllib", "import urllib.parse"))
+    assert item.outcome == "equal"
+
+
+WITHOUT_PARSE = "import importlib, records, urllib\n\n\ndef f(x: int) -> records.Result:\n"
+RESULT = (
+    "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Result:\n    x: int\n"
+)
+
+
+@pytest.mark.parametrize("condition", ["not hasattr(urllib, 'parse')", "hasattr(urllib, 'parse')"])
+def test_a_class_that_is_not_always_the_same(tmp_path: Path, condition: str) -> None:
+    """In only one process, the code makes the class again. Then nothing is equal to its records."""
+    code = f"    if {condition}:\n        importlib.reload(records)\n    return records.Result(x)\n"
+    model = "from records import Result\n\n\ndef f(x: int) -> Result:\n    return Result(x)\n"
+    item = run_code(tmp_path / "project", WITHOUT_PARSE + code, model, records=RESULT)
+    assert item.outcome == "failed"
+    assert "it is not certain that both functions use the same records.Result" in str(item.reason)
+
+
+@pytest.mark.parametrize("fallback", ["reference.f(x)", "0"])
+def test_code_that_calls_the_model_only_in_production(tmp_path: Path, fallback: str) -> None:
+    code = "import urllib\n\n\ndef f(x: int) -> int:\n    import reference\n    try:\n"
+    code += "        return x if urllib.parse else 0\n    except AttributeError:\n"
+    code += f"        return {fallback}\n"
+    item = run_code(tmp_path / "project", code)
+    is_independent = fallback == "0"
+    assert item.outcome == ("unstable" if is_independent else "failed")
+    assert ("it uses the other function" in str(item.reason)) is not is_independent
+
+
+@pytest.mark.parametrize(
+    ("frames", "model", "expected"),
+    [
+        (sys.getrecursionlimit() - 5, "0", "unstable"),  # in a small program, this is a difference
+        (sys.getrecursionlimit() - 5, "1", "unstable"),
+        (sys.getrecursionlimit() - 60, "1", "unstable"),  # other functions can call this one
+        (sys.getrecursionlimit() - 200, "1", "equal"),
+        (sys.getrecursionlimit() * 2, "0", "equal"),
+    ],
+)
+def test_the_recursion_limit(tmp_path: Path, frames: int, model: str, expected: str) -> None:
+    code = "def g(n):\n    return g(n - 1) if n else 1\n\n\ndef f(x: int) -> int:\n    try:\n"
+    code += f"        return g({frames})\n    except RecursionError:\n        return 0\n"
+    assert run_code(tmp_path / "project", code, CODE.format(model)).outcome == expected
+
+
+def test_a_thread_without_an_end(tmp_path: Path) -> None:
+    start = "import threading, time\nthreading.Thread(target=time.sleep, args=(60,)).start()\n"
+    assert run_code(tmp_path / "project", start + CODE.format("x"), seconds=10).outcome == "equal"
+
+
+def test_a_module_that_needs_pyfv(tmp_path: Path) -> None:
+    code = "import sys\n\nif 'pyfv' not in sys.modules:\n    raise ImportError('alone')\n\n\n"
+    item = run_code(tmp_path / "project", code + CODE.format("x"))
+    reason = "the code: Cannot import implementation: ImportError: alone"
+    assert (item.outcome, item.reason) == ("failed", reason)
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        "import warnings\nwarnings.simplefilter('error')",
+        "import sys\nsys.setrecursionlimit(60)",
+        "import sys\nsys.path.append('/no/folder')",
+        "import sys\nsys.pycache_prefix = '/no/folder'",
+        "import os\nos.chdir('/')",
+        # A hook that does not permit other modules. Some tools change each module in this way.
+        "import sys\nclass Hook:\n    @staticmethod\n    def find_spec(name, *_):"
+        "\n        assert name in ('implementation', 'reference')\nsys.meta_path.insert(0, Hook)",
+        "import sys\nsys.stdout = sys.stderr = None",
+    ],
+)
+def test_a_program_that_changes_python(tmp_path: Path, start: str) -> None:
+    """py-fv starts after the last call. It must still work."""
+    assert run_code(tmp_path / "project", f"{start}\n\n\n{CODE.format('x')}").outcome == "equal"
+
+
 def test_an_import_hook(tmp_path: Path) -> None:
     """Each environment of `uv` and `virtualenv` has one. py-fv must not stop because of it."""
     code = (
@@ -463,19 +545,33 @@ def test_an_installed_copy(tmp_path: Path) -> None:
     assert "comes from an installed package" in (item.reason or "")
 
 
+@pytest.mark.parametrize("way", NOT_READ)
+def test_a_refused_function_does_not_run(tmp_path: Path, way: str) -> None:
+    """py-fv cannot read it, so its result has no meaning. Then it must not have an effect."""
+    project = write_case(tmp_path.resolve(), NOT_READ[way], MODEL)
+    tree = Tree(project, project, frozenset(), (str(project), *sys.path), project)
+    case = Case("implementation:f", "reference:f")
+    identity = run(tree, {"f": case}, {}, compare=False).identities["f"]
+    given = Input("file", "f", identity.specification, None, CASE, (X_IS_1,), goal="a goal")
+    [item] = replay(tree, case, identity, [given])
+    assert item.outcome is Outcome.FAILED
+    assert (item.reason or "").startswith("the code: ")
+    assert not (project / "runs").exists()
+
+
 @pytest.mark.parametrize(("status", "expected"), [(0, "equal"), (3, "failed")])
 def test_a_process_that_stops_after_its_answer(
-    monkeypatch: pytest.MonkeyPatch, status: int, expected: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, expected: str
 ) -> None:
     program = (
-        "import json, pickle, sys\ntrial = pickle.load(open(sys.argv[1], 'rb'))\n"
+        "import json, marshal, pickle, sys\n"
+        "trial = pickle.loads(marshal.load(open(sys.argv[1], 'rb'))['content'])\n"
         f"answer = {{'trial': trial.number, 'outcomes': [{ONE}], 'used': {{}}}}\n"
         "json.dump(answer, open(sys.argv[2], 'w'))\n"
         f"sys.exit({status})\n"
     )
-    monkeypatch.setattr(
-        module, "command_for", lambda _tree, _name, *files: [sys.executable, "-c", program, *files]
-    )
+    (tmp_path / "program.py").write_text(program)
+    monkeypatch.setattr(plain, "__file__", str(tmp_path / "program.py"))
     monkeypatch.setenv("PYTHONPATH", str(Path(module.__file__).parents[1]))
     tree = Tree(Path(), Path(), frozenset(), (), Path())
     given = Input("file", "f", HASH, None, CASE, (X_IS_1,))

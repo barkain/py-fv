@@ -12,6 +12,12 @@ code = "jobs.machine:step"
 model = "models.job:step"
 rules = "models.job:rules"
 
+# The proof does not support `str` and `while`, so this case has only generated tests.
+[tool.pyfv.cases.coupon]
+code = "shop.coupon:normalize"
+model = "models.coupon:normalize"
+require = ["test"]
+
 [tool.pyfv.systems.job_queue]
 spec = "specs/JobQueue.tla"
 operators = { Step = "models.job:step", ValidJob = "jobs.domain:Job" }

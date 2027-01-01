@@ -161,6 +161,8 @@ class Pilot:
         found = subjects_in(report)
         need(report["exit_code"] == 0, "base_not_proved", "the approved commit has a failed check")
         need(("case", self.plan.case) in found, "wrong_plan", f"no case {self.plan.case}")
+        is_proof = found["case", self.plan.case]["required"] == ["prove"]
+        need(is_proof, "wrong_plan", "the pilot repairs only a case that needs only a proof")
         return found
 
     def examine(self, commit: str, name: str) -> Examined:
@@ -212,8 +214,8 @@ class Pilot:
 
     def check_subject(self, key: tuple[str, str], subject: Json) -> None:
         old = self.approved[key]
-        is_same = old["references"] == subject["references"]
-        need(is_same, "registration_changed", f"{key[1]} has other functions")
+        is_same = all(old[part] == subject[part] for part in ("references", "required"))
+        need(is_same, "registration_changed", f"{key[1]} has other functions or methods")
         if key[0] == "case":
             new, approved = (s["fingerprints"]["specification"] for s in (subject, old))
             is_same = new is not None and new == approved
@@ -265,9 +267,13 @@ class Pilot:
         self.check_refs()
 
     def facts(self, found: Subjects, comparison: str, replay: str) -> Facts:
-        plan = [obligation(self.plan.project, key, self.approved[key]) for key in found]
-        results = [Evidence(o, outcomes_of(s)) for o, s in zip(plan, found.values(), strict=True)]
-        return Facts(plan, results, "valid", comparison, "none", replay)
+        plan = {
+            Obligation(self.plan.project, *key, method): subject["methods"][method]
+            for key, subject in found.items()
+            for method in self.approved[key]["required"]
+        }
+        results = [Evidence(each, outcomes_of(each.method, plan[each])) for each in plan]
+        return Facts([*plan], results, "valid", comparison, "none", replay)
 
     def check_saved(self) -> None:
         """No run and no agent can change or remove a saved input. py-fv can add new ones."""
@@ -352,15 +358,10 @@ def subjects_in(report: Json) -> Subjects:
     return {(subject["kind"], subject["name"]): subject for subject in report["subjects"]}
 
 
-def obligation(project: str, key: tuple[str, str], approved: Json) -> Obligation:
-    [method] = approved["required"]
-    return Obligation(project, *key, method)
-
-
-def outcomes_of(subject: Json) -> tuple[str, ...]:
+def outcomes_of(method: str, result: Json) -> tuple[str, ...]:
     """Return each cause of a failure. An unknown value is never a success."""
-    [method] = subject["required"]
-    result = subject["methods"][method]
+    if method == "test":
+        return tuple(result.get("outcomes", ("NOT_CHECKED",)))
     if result["summary"] == "FAILED" and method == "prove":
         failed = {goal["status"] for goal in result["goals"]} - {"proved"}
         return tuple(sorted(GOALS[status] for status in failed)) or ("ERROR",)

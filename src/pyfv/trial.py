@@ -1,7 +1,8 @@
-"""Run one function of the project with some inputs, in a process of its own.
+"""Check one run of a function of the project, in the process that ran it.
 
-It is the only place where py-fv calls a function of the project. The process of the checker limits
-its time, and it decides what each outcome means.
+`plain.py` calls the function, and it does not know py-fv. After the last call, this file finds out
+if the outcomes have a meaning. The process of the checker limits the time, and it decides what each
+outcome means.
 """
 
 import errno
@@ -10,24 +11,33 @@ import os
 import pickle
 import sys
 import traceback
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from types import CodeType
-from typing import Any
+from typing import Any, NoReturn
 
-from pyfv.config import ProgramError, import_modules
+from pyfv.config import ProgramError
 from pyfv.domain import Question, domain_of
-from pyfv.isolation import GENERATED, Untranslatable, all_code, find_generated, one_proof
+from pyfv.isolation import GENERATED, Untranslatable, all_code, one_proof
 from pyfv.limits import limit_resources
-from pyfv.outcome import Data, raised, returned
+from pyfv.outcome import without_classes
+from pyfv.plain import Changes, Run, compile_each_source
 from pyfv.snapshot import Tree, enter, is_library
-from pyfv.source import Module, class_node, function_node, load, read
+from pyfv.source import class_node, function_node, load, read
 from pyfv.witness import Argument, as_call
-from pyfv.worker import Digests, digest_of, finish, reject_copies
+from pyfv.worker import (
+    Digests,
+    digest_of,
+    finish,
+    import_unchanged,
+    plain_request,
+    problem_of_import,
+    reject_copies,
+)
 
-LIMIT_ERRORS = (errno.EFBIG, errno.ENOMEM)
 UNKNOWN = "unknown"  # the identity of a function, if nobody knows its source
 # These modules write methods with `exec`, and each text is their own. Other libraries can also run
 # a text of the project.
@@ -50,97 +60,93 @@ class Trial:
     # Then its own trial has no outcome.
     other: tuple[str, str] | None = None
 
+    @property
+    def is_alone(self) -> bool:
+        return not self.first
+
 
 def main(request: str, answer: str) -> None:
+    """Answer a question about a case. This does not call a function."""
     sys.argv[:] = ["pyfv"]
-    asked: Trial | Question = pickle.loads(Path(request).read_bytes())
-    begin = Path(request).stat().st_ctime_ns  # its clock is the same as for the other files
+    asked: Question = pickle.loads(Path(request).read_bytes())
     limit_resources(asked.seconds)
-    # Python does not notice each change of a file, so it can use old bytecode. This folder is new,
-    # so Python compiles the source of each module again.
-    sys.pycache_prefix = f"{request}.cache"
+    compile_each_source()
     enter(asked.tree)
+    find = partial(
+        import_unchanged, Changes(str(asked.tree.root), request), partial(domain_of, asked)
+    )
+    write(answer, asked.number, lambda: {"domain": asdict(find())})
+
+
+def write(answer: str, number: str, content: Callable[[], dict[str, Any]]) -> NoReturn:
     process = os.getpid()
-    content: dict[str, Any]
     try:
-        if isinstance(asked, Trial):
-            content = run(asked, begin)
-        else:
-            content = {"domain": asdict(domain_of(asked))}
+        found = content()
     except (ProgramError, Untranslatable, ValueError) as error:
-        content = {"failure": str(error)}
+        found = {"failure": str(error)}
     if os.getpid() != process:  # `os.fork` made a second process
         os._exit(1)
-    finish(answer, {"trial": asked.number, **content})
+    finish(answer, {"trial": number, **found})
 
 
-def run(trial: Trial, begin: int) -> dict[str, Any]:
-    units = note_units()
-    if trial.first:
-        import_modules(trial.tree.project, [*trial.first])
-    with watch() as at_import:
-        if not trial.first:  # this import must not use the other function
-            import_modules(trial.tree.project, [trial.function.partition(":")[0]])
-    with watch() as at_call:
-        outcomes = outcomes_of(trial)
-    if any(is_function(code, trial.other) for code in (*at_import, *at_call)):
-        raise Untranslatable("it uses the other function of the case, so this shows nothing")
-    return {"outcomes": outcomes, "used": used_code(at_call, units, begin)}
+# --- One run of a function -------------------------------------------------------------------
 
 
-@contextmanager
-def watch() -> Iterator[list[CodeType]]:
-    """Collect all code that runs, also through another name or in another thread.
+def request_for(trial: Trial) -> bytes:
+    """Return everything that `plain.py` needs before it loads py-fv."""
+    module, _, name = trial.function.partition(":")
+    calls = [as_call(arguments) for arguments in trial.inputs]
+    return plain_request(
+        trial.tree,
+        "pyfv.trial",
+        pickle.dumps(trial),
+        trial.seconds,
+        is_alone=trial.is_alone,
+        modules=[*trial.first] or [module],
+        function=(module, name),
+        files=[*trial.files],
+        calls=[([*positions], {**names}) for positions, names in calls],
+        limit_errors=[errno.EFBIG, errno.ENOMEM],
+    )
 
-    The model and the code must be independent. py-fv cannot read each code, so look at what runs.
-    The start of a function is not enough. A generator or a thread can start during an import, and
-    calculate the results later.
+
+def check(run: Run, content: bytes, request: str, answer: str) -> NoReturn:
+    """Check everything that happened, and write the answer.
+
+    The project ran before py-fv started here. So each check compares with the files, or with the
+    names from before the first call.
     """
-    monitoring, started = sys.monitoring, list[CodeType]()
-    known = set[int]()  # equal functions of two files are not the same object
-    tool = next((number for number in range(6) if not monitoring.get_tool(number)), None)
-    if tool is None:
-        raise Untranslatable("other tools use all places of sys.monitoring")
+    trial: Trial = pickle.loads(content)
+    begin = Path(request).stat().st_ctime_ns  # its clock is the same as for the other files
+    write(answer, trial.number, lambda: facts_of(trial, run, begin))
 
-    def start(code: CodeType, *_: object) -> object:
-        if id(code) not in known:
-            known.add(id(code))
-            started.append(code)
-        return monitoring.DISABLE  # one report for each place is enough
 
-    monitoring.use_tool_id(tool, "pyfv")
-    monitoring.register_callback(tool, monitoring.events.INSTRUCTION, start)
-    monitoring.set_events(tool, monitoring.events.INSTRUCTION)
-    monitoring.restart_events()  # an earlier block can have the same function
-    try:
-        yield started
-    finally:
-        monitoring.set_events(tool, 0)
-        monitoring.free_tool_id(tool)
+def facts_of(trial: Trial, run: Run, begin: int) -> dict[str, Any]:
+    if run.error is not None:
+        with suppress(Exception):  # it can call `__str__` of the project
+            traceback.print_exception(run.error)
+    if problem := problem_of_import(run):
+        raise problem from run.error
+    if run.failure is not None:
+        raise Untranslatable(run.failure)
+    check_function(trial, run.function)
+    if any(is_function(code, trial.other) for code in (*run.at_import, *run.at_call)):
+        raise Untranslatable("it uses the other function of the case, so this shows nothing")
+    unknown = {
+        name
+        for name, cls in run.classes.values()
+        if not is_from_source(cls, trial.files, run.names)
+    }
+    outcomes = [without_classes(outcome, unknown) for outcome in run.outcomes]
+    return {"outcomes": outcomes, "used": used_code(trial.tree, run.at_call, run.units, begin)}
 
 
 def is_function(code: CodeType, place: tuple[str, str] | None) -> bool:
     return bool(place and code.co_qualname == place[1] and is_same_file(code.co_filename, place[0]))
 
 
-def note_units() -> list[tuple[CodeType, str]]:
-    """Return a list that gets each text and module that a library runs, and the library."""
-    find_generated()  # an earlier import made these methods
-    units = list[tuple[CodeType, str]]()
-
-    def note(event: str, arguments: tuple[Any, ...]) -> None:
-        if event == "exec":
-            with suppress(ValueError):  # a function in C called it
-                caller = sys._getframe(1)
-                if is_library(caller.f_code.co_filename):  # a project can use the same name
-                    units.append((arguments[0], caller.f_globals.get("__name__", "")))
-
-    sys.addaudithook(note)
-    return units
-
-
 def used_code(
-    started: list[CodeType], units: list[tuple[CodeType, str]], begin: int
+    tree: Tree, started: list[CodeType], units: list[tuple[CodeType, str, str]], begin: int
 ) -> dict[str, str]:
     """Return each identity of all code of the project that ran, with a text for a person.
 
@@ -148,16 +154,18 @@ def used_code(
     for a data class, and the body of a module or a class during an import.
     """
     permitted = {*GENERATED}
-    for unit, library in units:
+    for unit, file, library in units:
+        if library not in (*MAKERS, IMPORT) or not is_library(file, tree):
+            continue  # a project can use the same name for a module
         if library in MAKERS:
             permitted.update(id(code) for code in all_code(unit))
-        elif library == IMPORT:
+        else:
             bodies = (code for code in all_code(unit) if not code.co_flags & inspect.CO_OPTIMIZED)
             permitted.update(id(code) for code in bodies)
     return {
         identity: f"{code.co_qualname} in {Path(code.co_filename).name}"
         for code in started
-        if id(code) not in permitted and not is_library(code.co_filename)
+        if id(code) not in permitted and not is_library(code.co_filename, tree)
         for identity in identities_of(code, begin)
     }
 
@@ -187,33 +195,6 @@ def is_same_file(first: str, second: str) -> bool:
     return False
 
 
-def outcomes_of(trial: Trial) -> list[Data]:
-    function = checked_function(trial)
-    before = {name: dict(Module(name).names) for name in trial.files.keys() & sys.modules.keys()}
-
-    def is_known(cls: type) -> bool:
-        return is_from_source(cls, trial.files, before)
-
-    return [outcome_of(function, arguments, is_known) for arguments in trial.inputs]
-
-
-def outcome_of(
-    function: Any, arguments: tuple[Argument, ...], is_known: Callable[[type], bool]
-) -> Data:
-    positions, names = as_call(arguments)
-    try:
-        value = function(*positions, **names)
-    except BaseException as error:
-        is_limit = isinstance(error, OSError) and error.errno in LIMIT_ERRORS
-        if is_limit or isinstance(error, MemoryError):
-            reason = "it needs more memory or output than the limits permit"
-            raise Untranslatable(reason) from error
-        with suppress(Exception):  # it can call `__str__` of the project
-            traceback.print_exception(error)
-        return raised(error)
-    return returned(value, is_known)
-
-
 def is_from_source(cls: type, files: Digests, before: dict[str, dict[str, Any]]) -> bool:
     """Return True if a class is exactly the one in a file that the checker knows.
 
@@ -230,14 +211,13 @@ def is_from_source(cls: type, files: Digests, before: dict[str, dict[str, Any]])
         return False
 
 
-def checked_function(trial: Trial) -> Any:
-    """Return the function. It must come from the files that the checker knows."""
+def check_function(trial: Trial, function: Any) -> None:
+    """Stop if the function does not come from the files that the checker knows."""
     with one_proof() as proof:
-        function = load(trial.function)
+        load(trial.function)  # it tells the reason if there is no such function
         function_node(function)  # Python must use the same function as the text
     # From here, an import can run a hook of the environment.
     reject_copies(trial.tree, [trial.function], proof.modules)
     for module in sorted(proof.modules | (trial.files.keys() & sys.modules.keys())):
         if trial.files.get(module) != digest_of(module):
             raise Untranslatable(f"{module} is not the file that py-fv checked")
-    return function

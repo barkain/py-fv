@@ -5,77 +5,13 @@ value has the name of its exact type. `True` and `1` are equal in Python, but no
 """
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any
 
-type Data = dict[str, Any]
+from pyfv.plain import DEEPEST, OTHER, RAISED, RETURNED, Data, OutcomeError, is_text
 
-RETURNED, RAISED = "returned", "raised"
-OTHER = "other"  # a value that py-fv cannot compare
-DEEPEST = 20  # records inside of records
 # Python writes and reads a number of this length without a change of its settings.
 NUMBER = re.compile(r"0|-?[1-9][0-9]{0,4299}")
-
-
-class OutcomeError(ValueError):
-    """The data does not describe an outcome."""
-
-
-# --- In the process of the project -----------------------------------------------------------
-
-
-def returned(value: Any, is_known: Callable[[type], bool]) -> Data:
-    """Describe a returned value.
-
-    `is_known` tells if a class is exactly the one in its source file. Two processes can only
-    compare the names of their classes, and one name can belong to two classes. For example, after
-    `importlib.reload`, two records with equal fields are not equal.
-    """
-    return {RETURNED: value_as_data(value, is_known)}
-
-
-def raised(error: BaseException) -> Data:
-    """Describe an error by its exact class. Its text can be different each time."""
-    return {RAISED: name_of(type(error))}
-
-
-def value_as_data(value: Any, is_known: Callable[[type], bool], depth: int = 0) -> Data:
-    """Describe a value. This does not call a method of the project."""
-    kind = type(value)
-    if kind is str and not is_text(value):
-        return {"type": OTHER, "class": "builtins.str with a surrogate"}
-    if kind is bool or kind is str:
-        return {"type": kind.__name__, "value": value}
-    if kind is int:
-        return {"type": "int", "value": str(value)}
-    fields = vars(kind).get("__dataclass_fields__")
-    if type(fields) is not dict or depth == DEEPEST or not is_known(kind):
-        return {"type": OTHER, "class": name_of(kind)}
-    try:
-        parts = {name: object.__getattribute__(value, name) for name in fields}
-    except AttributeError as error:  # for example, from `object.__new__`
-        raise OutcomeError(f"a field of {name_of(kind)} has no value") from error
-    return {
-        "type": "record",
-        "class": name_of(kind),
-        "fields": {name: value_as_data(part, is_known, depth + 1) for name, part in parts.items()},
-    }
-
-
-def is_text(value: str) -> bool:
-    """Return True for a real text. A file with a part of a character can change its meaning."""
-    try:
-        value.encode()
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
-def name_of(cls: type) -> str:
-    return f"{cls.__module__}.{cls.__qualname__}"
-
-
-# --- In the process of the checker -----------------------------------------------------------
 
 
 def check_outcome(data: Any) -> Data:
@@ -143,6 +79,19 @@ def check_classes(model: Data, code: Data) -> None:
 
     if RETURNED in model and RETURNED in code:
         check(model[RETURNED], code[RETURNED])
+
+
+def without_classes(outcome: Data, unknown: set[str]) -> Data:
+    """Return the same outcome, but py-fv cannot compare a value of an unknown class."""
+
+    def without(value: Data) -> Data:
+        if value["type"] != "record":
+            return value
+        if value["class"] in unknown:
+            return {"type": OTHER, "class": value["class"]}
+        return {**value, "fields": {name: without(part) for name, part in value["fields"].items()}}
+
+    return {RETURNED: without(outcome[RETURNED])} if RETURNED in outcome else outcome
 
 
 def is_different(model: Data, code: Data, path: Sequence[str] = ()) -> bool:

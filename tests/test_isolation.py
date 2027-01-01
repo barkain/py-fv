@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from conftest import EXAMPLES, MakeModule
 
-from pyfv import Untranslatable, annotations, isolation, prove
+from pyfv import Status, Untranslatable, annotations, isolation, prove
 from pyfv.isolation import one_proof
 
 # Each part prints a text if something calls it. The program itself is correct.
@@ -142,6 +142,8 @@ sys.monitoring.use_tool_id(4, "monitor")
 sys.monitoring.register_callback(4, events.PY_START, start)
 sys.monitoring.set_events(4, events.PY_START)
 for case in cases.values():
+    if "prove" not in case.require:
+        continue
     translation, read = worker.translate_case(tree, case)
     identity = worker.identity_of(case, translation, read)
     print(decide(translation).ok, identity.program is not None)
@@ -157,7 +159,7 @@ def test_the_examples_run_no_code_and_import_nothing() -> None:
     """An import during a proof would run the import hooks of other packages."""
     command = [sys.executable, "-B", "-c", MONITOR, str(EXAMPLES)]
     run = subprocess.run(command, capture_output=True, text=True)
-    expected = "True True\n" * 3 + "True\nset()\n"  # three cases and one system
+    expected = "True True\n" * 3 + "True\nset()\n"  # three cases with a proof, and one system
     assert run.stdout == expected, run.stdout + run.stderr
 
 
@@ -255,6 +257,28 @@ def test_the_guard_leaves_no_trace() -> None:
         sys.settrace(before)
     assert [sys.monitoring.get_tool(number) for number in range(6)] == tools
     assert isolation.PROOF.get() is None
+
+
+COUNT = """
+import sys
+from pyfv import prove
+import program
+
+reports = []
+sys.addaudithook(lambda event, _: reports.append(event) if event == "builtins.id" else None)
+print(*(check.status for check in prove(program.code, program.model).checks), len(reports))
+"""
+
+
+def test_a_proof_makes_few_audit_events(tmp_path: Path) -> None:
+    """Each worker has an audit hook. One event for each function would double the time."""
+    function = "def {}(x: int) -> int:\n    return min(x, {})\n\n\n"
+    (tmp_path / "program.py").write_text(function.format("code", 1) + function.format("model", 1))
+    command = [sys.executable, "-B", "-c", COUNT]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=True)
+    status, number = result.stdout.split()
+    assert status == Status.PROVED
+    assert int(number) < 500
 
 
 def test_a_proof_needs_a_place_for_its_monitor() -> None:
