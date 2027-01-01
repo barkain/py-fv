@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from conftest import MakeModule
+from projects import log_line
 from test_versions import CASE, Files, Repository, charge
 
 import pyfv
@@ -146,9 +147,8 @@ def test_the_checker_never_imports_the_project(tmp_path: Path, options: list[str
     """The process that prints the verdict has no module of any version of the project."""
     repository = Repository(tmp_path / "repository")
     files = {"pyproject.toml": CASE.format("policy"), "policy.py": charge(1)}
-    log = tmp_path / "__pycache__" / "log"  # py-fv ignores changes in this folder
-    log.parent.mkdir()
-    note = f"import os\nopen({str(log)!r}, 'a').write(str(os.getpid()) + '\\n')\n"
+    log = tmp_path / "log"
+    note = log_line(log, "os.getpid()")
     repository.commit({**files, "impl.py": note + charge(1)})
     repository.add({"policy.py": charge(1).replace("+ 1", "+ 1 + 0")})
     script = f"""

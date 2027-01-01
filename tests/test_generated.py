@@ -12,7 +12,7 @@ from py_compile import compile as compile_file
 from typing import Any
 
 import pytest
-from projects import BILLING, CASE, DEFECT, edit, pyfv, report_of, write_case
+from projects import BILLING, CASE, DEFECT, edit, log_line, pyfv, report_of, write_case
 
 from pyfv import gate, testing
 from pyfv.config import read_cases
@@ -477,15 +477,13 @@ def test_old_bytecode(tmp_path: Path) -> None:
 
 
 def test_each_process_has_limits(tmp_path: Path) -> None:
-    limits = tmp_path / "__pycache__/limits"  # the import cannot change another file
-    limits.parent.mkdir()
+    limits = tmp_path / "limits"
     code = "import resource\nkinds = resource.RLIMIT_FSIZE, resource.RLIMIT_CORE\n"
-    code += f"with open({str(limits)!r}, 'a') as file:\n"
-    code += "    print(*(resource.getrlimit(kind)[0] for kind in kinds), file=file)\n"
+    code += log_line(limits, "[resource.getrlimit(kind)[0] for kind in kinds]")
     found = run_case(tmp_path / "project", f"{code}{TEXT}text", f"{TEXT}text")
     assert found.outcomes == ("TESTED",)
     # Two processes for the code, one that reads the types, and one of the model.
-    assert limits.read_text().splitlines() == [f"{LARGEST_FILE} 0"] * 4
+    assert limits.read_text().splitlines() == [f"[{LARGEST_FILE}, 0]"] * 4
 
 
 def printed(project: Path, value: str) -> str:

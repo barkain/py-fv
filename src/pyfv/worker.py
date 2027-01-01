@@ -31,7 +31,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from pyfv import plain
 from pyfv.annotations import function_types, is_record
@@ -47,10 +47,11 @@ from pyfv.config import (
     read_systems,
 )
 from pyfv.dependencies import imported_with, is_from_library, uses_outside
+from pyfv.entries import Entries
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.limits import limit_resources, limits_for, run_limited
-from pyfv.plain import Changes, Run, compile_each_source
+from pyfv.plain import Changes, Run, compile_each_source, flush
 from pyfv.proving import Translation, fields_of, goals_for, parameters_of, translation_of
 from pyfv.snapshot import (
     Snapshot,
@@ -67,6 +68,9 @@ from pyfv.strict_json import decode, encode, read_as
 from pyfv.tla import Operators, operators_of
 from pyfv.translate import fresh, own_texts, rules_of
 from pyfv.witness import Parameter
+
+if TYPE_CHECKING:
+    from concurrent.futures import Future
 
 type Cases = dict[str, Case]
 type Systems = dict[str, System]
@@ -125,6 +129,7 @@ class Side:
     owner: str  # for example `case billing`
     modules: tuple[str, ...]
     content: Case | System  # with this function in each place
+    is_code: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +139,9 @@ class Meaning:
     digest: str | None = None  # of the goals which compare the function with itself
     files: Digests = field(default_factory=dict)
     problem: str | None = None  # why there is no meaning
+
+
+type Meanings = dict[str, Meaning]  # name of the side -> its meaning
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,38 +183,72 @@ def run(
 
     There is no answer if the import changes something outside of its process.
     """
+    entries = Entries(tree.root)
+    try:
+        found = translate_all(tree, cases, systems, compare=compare, show=show, seconds=seconds)
+    except ImportChanges:
+        raise
+    except ProgramError as error:
+        raise with_changes(error, entries.problem()) from error
+    if changed := entries.problem():
+        raise ImportChanges(changed)
+    return found
+
+
+def translate_all(
+    tree: Tree, cases: Cases, systems: Systems, *, compare: bool, show: bool, seconds: int | None
+) -> Answer:
+    """Start all workers of `run`, and compare their answers.
+
+    The workers with only a model or its rules come first. Production code runs after them, so it
+    cannot change what they find, in whatever way.
+    """
     sides = sides_of(cases, systems)
+    models: dict[tuple[str, ...], dict[str, Side]] = {}
+    codes: dict[tuple[str, ...], dict[str, Side]] = {}
+    for name, side in sides.items():
+        (codes if side.is_code else models).setdefault(side.modules, {})[name] = side
     asked = pickle.dumps((tree, cases, systems, sides, compare, seconds))
     command = partial(command_for, tree, "worker")
-    found = translate(tree, asked, command, variables_of(tree), show=show, seconds=seconds)
-    proofs = {name for name, case in cases.items() if PROVE in case.require}
-    is_complete = found.cases.keys() == proofs and found.identities.keys() == {*cases}
-    if not is_complete or found.systems.keys() != {*systems} or found.meanings.keys() != {*sides}:
-        raise ProgramError("the worker did not translate all cases and systems")
-    if not (cases or systems):  # then there is no verdict
-        return found
-    groups: dict[tuple[str, ...], dict[str, Side]] = {}
-    for name, side in sides.items():
-        groups.setdefault(side.modules, {})[name] = side
     # Only the checker needs this. In a worker, its modules could hide a file of the project.
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        together = pool.submit(translate_together, tree, cases, systems, seconds)
-        alone = [pool.submit(meanings_alone, tree, part, seconds) for part in groups.values()]
+
+        def start(groups: dict[tuple[str, ...], dict[str, Side]]) -> "list[Future[Meanings]]":
+            return [pool.submit(meanings_alone, tree, part, seconds) for part in groups.values()]
+
         try:
-            errors = [together.exception(), *(job.exception() for job in alone)]
-            # After a change, each other process can have an error too.
-            for error in sorted(errors, key=lambda error: not isinstance(error, ImportChanges)):
-                if error is not None:
-                    raise error
-            second = together.result()
-            meanings = {name: found for part in alone for name, found in part.result().items()}
+            alone = start(models)
+            reject_errors(alone)
+            variables = variables_of(tree)
+            first = pool.submit(
+                translate, tree, asked, command, variables, show=show, seconds=seconds
+            )
+            if not (cases or systems):  # then there is no verdict
+                return first.result()
+            second = pool.submit(translate_together, tree, cases, systems, seconds)
+            alone += start(codes)
+            reject_errors([first, second, *alone])
         finally:  # a signal can stop this, for example SIGTERM
             pool.shutdown(wait=False, cancel_futures=True)
             for process in [*RUNNING]:
                 process.kill()
-    return without(found, differences(found, second) | other_meanings(found, sides, meanings))
+    found = first.result()
+    proofs = {name for name, case in cases.items() if PROVE in case.require}
+    is_complete = found.cases.keys() == proofs and found.identities.keys() == {*cases}
+    if not is_complete or found.systems.keys() != {*systems} or found.meanings.keys() != {*sides}:
+        raise ProgramError("the worker did not translate all cases and systems")
+    meanings = {name: meaning for job in alone for name, meaning in job.result().items()}
+    reasons = differences(found, second.result()) | other_meanings(found, sides, meanings)
+    return without(found, reasons)
+
+
+def reject_errors(jobs: "Iterable[Future[Any]]") -> None:
+    """Wait for all jobs. After a change, each other process can have an error too."""
+    errors = [error for job in jobs if (error := job.exception())]
+    if errors:
+        raise min(errors, key=lambda error: not isinstance(error, ImportChanges))
 
 
 def sides_of(cases: Cases, systems: Systems) -> dict[str, Side]:
@@ -224,12 +266,12 @@ def sides_of(cases: Cases, systems: Systems) -> dict[str, Side]:
             parts["rules"] = model
         for part, content in parts.items():
             modules = modules_of({name: content}, {})
-            found[f"case {name}: {part}"] = Side(f"case {name}", modules, content)
+            found[f"case {name}: {part}"] = Side(f"case {name}", modules, content, part == "code")
     for name, system in systems.items():
         for operator, reference in system.operators.items():
             one = replace(system, operators={operator: reference})
             owner = f"system {name}"
-            found[f"{owner}: {operator}"] = Side(owner, modules_of({}, {name: one}), one)
+            found[f"{owner}: {operator}"] = Side(owner, modules_of({}, {name: one}), one, False)
     return found
 
 
@@ -259,7 +301,7 @@ def translate_together(tree: Tree, cases: Cases, systems: Systems, seconds: int 
         raise ProgramError(f"In a new Python without py-fv: {error}") from error
 
 
-def meanings_alone(tree: Tree, sides: dict[str, Side], seconds: int | None) -> dict[str, Meaning]:
+def meanings_alone(tree: Tree, sides: dict[str, Side], seconds: int | None) -> Meanings:
     """Return the meaning of sides with the same modules, in a new Python without other modules."""
     [modules] = {side.modules for side in sides.values()}
     try:
@@ -501,14 +543,12 @@ def fail(answer: str, error: ProgramError) -> NoReturn:
 
 def finish(answer: str, content: dict[str, Any], changes: Changes | None = None) -> NoReturn:
     """Write the answer and stop. A reader never finds a part of an answer."""
+    flush()  # `os._exit` does not do this
     if changes and (changed := changes.problem()):  # a thread of the project did this
         content = asdict(Failure(changed, is_change=True))
     part = Path(answer).with_suffix(".part")
     part.write_bytes(encode(content))
     part.replace(answer)
-    for stream in (sys.stdout, sys.stderr):
-        with suppress(Exception):  # the project can replace or close it
-            stream.flush()
     os._exit(0)  # do not wait for the threads of the project
 
 

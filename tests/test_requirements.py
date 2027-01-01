@@ -12,7 +12,18 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-from projects import CASE, NOT_READ, Json, edit, git, pyfv, report_of, validate, write_case
+from projects import (
+    CASE,
+    NOT_READ,
+    Json,
+    edit,
+    git,
+    log_line,
+    pyfv,
+    report_of,
+    validate,
+    write_case,
+)
 
 from pyfv import worker
 from pyfv.config import Case, ProgramError, read_cases
@@ -214,16 +225,11 @@ def test_the_proof_and_the_test_use_the_same_files(tmp_path: Path) -> None:
 
 
 LATER_IMPORT = r"""
-import ctypes
 from pathlib import Path
-
 folder = Path(__file__).parent
-count = folder / "__pycache__" / "imports"  # py-fv ignores changes in this folder
-with count.open("a") as file:
-    file.write(".")
-if count.stat().st_size > 3:  # a proof imports the code three times
+if os.path.getsize(folder.parent / "imports") > 8:  # three for the proof, one for the inputs
     # Python does not report what a function in C does. This is the same as another program.
-    ctypes.CDLL(None).rename(bytes(folder / "__pycache__/new"), bytes(folder / "helper.py"))
+    ctypes.CDLL(None).rename(bytes(folder.parent / "new"), bytes(folder / "helper.py"))
 from helper import step
 
 """
@@ -232,10 +238,10 @@ from helper import step
 def test_a_file_that_changes_after_the_proof(tmp_path: Path) -> None:
     """The proof is about `x`, and all processes of the test see `x + 1`."""
     model = NUMBER + "return x"
-    project = make(tmp_path, LATER_IMPORT + NUMBER + "return step(x)", model, BOTH)
+    code = log_line(tmp_path / "imports", "1") + LATER_IMPORT + NUMBER + "return step(x)"
+    project = make(tmp_path, code, model, BOTH)
     (project / "helper.py").write_text("def step(x: int) -> int:\n    return x\n")
-    (project / "__pycache__").mkdir()
-    (project / "__pycache__/new").write_text("def step(x: int) -> int:\n    return x + 1\n")
+    (project.parent / "new").write_text("def step(x: int) -> int:\n    return x + 1\n")
     report = report_of(project)
     assert method(report, "prove")["summary"] == "PROVED"
     [finding] = method(report, "test")["findings"]

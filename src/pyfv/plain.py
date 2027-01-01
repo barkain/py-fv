@@ -22,7 +22,7 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
     from importlib.machinery import ModuleSpec
-    from types import CodeType, ModuleType
+    from types import CodeType, FrameType, ModuleType
     from typing import Any
 
 type Data = dict[str, Any]
@@ -238,7 +238,7 @@ ACTIONS: "dict[str, tuple[tuple[int, int | None], ...]]" = {
     "os.chflags": ((0, None),),
     "os.chmod": ((0, 2),),
     "os.chown": ((0, 3),),
-    "os.link": ((1, 3),),
+    "os.link": ((0, 2), (1, 3)),  # the project can change the file by its second name
     "os.mkdir": ((0, 2),),
     "os.remove": ((0, 1),),
     "os.removexattr": ((0, None),),
@@ -249,7 +249,7 @@ ACTIONS: "dict[str, tuple[tuple[int, int | None], ...]]" = {
     "os.truncate": ((0, None),),
     "os.utime": ((0, 3),),
 }
-NEEDS_NOTHING = {"os.link", "os.mkdir", "os.symlink"}  # they change no file that exists
+NEEDS_NOTHING = {"os.mkdir", "os.symlink"}  # they change no file that exists
 PROGRAMS = {
     "os.exec",
     "os.fork",
@@ -284,14 +284,14 @@ class Changes:
     """
 
     def __init__(self, root: str, request: str) -> None:
-        self.root, self.own = root, os.path.dirname(request)  # only py-fv writes into `own`
-        self.before: dict[str, object] = {}  # path -> its state before the first action
+        # Only py-fv writes into the second folder.
+        self.root, self.own = os.path.realpath(root), os.path.realpath(os.path.dirname(request))
+        self.before: dict[str, object] = {}  # real path -> its state before the first action
         self.different: set[str] = set()  # also for a short time, because processes run in parallel
         self.unknown: set[str] = set()  # actions without a path
         self.unclear: set[str] = set()  # `os.open` does not report an open folder
         self.programs: set[str] = set()  # nobody knows what they change
         self.temporary: set[str] = set()
-        self.caches: set[str | None] = set()  # the folders for bytecode
         self.is_active, self.is_complete = True, False
         sys.addaudithook(self.note)
         sys.audit(HELLO)  # another hook can block this one, and then there is no error
@@ -304,16 +304,18 @@ class Changes:
             if event == "open":
                 self.note_open(*arguments)
             elif event in ACTIONS:
+                if is_by_python():
+                    return
                 for path, folder in ACTIONS[event]:
                     start = NO_FOLDER if folder is None else arguments[folder]
                     place = place_of(arguments[path], start)
                     if event not in NEEDS_NOTHING or not os.path.lexists(place):
-                        self.compare(place)
+                        self.compare_both(place)
             elif event in PROGRAMS:
                 is_name = event == "subprocess.Popen"  # a complete command can contain a password
                 self.programs.add(f"{event} {arguments[0]}" if is_name else event)
             elif event in ("tempfile.mkstemp", "tempfile.mkdtemp"):
-                self.temporary.add(os.fsdecode(arguments[0]))
+                self.temporary.add(real_place(os.fsdecode(arguments[0])))
         except Exception:  # an error here would change what the project does
             self.unknown.add(event)
 
@@ -322,58 +324,66 @@ class Changes:
             return
         if os.path.isdir(path) and os.path.isabs(path):
             return  # this only makes a temporary file without a name
+        if is_by_python():
+            return
         place = place_of(path)
-        self.compare(place)
+        self.compare_both(place)
         if mode is None and not os.path.isabs(path):
-            self.unclear.add(place)
+            self.unclear.add(real_place(place))
 
-    def compare(self, place: str) -> None:
-        state = state_of(place)
-        if self.before.setdefault(place, state) != state:
-            self.different.add(place)
+    def compare_both(self, place: str) -> None:
+        """Compare a path, and also its target if it is a link."""
+        for path in {real_place(place), os.path.realpath(place)}:
+            self.compare(path)
+
+    def compare(self, path: str) -> None:
+        state = state_of(path)
+        if self.before.setdefault(path, state) != state:
+            self.different.add(path)
 
     def problem(self) -> str | None:
         """Return a text with everything that the project changed until now."""
-        for place in [*self.before]:  # a thread of the project can still add one
-            self.compare(place)
-        self.caches.add(sys.pycache_prefix)
-        found = [place for place in self.different | self.unclear if not self.is_free(place)]
-        names = [os.path.normpath(place) for place in found]
-        names = [os.path.relpath(p, self.root) if is_inside(self.root, p) else p for p in names]
+        flush()
+        for path in [*self.before]:  # a thread of the project can still add one
+            self.compare(path)
+        found = [path for path in self.different | self.unclear if not self.is_free(path)]
+        names = [os.path.relpath(p, self.root) if is_inside(self.root, p) else p for p in found]
         self.programs |= STARTERS & sys.modules.keys()
         problems = []
         if not self.is_complete:
             text = "another audit hook of this Python blocks the one of py-fv"
             problems.append(f"{text}. So nobody knows what the import of the project changes")
         if names or self.unknown:
-            text = f"{CHANGED}: {listed([*names, *self.unknown])}"
-            problems.append(f"{text}. Each process of a check must find the same files")
+            problems.append(text_of_changes([*names, *self.unknown]))
         if self.programs:
             text = f"the import of the project starts another program: {listed(self.programs)}"
             problems.append(f"{text}. py-fv does not know what this program changes")
         return ". Also, ".join(problems) or None
 
     def is_free(self, path: str) -> bool:
-        """Return True if no other process can depend on this path.
+        """Return True if no other process can depend on this real path.
 
-        This is true for bytecode, and for a new file of `tempfile` with a random name. But a
-        project can load each file of a folder of its own, also with a random name.
+        This is true for a new file of `tempfile` with a random name. But a project can load each
+        file of a folder of its own, also with a random name.
         """
-        if "__pycache__" in path.split(os.sep) or is_inside(self.own, path):
-            return True
-        if any(cache and is_inside(cache, path) for cache in self.caches):
-            return True
-        names = self.temporary
-        # `tempfile` makes a file only to test its folder. The name of a module has a suffix.
-        if self.before[path] == state_of(path) == NOTHING and "." not in os.path.basename(path):
-            names = {path, *names}
         folder = getattr(sys.modules.get("tempfile"), "tempdir", None)
-        return any(is_inside(name, path) and os.path.dirname(name) == folder for name in names)
+        folder = folder and os.path.realpath(folder)
+        names = [name for name in self.temporary if os.path.dirname(name) == folder]
+        return any(is_inside(name, path) for name in [self.own, *names])
 
 
 HELLO = "pyfv.hello"
-NOTHING = [None, None]  # the state of a path that does not exist
+# The project can also call these two functions, but it cannot call the last one by accident.
+BYTECODE_HELPERS = (
+    external.SourceFileLoader.set_data.__code__,
+    external._write_atomic.__code__,  # type: ignore[attr-defined]
+)
+WRITE_BYTECODE = external.SourceFileLoader._cache_bytecode.__code__  # type: ignore[attr-defined]
 CHANGED = "files changed during the import of the project"
+
+
+def text_of_changes(names: "Iterable[str]") -> str:
+    return f"{CHANGED}: {listed(names)}. Each process of a check must find the same files"
 
 
 def listed(names: "Iterable[str]") -> str:
@@ -382,11 +392,39 @@ def listed(names: "Iterable[str]") -> str:
     return ", ".join(found[:MOST_NAMES]) + more
 
 
+def is_by_python() -> bool:
+    """Return True if Python itself writes bytecode, or a file that only tests a folder.
+
+    Look for the function that does this. The name of a file proves nothing, because a project can
+    use the same folder.
+    """
+    frame: FrameType | None = sys._getframe(1)  # the first ones are in `Changes`
+    while frame and (frame.f_globals is globals() or frame.f_code in BYTECODE_HELPERS):
+        frame = frame.f_back
+    temporary = getattr(sys.modules.get("tempfile"), "_get_default_tempdir", None)
+    own = WRITE_BYTECODE, getattr(temporary, "__code__", None)
+    return frame is not None and frame.f_code in own
+
+
+def flush() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:  # the project can replace or close it
+            continue
+
+
 def place_of(path: "Any", folder: int = NO_FOLDER) -> str:
     if isinstance(path, int):
         return opened(path)
     start = os.getcwd() if folder == NO_FOLDER else opened(folder)
     return os.path.join(start, os.fsdecode(path))
+
+
+def real_place(path: str) -> str:
+    """Return the path without links and `..` in its folder. The last part can be a link."""
+    folder, name = os.path.split(path.rstrip(os.sep))
+    return os.path.join(os.path.realpath(folder or os.sep), name)
 
 
 def opened(number: int) -> str:
@@ -397,28 +435,19 @@ def opened(number: int) -> str:
 KIND, FOLDER, FILE, LINK = 0o170000, 0o040000, 0o100000, 0o120000  # from the module `stat`
 
 
-def state_of(path: str) -> list[tuple[int, ...] | None]:
-    """Return what the file system tells about a path, and about the target if it is a link.
+def state_of(path: str) -> tuple[int, ...] | None:
+    """Return what the file system tells about a path, and not about the target of a link.
 
-    A program can set the time of the last change, for example with `shutil.copy2`. It cannot set
-    `st_ctime`, but for a folder this time also changes if the new mode is equal to the old one.
+    A program can set each time but `st_ctime`. This one also changes with an attribute.
     """
-    found: list[tuple[int, ...] | None] = []
-    for ask in (os.lstat, os.stat):
-        try:
-            status = ask(path)
-        except (OSError, ValueError):
-            found.append(None)
-            continue
-        kind = status.st_mode & KIND
-        times: tuple[int, ...] = ()
-        if kind == FOLDER:
-            times = (status.st_mtime_ns,)
-        elif kind in (FILE, LINK):  # the times of a device can always change
-            times = status.st_size, status.st_mtime_ns, status.st_ctime_ns
-        own = status.st_mode, status.st_uid, status.st_gid, status.st_dev, status.st_ino
-        found.append((*own, *times))
-    return found
+    try:
+        status = os.lstat(path)
+    except (OSError, ValueError):
+        return None
+    own = status.st_mode, status.st_uid, status.st_gid, status.st_dev, status.st_ino
+    if status.st_mode & KIND not in (FOLDER, FILE, LINK):
+        return own  # the times of a device can always change
+    return *own, status.st_size, status.st_mtime_ns, status.st_ctime_ns
 
 
 # --- One process -----------------------------------------------------------------------------

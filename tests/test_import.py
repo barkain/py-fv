@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from projects import git
+from projects import git, log_line
 from test_process import run, write
 
 from pyfv import base, checker, worker
@@ -275,8 +275,6 @@ seen = {
     "threads": threading.active_count(),
     "folder": os.getcwd(),
 }
-with (Path(__file__).parent / "__pycache__" / "seen").open("a") as file:  # py-fv ignores it
-    file.write(json.dumps(seen) + "\\n")
 """
 
 
@@ -297,18 +295,19 @@ def test_the_second_process_is_the_python_of_the_caller(
     """The start file is different. Everything else that a module sees is the same."""
     project = tmp_path / "app"
     main = f"import sys\nsys.path.insert(0, {str(project)!r})\nimport impl\n"
-    write(project, {**FILES, "impl.py": f"{SEEN}\n{HEAD}x\n", "main.py": main})
-    seen = project / "__pycache__" / "seen"
-    seen.parent.mkdir()
+    seen = tmp_path / "seen"
+    code = f"{SEEN}{log_line(seen, 'json.dumps(seen)')}\n{HEAD}x\n"
+    write(project, {**FILES, "impl.py": code, "main.py": main})
     # With `-S`, Python does not find py-fv, so the path contains it.
     places = os.pathsep.join(path for path in sys.path if path.endswith(("src", "-packages")))
     own = {"OWN": "1"} | ({"PYTHONPATH": places} if "-S" in options else {})
     assert start(*options, str(project / "main.py"), **own) == (0, "")
     status, output = start(*options, "-m", "pyfv.cli", str(project), **own)
     assert status == 0, output
-    alone, first, *others = map(json.loads, seen.read_text().splitlines())
-    assert others == [alone, alone]
-    assert first != alone
+    alone, *others = map(json.loads, seen.read_text().splitlines())
+    # py-fv starts three processes with the code at the same time. Only one has its own settings.
+    assert [process == alone for process in others].count(True) == 2
+    assert len(others) == 3
 
 
 def test_old_bytecode(tmp_path: Path) -> None:

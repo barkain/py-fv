@@ -13,13 +13,18 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
+from concurrent.futures import Future
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 import pytest
-from projects import git, pyfv
+from projects import git, log_line, pyfv
 from test_process import run, write
 
+from pyfv.config import ProgramError
+from pyfv.entries import Entries, entries_of
 from pyfv.plain import CHANGED, MOST_NAMES, Changes
+from pyfv.worker import ImportChanges, reject_errors
 
 HEAD = "def f(x: int) -> int:\n    return "
 CASE = '[tool.pyfv.cases.c]\ncode = "impl:f"\nmodel = "policy:f"\n'
@@ -97,6 +102,26 @@ def use_temporary_folder() -> None:
         Path(folder, "file").touch()
 
 
+def use_link_in_temporary_folder() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        os.symlink(os.getcwd(), f"{folder}/project")
+        Path(folder, "project/a.py").write_text("b = 2")
+
+
+def import_with_bytecode() -> None:
+    SourceFileLoader("a", os.path.abspath("a.py")).get_code("a")
+
+
+def use_second_name_in_temporary_folder() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        os.link("a.py", f"{folder}/second")
+        Path(folder, "second").write_text("b = 2")
+
+
+def write_with_a_loader() -> None:
+    SourceFileLoader("a", "a.py").set_data("a.py", b"b = 2")
+
+
 def keep_temporary_files() -> None:
     Path(tempfile.mkdtemp(), "file").touch()
     os.close(tempfile.mkstemp()[0])
@@ -112,14 +137,25 @@ CHANGES: dict[str, tuple[Callable[[], object], str]] = {
     "no file any more": (lambda: os.unlink("a.py"), "a.py"),
     "no folder any more": (lambda: shutil.rmtree("one"), "one, one/index"),
     "another name": (lambda: os.rename("a.py", "b.py"), "a.py, b.py"),
-    "a second name": (lambda: os.link("a.py", "b.py"), "b.py"),
+    "a second name": (lambda: os.link("a.py", "b.py"), "a.py, b.py"),
     "another target with the same file": (turn_link, "link, next"),
-    "a file behind a link": (lambda: Path("link").write_text("new"), "link"),
+    "a file behind a link": (lambda: Path("link").write_text("new"), "one/index"),
+    "a path with two dots": (
+        lambda: Path("__pycache__/../a.py").write_text("b = 2"),
+        "a.py",
+    ),
+    "a link in a temporary folder": (use_link_in_temporary_folder, "a.py"),
+    "a second name in a temporary folder": (use_second_name_in_temporary_folder, "a.py"),
+    "a loader with a random name": (write_with_a_loader, "a.py"),
+    "no bytecode": (lambda: Path("__pycache__/a.pyc").write_text(""), "__pycache__/a.pyc"),
     "another size": (lambda: os.truncate("a.py", 1), "a.py"),
     "the mode of a file": (lambda: os.chmod("a.py", 0o600), "a.py"),
     "the same mode of a file": (lambda: os.chmod("a.py", 0o644), "a.py"),  # `st_ctime` changes
     "the mode of a folder": (lambda: os.chmod("one", 0o700), "one"),
+    "the same mode of a folder": (lambda: os.chmod("one", 0o755), "one"),
     "the time of a folder": (lambda: os.utime("one"), "one"),
+    "the access time of a folder": (lambda: os.utime("one", ns=(2, 1)), "one"),
+    "an attribute of a folder": (lambda: os.setxattr("one", "user.ready", b"1"), "one"),
     "a mode for a short time": (change_mode_for_a_short_time, "one"),
     "a file for a short time": (remove_a_new_file, "new.py"),
     "another current folder": (use_another_folder, "one/new"),
@@ -145,8 +181,7 @@ NO_CHANGES: dict[str, Callable[[], object]] = {
     "a folder that exists": lambda: Path("one").mkdir(exist_ok=True),
     "a file that does not exist": lambda: Path("no").unlink(missing_ok=True),
     "a log without a line": lambda: logging.FileHandler("a.py").close(),
-    "the same mode of a folder": lambda: os.chmod("one", 0o755),
-    "bytecode": lambda: write(Path("__pycache__"), {"a.pyc": ""}),
+    "bytecode": import_with_bytecode,
     "no output": lambda: Path(os.devnull).write_text("nothing"),
     "a text for a pipe": write_into_a_pipe,
     "a temporary file": lambda: tempfile.NamedTemporaryFile().close(),
@@ -167,6 +202,7 @@ def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     write(tmp_path / "app", {"a.py": "a = 1", "one/index": "1"})
     write(tmp_path, {"tmp/x": ""})
     (tmp_path / "app/two").mkdir()
+    (tmp_path / "app/__pycache__").mkdir()
     os.mkfifo(tmp_path / "app/pipe")
     os.chmod(tmp_path / "app/a.py", 0o644)
     os.chmod(tmp_path / "app/one", 0o755)
@@ -176,6 +212,7 @@ def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (tmp_path / "app/link").symlink_to("one/index")
     monkeypatch.setattr("tempfile.tempdir", None)  # the search for a folder makes a file too
     monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
     monkeypatch.chdir(tmp_path / "app")
     return tmp_path / "app"
 
@@ -214,13 +251,17 @@ def test_a_program(folder: Path, name: str) -> None:
 
 
 def test_bytecode_in_another_folder(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The import can choose this folder. After the import, py-fv uses its own one again."""
-    changes = Changes(str(folder), REQUEST)
-    monkeypatch.setattr(sys, "pycache_prefix", str(folder / "cache"))
-    write(folder / "cache/lib", {"a.pyc": ""})
-    assert changes.problem() is None
-    monkeypatch.undo()
-    assert changes.problem() is None
+    """This can be a folder above the project. Only Python itself writes bytecode there."""
+    monkeypatch.setattr(sys, "pycache_prefix", str(folder.parent))
+    assert problem_after(folder, import_with_bytecode) == ""
+    assert [*folder.parent.rglob("a.*.pyc")]
+    assert problem_after(folder, (folder / "a.py").unlink).startswith(f"{CHANGED}: a.py. ")
+
+
+def test_the_temporary_folder_is_a_link(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (folder.parent / "link").symlink_to("tmp")
+    monkeypatch.setenv("TMPDIR", str(folder.parent / "link"))
+    assert problem_after(folder, keep_temporary_files) == ""
 
 
 def test_the_project_is_the_temporary_folder(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -228,6 +269,16 @@ def test_the_project_is_the_temporary_folder(folder: Path, monkeypatch: pytest.M
     assert problem_after(folder, (folder / "a.py").unlink)
     assert problem_after(folder, (folder / "link").unlink)
     assert problem_after(folder, (folder / "new.py").touch)
+
+
+def test_the_text_in_a_stream(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python writes it later into the file, for example at the end of the process."""
+    changes = Changes(str(folder), REQUEST)
+    with open("a.py", "a") as file:
+        monkeypatch.setattr(sys, "stdout", file)
+        print("ready")
+        assert (changes.problem() or "").startswith(f"{CHANGED}: a.py. ")
+        monkeypatch.undo()
 
 
 def test_many_changes(folder: Path) -> None:
@@ -279,6 +330,39 @@ def test_the_folder_of_the_request(folder: Path) -> None:
     assert changes.problem() is None
 
 
+# --- The files of the project ----------------------------------------------------------------
+
+
+def test_the_files_of_the_project(folder: Path) -> None:
+    """Each of them can decide what an import does, also without an event of Python."""
+    entries = Entries(folder)
+    Path("../new").touch()
+    os.replace("../new", "a.py")
+    os.unlink("link")
+    os.mkfifo("one/new")
+    assert (entries.problem() or "").startswith(f"{CHANGED}: a.py, link, one/new. ")
+
+
+def test_files_that_the_project_does_not_import(folder: Path) -> None:
+    """Git and Python can write them at any time."""
+    write(folder, {".git/index": "", "__pycache__/a.pyc": "1"})
+    entries = Entries(folder)
+    for name in (".git/index", "__pycache__/a.pyc"):
+        write(folder, {"new": "1"})
+        os.replace("new", name)
+    write(folder, {"cache/lib/b.pyc": "1"})
+    assert entries.problem() is None
+    os.mkfifo("c.pyc")
+    assert entries.problem() is not None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux can read a folder in this way")
+def test_the_list_does_not_change_a_folder(folder: Path) -> None:
+    os.utime("one", ns=(0, 1))
+    assert str(folder / "one/index") in entries_of(str(folder))
+    assert os.stat("one").st_atime_ns == 0
+
+
 # --- The command -----------------------------------------------------------------------------
 
 
@@ -292,7 +376,8 @@ def test_an_import_changes_the_model(tmp_path: Path, setting: str) -> None:
     if setting == "ignored":  # the import adds a package with the name of a module
         rates = "def rate(x: int) -> int:\n    return "
         code = (
-            "import os, shutil\nos.makedirs('rates')\nshutil.copy('template', 'rates/__init__.py')"
+            "import os, shutil\nos.makedirs('rates', exist_ok=True)\n"
+            "shutil.copy('template', 'rates/__init__.py')"
         )
         files = {
             "pyproject.toml": CASE,
@@ -302,7 +387,7 @@ def test_an_import_changes_the_model(tmp_path: Path, setting: str) -> None:
             "rates.py": f"{rates}x + 1\n",
             "template": f"{rates}x\n",
         }
-    changed = "rates, rates/__init__.py" if setting == "ignored" else "policy.py"
+    changed = "rates/__init__.py" if setting == "ignored" else "policy.py"
     project = tmp_path / "app"
     write(project, files)
     if setting == "another folder":  # only the model knows it
@@ -320,7 +405,9 @@ def test_an_import_changes_the_model(tmp_path: Path, setting: str) -> None:
     if setting == "wrong setting":
         git(project, "config", "diff.orderFile", "missing")
     status, output = run(project)
-    assert f"{CHANGED}: {changed}. " in output
+    # Perhaps another process made the new folder first, because some run at the same time.
+    assert f"{CHANGED}: " in output
+    assert f"{changed}. " in output
     assert "PROVED" not in output
     assert status == 2
 
@@ -342,6 +429,32 @@ SELECTS: dict[str, tuple[str, str, str]] = {  # the model, the code, and the cha
         "os.utime('two')",
         "two",
     ),
+    "an access time": (
+        "'two' if os.path.getatime('two') > os.path.getmtime('two') else 'one'",
+        "os.utime('two', (2, 1))",
+        "two",
+    ),
+    "an attribute": (
+        "'two' if 'user.ready' in os.listxattr('two') else 'one'",
+        "os.setxattr('two', 'user.ready', b'1')",
+        "two",
+    ),
+    "a stream": (
+        "'two' if settings.ready else 'one'",
+        "if not settings.ready:\n    settings.ready = True\n"
+        "    sys.stdout = open('active', 'a')\n    print('ready')",
+        "active",
+    ),
+    "a file that Python does not report": (
+        "'two' if os.path.exists('marker') else 'one'",
+        "if not os.path.exists('marker'):\n    os.mknod('marker')",
+        "marker",
+    ),
+    "a named pipe": (
+        "'two' if os.path.exists('marker') else 'one'",
+        "if not os.path.exists('marker'):\n    os.mkfifo('marker')",
+        "marker",
+    ),
     "a removed module": (
         "'../shared'",
         "if os.path.exists('../shared/rates.py'):\n    os.unlink('../shared/rates.py')",
@@ -356,19 +469,81 @@ def test_an_import_selects_another_helper(tmp_path: Path, way: str) -> None:
     place, change, expected = SELECTS[way]
     project = tmp_path / "app"
     rates = {name: f"def rate(x: int) -> int:\n    return {to}\n" for name, to in RATES.items()}
-    model = f"import os, sys\nsys.path.insert(0, {place})\nfrom rates import rate\n\n"
-    write(project, {**rates, "pyproject.toml": CASE, "one/index": "", "rates.py": ""})
+    model = f"import os, sys, settings\nsys.path.insert(0, {place})\nfrom rates import rate\n\n"
+    write(project, {"settings.py": "import os\nready = bool(os.path.getsize('active'))\n"})
+    write(project, {**rates, "active": "", "pyproject.toml": CASE, "one/index": "", "rates.py": ""})
     write(project, {"policy.py": f"{model}{HEAD}rate(x)\n"})
-    write(project, {"impl.py": f"import os\n{change}\n\n{HEAD}x\n"})
+    write(project, {"impl.py": f"import os, sys, settings\n{change}\n\n{HEAD}x\n"})
     write(project, {"rates.py": rates["two/rates.py"]})
     write(tmp_path / "shared", {"rates.py": rates["one/rates.py"]})
     os.link(project / "one/index", project / "two/index")
     (project / "current").symlink_to("one/index")
+    os.utime(project / "two", (0, 1))
     os.chmod(project / "two", 0o555)
-    os.utime(project / "two", (1, 1))
     status, output = run(project)
     assert output.startswith(f"{CHANGED}: {expected.format(tmp_path)}. ")
     assert status == 2
+
+
+def write_two_rates(folder: Path) -> None:
+    write(folder, {"one/rates.py": f"{HEAD}x + 1\n", "two/rates.py": f"{HEAD}x\n"})
+
+
+def text_with_rates(marker: Path) -> str:
+    """Return a module that uses the second file if the marker exists."""
+    place = f"'two' if os.path.exists({str(marker)!r}) else 'one'"
+    return f"import os, sys\nsys.path.insert(0, {place})\nfrom rates import f as g\n\n{HEAD}g(x)\n"
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_change_is_more_important_than_another_error(order: int) -> None:
+    """Perhaps the other error only comes from the change."""
+    jobs = [Future[None](), Future[None]()]
+    jobs[0].set_exception(ProgramError("no module"))
+    jobs[1].set_exception(ImportChanges("a change"))
+    with pytest.raises(ImportChanges, match="a change"):
+        reject_errors(jobs[::order])
+
+
+def test_the_model_comes_first(tmp_path: Path) -> None:
+    """Python does not report this change, and it is outside of the project."""
+    project, marker = tmp_path / "app", tmp_path / "marker"
+    write_two_rates(project)
+    code = f"{log_line(marker, '1')}\n{HEAD}x\n"
+    wait = "import sys, time\ntime.sleep('impl' not in sys.modules)\n"  # the code never does
+    write(project, {**FILES, "impl.py": code, "policy.py": wait + text_with_rates(marker)})
+    status, output = run(project)
+    assert "c: NOT TRANSLATABLE" in output
+    assert "only imports policy" in output
+    assert status == 1
+
+
+def test_the_code_of_another_case(tmp_path: Path) -> None:
+    """The models come first. But the code of one case can change what another code finds."""
+    marker = tmp_path / "marker"
+    write_two_rates(tmp_path)
+    make = "import os\nif not os.path.exists('marker'):\n    os.mkfifo('marker')\n\n"
+    cases = CASE + CASE.replace("cases.c", "cases.d").replace("impl", "other")
+    files = {"pyproject.toml": cases, "impl.py": f"{make}{HEAD}x\n", "policy.py": f"{HEAD}x\n"}
+    write(tmp_path, {**files, "other.py": text_with_rates(marker)})
+    status, output = run(tmp_path)
+    assert output.startswith(f"{CHANGED}: marker. ")
+    assert status == 2
+
+
+@pytest.mark.parametrize("prefix", ["", "cache"], ids=["beside the source", "in the project"])
+def test_python_writes_bytecode(tmp_path: Path, prefix: str) -> None:
+    """Python makes new folders and files in the project, also for its own modules."""
+    write(tmp_path, {**FILES, "impl.py": f"import colorsys\n\n{HEAD}x + 1\n"})
+    variables = {**os.environ, "PYTHONPYCACHEPREFIX": prefix}
+    variables.pop("PYTHONDONTWRITEBYTECODE", None)
+    command = [sys.executable, "-m", "pyfv.cli"]
+    for _ in range(2):
+        result = subprocess.run(
+            command, cwd=tmp_path, env=variables, capture_output=True, text=True
+        )
+        assert "c: PROVED" in result.stdout, result.stdout + result.stderr
+    assert not prefix or [*tmp_path.glob("cache/**/colorsys.*.pyc")]
 
 
 def test_the_model_is_in_a_cache(tmp_path: Path) -> None:
@@ -396,9 +571,9 @@ def test_the_import_starts_a_program(tmp_path: Path, more: str) -> None:
 
 
 SPAWN = """
-import multiprocessing, os, sys
+import multiprocessing, shutil
 if __name__ != "__mp_main__":
-    process = multiprocessing.get_context("spawn").Process(target=os.unlink, args=["one/rates.py"])
+    process = multiprocessing.get_context("spawn").Process(target=shutil.rmtree, args=["one", True])
     process.start()
     process.join()
 """
@@ -454,17 +629,23 @@ def test_only_the_model_alone_makes_a_file(tmp_path: Path) -> None:
     assert status == 2
 
 
-def test_only_the_question_about_the_inputs_makes_a_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "make", ["open('new', 'w').close()", "os.mkfifo('new')", "os.utime('new')"]
+)
+def test_only_the_question_about_the_inputs_makes_a_file(tmp_path: Path, make: str) -> None:
     """It imports the modules of one case. The proofs import the modules of all cases."""
     code = "import os, sys\nif 'first' not in sys.modules and 'pyfv' in sys.modules:\n"
-    code += "    if not os.path.exists('new'):\n        open('new', 'w').close()\n\n"
+    code += f"    if os.path.exists('new') is {'utime' in make}:\n        {make}\n\n"
     first = CASE.replace("cases.c", "cases.a").replace("impl", "first")
     files = {"pyproject.toml": first + CASE + TESTS, "first.py": f"{HEAD}x\n"}
     write(tmp_path, {**files, "impl.py": f"{code}{HEAD}x\n", "policy.py": f"{HEAD}x\n"})
+    write(tmp_path, {"new": ""} if "utime" in make else {})
     status, output = run(tmp_path)
     assert "a: PROVED" in output
-    assert f"{CHANGED}: new. " in output
+    assert f" {CHANGED}: new. " in output
     assert "c: TESTED" not in output
+    assert "the code: " not in output  # then only a later run notices it
+    assert "the model: " not in output
     assert status == 2
 
 
@@ -514,28 +695,28 @@ import os, sys, threading, time
 def renew():
     while not {ready}:
         time.sleep(0.001)
-    with open("new", "w") as file:
-        file.write({f"{HEAD}x + 1\n"!r})
-    os.replace("new", "rates.py")
+    file = os.open(os.path.abspath("rates.py"), os.O_WRONLY)  # it stays the same file
+    os.write(file, {f"{HEAD}x + 1\n".encode()!r})
 
 if ('pyfv' in sys.modules) is {is_first}:
     threading.Thread(target=renew, daemon=True).start()
 
 """
-    files = {"impl.py": f"{thread}{HEAD}x\n", "rates.py": f"{HEAD}x\n"}
+    files = {"impl.py": f"{thread}{HEAD}x\n", "rates.py": f"{HEAD}x + 0\n"}
     model = f"from rates import f as g\n\n{HEAD}g(x)\n"
     write(tmp_path, {**FILES, **files, "policy.py": model})
     status, output = run(tmp_path)
-    assert output.splitlines()[-1].startswith(f"{CHANGED}: ")
+    assert output.splitlines()[-1].startswith(f"{CHANGED}: rates.py. ")
     assert status == 2
 
 
-def test_an_error_of_the_import(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "make", ["open('new', 'w').close()", "os.path.exists('new') or os.mkfifo('new')"]
+)
+def test_an_error_of_the_import(tmp_path: Path, make: str) -> None:
     """The change can be the reason for the error, but perhaps there are two problems."""
-    code = (
-        f"open({str(tmp_path / 'policy.py')!r}, 'a').close()\nopen({str(tmp_path / 'new')!r}, 'w')"
-    )
-    write(tmp_path, {**FILES, "impl.py": f"{code}\nimport missing\n"})
+    code = f"import os\nos.chdir({str(tmp_path)!r})\n{make}\nimport missing\n"
+    write(tmp_path, {**FILES, "impl.py": code})
     result = pyfv(tmp_path, "--format", "json")
     [issue] = json.loads(result.stdout)["issues"]
     assert "No module named 'missing'" in issue["message"]
