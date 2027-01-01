@@ -13,7 +13,7 @@ import z3
 
 from pyfv import second
 from pyfv.isolation import Untranslatable, new_state, state
-from pyfv.translate import Goal, Term, shown_name, text_of
+from pyfv.translate import NONE, Goal, Term, shown_name, text_of
 from pyfv.witness import Parameter, Witness, WitnessStatus, witness_of
 
 
@@ -110,7 +110,8 @@ def solve(
     if first is Answer.REFUTED:
         with suppress(z3.Z3Exception):
             found = solver.model()
-            example = {shown_name(d): show(found[d], texts) for d in sorted(found.decls(), key=str)}
+            declared = sorted(found.decls(), key=str)
+            example = readable({shown_name(d): show(found[d], texts) for d in declared})
     other = other or ask_cvc5(problem.text, timeout_ms)
     answers = {"z3": first, "cvc5": other}
     status = combine(first, other)
@@ -123,6 +124,26 @@ def solve(
             witness = Witness(WitnessStatus.UNAVAILABLE, f"z3 stops with an error: {error}")
     parts = (problem.is_inside_loop, problem.is_result, witness, problem.path)
     return Check(problem.name, problem.where, status, answers, example, *parts)
+
+
+def readable(example: dict[str, str]) -> dict[str, str]:
+    """Show `x=None` instead of `x is None=True`, and then no other part of `x`."""
+
+    def is_part(name: str, owner: str) -> bool:
+        return f"{name}.".startswith(f"{owner}.")
+
+    conditions = {name: name.removesuffix(NONE) for name in example if name.endswith(NONE)}
+    values = {name: value for name, value in example.items() if name not in conditions}
+    empty = {owner for name, owner in conditions.items() if example[name] == "True"}
+    for owner in empty:
+        values = {name: value for name, value in values.items() if not is_part(name, owner)}
+        if not any(is_part(owner, other) for other in empty - {owner}):
+            values[owner] = "None"
+    for name, owner in sorted(conditions.items(), reverse=True):  # first the fields of an object
+        is_shown = any(is_part(part, owner) for part in values)  # so it is not None
+        if not is_shown and not any(is_part(owner, other) for other in empty):
+            values[name] = "False"
+    return dict(sorted(values.items()))
 
 
 def show(value: Term, texts: Sequence[str]) -> str:

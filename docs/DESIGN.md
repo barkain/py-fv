@@ -169,13 +169,13 @@ For a program, py-fv also gives the values of a refuted goal in an exact form, t
 
 | Area | Supported | Rejected |
 | --- | --- | --- |
-| Types | `int`, `bool`, `Literal` strings, `Annotated` int limits, frozen dataclasses, `tuple[X, ...]` as a parameter to loop over | `float`, `Decimal`, free `str`, lists, dicts, sets |
+| Types | `int`, `bool`, `Literal` strings, `Annotated` int limits, frozen dataclasses, [`X \| None`](#values-that-can-be-none), `tuple[X, ...]` as a parameter to loop over | `float`, `Decimal`, free `str`, lists, dicts, sets, all other unions |
 | Statements | Assignment, `+=` and similar, `if`, `return`, `continue`, one `for` loop over a parameter | `while`, `break`, `return` inside a loop, `try`, `with`, nested or repeated loops, a line that never runs |
 | Expressions | `+ - *`, comparisons, `and or not`, conditional expressions, `min` and `max` of two values, field access | Attribute assignment, comprehensions, lambdas |
 | Division | `//` and `%` by a positive constant | `/`, and division by a variable |
 | Calls | Plain, typed, non-recursive functions without decorators, and dataclass constructors | Methods, generators, all other library calls, a function with the name of a local variable |
 | Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro`, `InitVar`, `ClassVar`, base classes and subclasses, a class that the program changes later, `eq=False` |
-| [Constants](#constants) of a module, also in the limits of a type | A number, a `bool`, a text, another constant, and `+ - * **` of numbers | All other values, for example a `float`, a tuple, `None`, and a value from a call, a file or the environment |
+| [Constants](#constants) of a module, also in the limits of a type | A number, a `bool`, a text, `None`, another constant, and `+ - * **` of numbers | All other values, for example a `float`, a tuple, and a value from a call, a file or the environment |
 
 **Limit:** a proof has at most 200,000 steps. A step is one expression in the source, or one fact that a goal can assume. The example `checkout` needs about 2,000 steps. The number is the same on each computer. py-fv reads a helper again for each call. So if each helper calls the next one two times, ten levels of helpers need about 1,000 times the work. Above the limit, the result is `NOT TRANSLATABLE`.
 
@@ -202,6 +202,22 @@ A function can use `LIMIT` or `settings.LIMIT`. For such a name, three things mu
 Write the number in the model again. Then a wrong number in the code refutes the proof. If both sides use the same constant, nothing compares it, and the output says so. This includes a constant that gives the value of another one: for `PRICE = 2 * LIMIT`, the output also names `LIMIT`. The limits in a type annotation are not in this list, because they are a part of the specification.
 
 **Limit:** a program can change a constant after the import, in the same way as it can replace a function. If a function of the same file does this with `global`, py-fv rejects the constant. But py-fv does not see an assignment in another module, for example `settings.LIMIT = 7` in a function that reads the command line. Give such a value to the function as a parameter.
+
+#### Values that can be None
+
+A value of the type `X | None` has two parts in a proof: a condition that it is `None`, and a value of the type X. `Optional[X]` is the same type.
+
+- **Each use of the value is a goal.** For `x + 1`, `x < 5` or `job.size`, both solvers must prove that the value is not `None` at this place. If the code forgets the case, this goal is refuted, and the output shows `x=None`. The same rule applies to an argument, a field or a result with a type that does not permit `None`.
+- **A comparison removes the case.** After `if x is None: return 0`, py-fv knows that `x` has the type X. This also works with `is not None`, `== None`, `and`, `or`, `not` and a conditional expression.
+- **A model cannot hide a limit.** The limits of X are true for each value except `None`. If X has no value at all, for example because its limits contradict each other, py-fv rejects the type.
+- **The results must have the same case.** First, the code and the model must return `None` for the same inputs. For a dataclass, each field is then one more goal.
+
+Not supported yet:
+
+- **A `bool | None` as a condition**, such as `if flag:`. Python accepts it, and `None` is then false. But `a and b` can return `None` too. Compare the value with `None` first.
+- **A loop total that can be `None`.** An item of the tuple can have such a type.
+- **A TLA+ operator.** TLC stops if a specification compares a number with a text, so there is no simple form for `None`.
+- **A default value** of a parameter, also `= None`.
 
 #### Facts and types
 

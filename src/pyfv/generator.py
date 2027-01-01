@@ -8,7 +8,7 @@ Nothing here runs a function, and nothing depends on the project except the type
 
 import random
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 from math import prod
 
@@ -25,6 +25,7 @@ SPACES = (
 EDGES = ("", "a", " ", " a ", "\ta\n", "\u3000a\u3000", "\0", "\U0001f600", "a" * LONGEST)
 SURROGATES = range(0xD800, 0xE000)  # parts of a character. Only a pair of them is a real text
 PARTS = 64  # the search changes at least such a part of a text, so a long one needs little memory
+NONE_RATE = 8  # one of so many random values is None, if the type permits it
 STEP = 100  # the search for a smaller number becomes so many times more exact in each round
 
 # The smallest and the largest values of a plan. A process can return only 10 MiB of results.
@@ -131,8 +132,17 @@ def limits_of(parameter: Parameter) -> tuple[int | None, int | None]:
     return max(low, default=None), min(high, default=None)
 
 
+def without_none(parameter: Parameter) -> Parameter | None:
+    """Return the parameter with the type X for `X | None`, else None."""
+    is_optional = parameter.none_symbol is not None
+    return replace(parameter, none_symbol=None) if is_optional else None
+
+
 def size_of(parameter: Parameter) -> int | None:
     """Return the number of values, or None if there is no end."""
+    if other := without_none(parameter):
+        size = size_of(other)
+        return None if size is None else size + 1
     if parameter.type == "bool":
         return 2
     if parameter.type == "str":
@@ -143,6 +153,8 @@ def size_of(parameter: Parameter) -> int | None:
 
 def values_of(parameter: Parameter) -> Sequence[Exact]:
     """Return all values of a type with an end."""
+    if other := without_none(parameter):
+        return (None, *values_of(other))
     if parameter.type == "bool":
         return (False, True)
     low, high = limits_of(parameter)
@@ -151,6 +163,9 @@ def values_of(parameter: Parameter) -> Sequence[Exact]:
 
 def edges_of(parameter: Parameter) -> list[Exact]:
     """Return the values that each run must contain. The first one is the simplest."""
+    if other := without_none(parameter):
+        edges = edges_of(other)
+        return [None, *edges] if edges else []  # None must not hide a type without values
     if parameter.type == "bool" or parameter.choices:
         return [*values_of(parameter)]
     if parameter.type == "str":
@@ -170,6 +185,9 @@ def random_value(
 
     `earlier` has the other values of the same input. A function often compares two of them.
     """
+    if other := without_none(parameter):
+        is_none = source.randrange(NONE_RATE) == 0
+        return None if is_none else random_value(source, other, edges[1:], earlier)
     if parameter.type == "bool" or parameter.choices:
         return source.choice(edges)
     same = [value for value in earlier if type(value).__name__ == parameter.type]
@@ -219,6 +237,8 @@ def smaller(row: Row, parameters: Sequence[Parameter]) -> list[Row]:
 
 
 def simpler(value: Exact, parameter: Parameter) -> list[Exact]:
+    if other := without_none(parameter):
+        return [] if value is None else [None, *simpler(value, other)]
     if parameter.type == "bool" or parameter.choices:
         values = values_of(parameter)
         return [*values[: values.index(value)]]
@@ -231,6 +251,7 @@ def simpler(value: Exact, parameter: Parameter) -> list[Exact]:
         return [text for text in dict.fromkeys([*cuts, *plain]) if text != value]
     [start, *_] = edges_of(parameter)
     assert type(start) is int
+    assert type(value) is int
     distance, sign, size = abs(value - start), 1 if value > start else -1, 1
     steps = {0} if distance else set[int]()
     while size < distance:  # near the start and near the value, on each scale
@@ -244,12 +265,14 @@ def weight(row: Row, parameters: Sequence[Parameter]) -> int:
     """Return a number that is smaller for a simpler input."""
 
     def weight_of(value: Exact, parameter: Parameter) -> int:
+        if other := without_none(parameter):
+            return 0 if value is None else 1 + weight_of(value, other)
         if parameter.type == "bool" or parameter.choices:
             return values_of(parameter).index(value)
         if isinstance(value, str):
             return sum(1 if character == "a" else 2 for character in value)
         [start, *_] = edges_of(parameter)
-        assert type(start) is int
+        assert type(start) is int and type(value) is int
         return abs(value - start)
 
     return sum(weight_of(argument.value, p) for argument, p in zip(row, parameters, strict=True))

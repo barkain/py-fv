@@ -24,11 +24,12 @@ from xml.etree import ElementTree
 
 import z3
 
-from pyfv.annotations import field_types, function_types, is_record
+from pyfv.annotations import field_types, function_types, is_record, other_than_none
 from pyfv.config import System
 from pyfv.isolation import Untranslatable, find_generated, one_proof
 from pyfv.solve import Problem, Status, problem_of, solve
 from pyfv.translate import (
+    Maybe,
     Record,
     Translator,
     Value,
@@ -120,6 +121,10 @@ class Result:
 # --- Python model to TLA+ --------------------------------------------------------------------
 
 
+# TLC stops if a specification compares a number with a text, so there is no simple value for None.
+NO_NONE = "the type `X | None` has no TLA+ form yet"
+
+
 def quote(text: str | None) -> str:
     """Write a text as TLA+. Reject a character if it is not sure that TLC reads the same one."""
     if text is None or any(c == "`" or not (c in ESCAPES or c.isprintable()) for c in text):
@@ -129,6 +134,8 @@ def quote(text: str | None) -> str:
 
 def expression(value: Value) -> str:
     """Write a symbolic value as TLA+. The names of the inputs are TLA+ names already."""
+    if isinstance(value, Maybe):
+        raise Untranslatable(NO_NONE)
     if isinstance(value, Record):
         return "[" + ", ".join(f"{k} |-> {expression(v)}" for k, v in value.fields.items()) + "]"
     if z3.is_int_value(value):
@@ -201,6 +208,8 @@ def is_valid(name: str, tp: Any, value: Value) -> str:
 
 def set_of(tp: Any) -> str:
     """Return the TLA+ set for a type. The limits and the texts have rules of their own."""
+    if other_than_none(tp):
+        raise Untranslatable(NO_NONE)
     if is_record(tp):
         fields = [f"{name}: {set_of(kind)}" for name, kind in field_types(tp).items()]
         if not fields:

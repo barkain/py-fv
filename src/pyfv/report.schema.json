@@ -854,6 +854,34 @@
                 ]
               },
               "type": {
+                "const": "None"
+              },
+              "value": {
+                "type": "null"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "kind",
+              "type",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "description": "How a caller passes the argument.",
+                "enum": [
+                  "positional_only",
+                  "positional_or_keyword",
+                  "keyword_only"
+                ]
+              },
+              "type": {
                 "const": "str"
               },
               "value": {
@@ -1170,6 +1198,34 @@
                 "type": "boolean"
               }
             }
+          },
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "kind",
+              "type",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "description": "How a caller passes the argument.",
+                "enum": [
+                  "positional_only",
+                  "positional_or_keyword",
+                  "keyword_only"
+                ]
+              },
+              "type": {
+                "const": "None"
+              },
+              "value": {
+                "type": "null"
+              }
+            }
           }
         ]
       }
@@ -1421,6 +1477,21 @@
             },
             "value": {
               "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "value"
+          ],
+          "properties": {
+            "type": {
+              "const": "None"
+            },
+            "value": {
+              "type": "null"
             }
           }
         },

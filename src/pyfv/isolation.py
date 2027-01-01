@@ -70,7 +70,7 @@ class Proof:
 
     # function, id of the object -> object, result
     facts: dict[tuple[str, int], tuple[Any, Any]] = field(default_factory=dict)
-    constants: dict[tuple[str, str], int | str] = field(default_factory=dict)  # module, name
+    constants: dict[tuple[str, str], int | str | None] = field(default_factory=dict)  # module, name
     modules: set[str] = field(default_factory=set)  # each module whose text py-fv has read
     compiled: list[CodeType] = field(default_factory=list)  # code that py-fv makes itself
     steps: int = 0  # see `count_steps`

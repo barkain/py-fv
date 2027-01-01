@@ -169,7 +169,7 @@ The job must have a fixed plan: the project, all required cases and systems with
 
 ## Limits
 
-- **Only `int` and `bool` parameters** have exact inputs now. The result can also be a `Literal` text or a dataclass. py-fv does not compare a text that is not valid Unicode.
+- **Only `int` and `bool` parameters** have exact inputs now, also with `| None`. The result can also be a `Literal` text or a dataclass. py-fv does not compare a text that is not valid Unicode.
 - **py-fv must find the text of the function.** So it does not run, for example, a function with a decorator, or one that calls a local name. The result is then `failed`.
 - **Python must be able to import the module of the model alone.** If two modules import each other, this can depend on the order. The result is then `failed`, although the proof works. Import the missing module first in the module of the model.
 - **Side effects.** Nothing stops a function from writing a file or using the network. Four runs also cause each side effect four times. Run a replay in a job without passwords or access to production.

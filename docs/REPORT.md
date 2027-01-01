@@ -66,7 +66,7 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 | --- | --- | --- |
 | `candidate` | A complete input. Each value has the correct type, and is inside the limits of the model. | All arguments |
 | `intermediate` | The goal starts in the middle of a loop, from any totals and any item. Perhaps no input reaches them. | Empty |
-| `incomplete` | A parameter has no exact value. py-fv has exact values only for `int` and `bool`, and only for numbers with up to 640 digits. | Empty |
+| `incomplete` | A parameter has no exact value. py-fv has exact values only for `int` and `bool`, also with `| None`, and only for numbers with up to 640 digits. | Empty |
 | `unavailable` | There are no usable values. For example, only cvc5 refuted the goal. | Empty |
 
 `reason` explains each status except `candidate`. For the billing example, the arguments are:
@@ -78,7 +78,7 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 ]
 ```
 
-- **A number is a text**, because some JSON readers round a long number. A `bool` is `true` or `false`.
+- **A number is a text**, because some JSON readers round a long number. A `bool` is `true` or `false`. `None` has the type `None` and the value `null`.
 - **py-fv calculates the goal again** with exactly these arguments, and it must fail. If it does not, the status is `unavailable`.
 - **An argument can be missing in `display_values`.** z3 gives no value for a parameter that does not change this failure. The witness then contains `0` or `false` for it. The calculation includes this value too.
 - **Nobody ran the functions.** So a candidate does not confirm a difference, and it never changes the result of the proof.
@@ -142,7 +142,7 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 - **The report is not a permission to merge.** A program can write any JSON file. A CI system must run py-fv itself, and decide with its own rules. [GATE.md](GATE.md) describes strict rules for this, but the command does not use them yet.
 - **The report does not name the checked commit.** `head` and `dirty` are always `null`. The runner knows them, and must add them.
 - **`display_values` are texts for a person.** They are not Python code, so do not evaluate them. They can also be incomplete or empty. A program must use `witness`.
-- **`witness` supports only `int` and `bool` now.** A parameter with a `Literal`, a dataclass or a tuple gives `incomplete`.
+- **`witness` supports only `int` and `bool` now**, also with `| None`. A parameter with a `Literal`, a dataclass or a tuple gives `incomplete`.
 - **`old_model.agrees` is `null` in many cases.** It is `false` only if a goal about the results is refuted outside a loop. It is also `null` if the check used an old file for the new code. `message` and `prove` contain the details.
 - **Another run can show other values** for the same failure.
 - **`where` contains only the name of a file**, and not its folder.
