@@ -131,7 +131,7 @@ Every rule of a type is a goal for the code that creates a value. For a value th
 
 An object of a subclass is also a valid value for Python. But the subclass can have its own `__post_init__`, so the `assert` of the first class does not run. py-fv rejects a dataclass if the program has a subclass of it.
 
-An `assert` of a type can call a function that the code calls too. Then the type promises the result of this function, and nothing compares it with the model. In this case, the output contains `Not compared, because both sides use it` with the name of the function.
+An `assert` of a type can call a function that the code calls too. Then the type promises the result of this function, and nothing compares it with the model. The same is true for a function or a [constant](#constants) that both sides use directly. In these cases, the output contains `Not compared, because both sides use it` with the name.
 
 The same rules apply to the TLA+ operator of a dataclass, such as `ValidJob`. First it compares the value with a set of records, so the value must have exactly the fields of the class, with the correct types. After that, it contains only what is true for every existing value, because a specification can use it to select states. The other goals must be proved first.
 
@@ -170,7 +170,7 @@ For a program, py-fv also gives the values of a refuted goal in an exact form, t
 | Division | `//` and `%` by a positive constant | `/`, and division by a variable |
 | Calls | Plain, typed, non-recursive functions without decorators, and dataclass constructors | Methods, generators, all other library calls, a function with the name of a local variable |
 | Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro`, `InitVar`, `ClassVar`, base classes and subclasses, a class that the program changes later, `eq=False` |
-| Limits of a type | A number, a name for a number, and `+ - * **` | All other calls and values, for example a limit from a data file |
+| [Constants](#constants) of a module, also in the limits of a type | A number, a `bool`, a text, another constant, and `+ - * **` of numbers | All other values, for example a `float`, a tuple, `None`, and a value from a call, a file or the environment |
 
 **Limit:** each `if` can double the number of paths through the rest of a function, and the proof reads all of them. With about 10 independent `if` statements in one function, the solvers can run out of time. The goal then stays open. Split such a function, or use conditional expressions.
 
@@ -185,6 +185,20 @@ A proof is about text. It is true for the program only if Python runs exactly th
 The object can have more parts than the text. For example, a program can add default values to a function later. py-fv rejects this.
 
 py-fv also rejects a line that never runs, for example a line after `return`. The translation does not read it, but it can change the function: a `global` in such a line makes a local name global.
+
+#### Constants
+
+A function can use `LIMIT` or `settings.LIMIT`. For such a name, three things must agree:
+
+- **The text gives the value.** py-fv calculates it from the source: `LIMIT = 24 * HOUR` is a constant, and `LIMIT = int(os.environ["LIMIT"])` is not. A proof with a value from the environment would be about one computer only.
+- **Python has the same value after the import**, with the same type. So `1` and `True` are different.
+- **The name is global in the function.** Python decides this for the complete function. If one path gives a value to a local name `LIMIT`, then `LIMIT` never means the constant, also on the other paths.
+
+Write the number in the model again. Then a wrong number in the code refutes the proof. If both sides import the same constant, nothing compares it, and the output says so.
+
+**Limit:** a program can change a constant after the import, in the same way as it can replace a function. If a function of the same file does this with `global`, py-fv rejects the constant. But py-fv does not see an assignment in another module, for example `settings.LIMIT = 7` in a function that reads the command line. Give such a value to the function as a parameter.
+
+#### Facts and types
 
 A fact about an object is valid only during one proof. The next call of `prove` reads the program again.
 

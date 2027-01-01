@@ -145,9 +145,10 @@ def package_of(module: "Module") -> str:
 
 @dataclass(frozen=True, slots=True)
 class Module:
-    """A module that Python has loaded."""
+    """A module that Python has loaded, as one of its functions sees it."""
 
     name: str
+    local: frozenset[str] = frozenset()  # the names that belong to this function
 
     @property
     def names(self) -> dict[str, Any]:
@@ -172,6 +173,11 @@ class Module:
         path = self.path
         is_python = path is not None and path.suffix == ".py" and path.is_file()
         return read(path.read_bytes() if path and is_python else b"")
+
+    def inside(self, function: Any) -> "Module":
+        """Python decides at compile time which names are local. They never mean a global name."""
+        code = function.__code__
+        return Module(self.name, frozenset((*code.co_varnames, *code.co_cellvars)))
 
     def imported(self, name: str) -> "Module":
         """Return a module that this one imports.
@@ -246,7 +252,7 @@ def member(module: Module, name: str, user: Module) -> Any:
             value = found.value
         case _:
             value = found
-    if value is None or module.names.get(name) is not value:
+    if name not in module.names or module.names[name] is not value:
         raise Untranslatable(f"Python uses another {module.name}.{name} than its source file")
     return found
 
@@ -369,8 +375,7 @@ def check_whole_body(node: ast.FunctionDef, function: Any, module: Module) -> No
                     raise reject(following, module, "nothing runs this line. Remove it")
     if code.co_flags & SPECIAL:
         raise Untranslatable(f"{function.__qualname__} is a generator, so nothing runs it")
-    # Python decides at compile time which names are local. A local name never means a global.
-    local = {*code.co_varnames, *code.co_cellvars}
+    local = module.inside(function).local
     for call in ast.walk(node):
         if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in local:
             raise reject(call, module, "this calls a local name")
@@ -463,10 +468,13 @@ def class_module(cls: type) -> Module:
     return Module(name if type(name) is str else "")
 
 
-def class_asserts(cls: type) -> list[ast.expr]:
-    """Return the conditions that are true for each object of the class."""
+def class_asserts(cls: type) -> tuple[Module, list[ast.expr]]:
+    """Return the conditions that are true for each object of the class, and where they are."""
     methods = [item for item in class_node(cls).body if isinstance(item, ast.FunctionDef)]
-    return [s.test for m in methods for s in m.body if isinstance(s, ast.Assert)]
+    module = class_module(cls)
+    if methods:
+        module = module.inside(vars(cls)["__post_init__"])
+    return module, [s.test for m in methods for s in m.body if isinstance(s, ast.Assert)]
 
 
 def dataclass_options(node: ast.ClassDef, module: Module) -> dict[str, bool]:

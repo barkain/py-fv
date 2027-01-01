@@ -433,7 +433,7 @@
           }
         },
         "not_compared": {
-          "description": "The functions that both the code and the model use. The proof does not compare them.",
+          "description": "The functions and the constants that both the code and the model use. The proof does not compare them.",
           "type": "array",
           "items": {
             "type": "string"

@@ -8,14 +8,13 @@ and names for these. Then it compares the result with the type that Python store
 import ast
 import gc
 import inspect
-import operator
 import typing
-from collections.abc import Callable
 from types import FunctionType, GenericAlias
 from typing import Annotated, Any, ForwardRef, Literal, TypeAliasType
 
 from annotated_types import Ge, Gt, Le, Lt
 
+from pyfv.constants import read_number
 from pyfv.isolation import Untranslatable, fact, plain
 from pyfv.source import (
     Definition,
@@ -31,12 +30,6 @@ from pyfv.source import (
 )
 
 LIMITS: dict[type, str] = {Ge: "ge", Gt: "gt", Le: "le", Lt: "lt"}
-ARITHMETIC: dict[type[ast.operator], Callable[[int, int], Any]] = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Pow: operator.pow,
-}
 
 
 def read_annotation(node: ast.expr, module: Module) -> Any:
@@ -177,29 +170,6 @@ def read_limit(node: ast.expr, module: Module) -> Any:
     if kind not in LIMITS or name not in (None, LIMITS[kind]):
         raise reject(node, module, "this limit is not supported")
     return kind(read_number(value, module))
-
-
-def read_number(node: ast.expr, module: Module) -> int:
-    match node:
-        case ast.Constant(value=int() as number) if type(number) is int:
-            return number
-        case ast.UnaryOp(op=ast.USub(), operand=operand):
-            return -read_number(operand, module)
-        case ast.BinOp(left=left, op=op, right=right) if type(op) in ARITHMETIC:
-            result = ARITHMETIC[type(op)](read_number(left, module), read_number(right, module))
-            if type(result) is int:
-                return result
-        case ast.Name() | ast.Attribute():
-            match find(node, module):
-                case (
-                    Definition(
-                        module=owner, node=ast.Assign(value=value) | ast.AnnAssign(value=value)
-                    ) as found
-                ) if value is not None:
-                    number = read_number(value, owner)
-                    if type(found.value) is int and found.value == number:
-                        return number
-    raise reject(node, module, "a limit must be a number, or a name with one definition")
 
 
 def as_text(live: Any, module: Module) -> Any:

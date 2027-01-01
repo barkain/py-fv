@@ -17,11 +17,11 @@ import z3
 from annotated_types import Ge, Gt, Le, Lt
 
 from pyfv.annotations import field_types, function_types, is_record, item_type, signature
+from pyfv.constants import Constant, is_global, read_constant
 from pyfv.isolation import Untranslatable, state
 from pyfv.source import (
     Module,
     class_asserts,
-    class_module,
     find,
     function_node,
     location,
@@ -151,6 +151,13 @@ def text_of(term: Term, texts: Sequence[str] = _texts) -> str | None:
     return texts[number] if number < len(texts) else None
 
 
+def constant_term(value: Constant) -> Term:
+    if isinstance(value, str):
+        return text_term(value)
+    is_truth = isinstance(value, bool)
+    return z3.BoolVal(value, state()) if is_truth else z3.IntVal(value, state())
+
+
 # --- Types ---------------------------------------------------------------------------------
 
 
@@ -196,8 +203,9 @@ def rules_of(tp: Any, value: Value) -> list[Rule]:
             for key, hint in field_types(tp).items()
             for rule in rules_of(hint, value.fields[key])
         ]
-        for node in class_asserts(tp):
-            rules += assert_rules(node, value, class_module(tp))
+        module, asserts = class_asserts(tp)
+        for node in asserts:
+            rules += assert_rules(node, value, module)
         return rules
     if isinstance(value, Record) or value.sort() != sort_of(tp):
         raise Untranslatable(f"a value does not match its type {tp}")
@@ -352,14 +360,12 @@ class Translator:
 
     def _expr(self, node: ast.expr, env: Env, module: Module) -> Value:
         match node:
-            case ast.Constant(value=bool() as constant):
-                return z3.BoolVal(constant, state())
-            case ast.Constant(value=int() as constant):
-                return z3.IntVal(constant, state())
-            case ast.Constant(value=str() as constant):
-                return text_term(constant)
+            case ast.Constant(value=int() | str() as constant):
+                return constant_term(constant)
             case ast.Name(id=name) if name in env:
                 return env[name]
+            case ast.Name() | ast.Attribute() if is_global(node, module):
+                return constant_term(read_constant(node, module))
             case ast.Attribute(value=owner, attr=name):
                 record = self.expr(owner, env, module)
                 if isinstance(record, Record) and name in record.fields:
@@ -491,7 +497,7 @@ class Translator:
                     yield Outcome(tail.kind, tail.env, tail.value, conditions + tail.conditions)
 
     def returned(self, function: Any, body: list[ast.stmt], env: Env) -> Value:
-        outcomes = self.block(body, env, Module(function.__module__))
+        outcomes = self.block(body, env, Module(function.__module__).inside(function))
         if any(o.kind != "return" for o in outcomes):
             raise Untranslatable(f"{function.__name__}: a path ends without a return value")
         return merge([(o.conditions, typing.cast(Value, o.value)) for o in outcomes])
@@ -522,7 +528,7 @@ class Translator:
 
     def split_loop(self, function: Any, env: Env) -> Loop | None:
         """Split a function at its only top-level loop. Return None if it has no loop."""
-        node, module = function_node(function), Module(function.__module__)
+        node, module = function_node(function), Module(function.__module__).inside(function)
         types = function_types(function)
         index = next((i for i, s in enumerate(node.body) if isinstance(s, ast.For)), None)
         if index is None:
