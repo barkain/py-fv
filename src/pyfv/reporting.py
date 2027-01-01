@@ -13,6 +13,8 @@ from typing import Any
 
 from pyfv.base import Comparison, OldModel
 from pyfv.config import PROVE, TEST, Case, System
+from pyfv.facts import decision_as_data, facts_in
+from pyfv.gate import Action, Decision, decide
 from pyfv.generator import VERSION
 from pyfv.outcome import shown
 from pyfv.proving import Report
@@ -44,6 +46,7 @@ class Options:
     accepts_changes: bool = False
     replay: str | None = None  # a file or a folder with inputs
     save: str | None = None
+    gate: bool = False  # the strict rules decide
 
 
 @dataclass(slots=True)
@@ -107,6 +110,10 @@ class Run:
     is_partial: bool = False  # the run leaves out a registered subject
     compared: Compared | None = None
     issues: list[Issue] = field(default_factory=list)
+    # Only for `--gate`:
+    head: str | None = None  # the checked commit
+    is_dirty: bool | None = None  # True if the folder did not have exactly its files
+    place: str | None = None  # the path of the project in the repository
 
     @property
     def is_complete(self) -> bool:
@@ -119,10 +126,19 @@ class Run:
     def scope(self) -> str:
         if self.options.replay is not None:
             return "replay"
+        if self.options.gate:
+            return "gate"
         return "partial" if self.is_partial or not self.is_planned else "local"
 
     @property
+    def decision(self) -> Decision | None:
+        """Return the decision of the strict rules, only for `--gate`."""
+        return decide(facts_in(results_as_data(self))) if self.options.gate else None
+
+    @property
     def exit_code(self) -> int:
+        if decision := self.decision:
+            return decision.exit_code
         return exit_code_of(
             [result.ok for subject in self.subjects for result in subject.results],
             is_complete=self.is_complete and not self.issues,
@@ -135,6 +151,8 @@ class Run:
 
     @property
     def next_action(self) -> str:
+        if decision := self.decision:
+            return decision.action
         is_partial = self.is_partial or self.compared is None
         return next_action_of(
             self.exit_code, needs_approval=self.needs_approval, is_partial=is_partial
@@ -209,6 +227,17 @@ def lines_of_comparison(ref: str, compared: Compared) -> list[str]:
     return lines
 
 
+def lines_of_decision(decision: Decision) -> list[str]:
+    """Show each reason against the change. The results above already show the successes."""
+    lines = []
+    for finding in decision.findings:
+        if finding.action is not Action.ELIGIBLE:
+            about = finding.obligation
+            start = f"{about.name} ({about.method}): " if about else ""
+            lines.append(start + finding.detail)
+    return ["", f"Decision: {decision.action}", *indented(map(short, lines))]
+
+
 def indented(lines: Iterable[str]) -> list[str]:
     return [f"  {line}" for line in lines]
 
@@ -229,14 +258,25 @@ def printable(line: str) -> str:
 
 def as_json(run: Run) -> str:
     """Return one JSON object. It is only ASCII, so each terminal and each pipe can carry it."""
-    options = run.options
-    content = {
+    content, decision = results_as_data(run), run.decision
+    end = {
+        "gate": decision and decision_as_data(facts_in(content), decision),
+        "next_action": run.next_action,
+        "exit_code": run.exit_code,
+    }
+    return json.dumps(content | end, indent=2)
+
+
+def results_as_data(run: Run) -> dict[str, Any]:
+    """Return everything except the end of the report, which depends on these results."""
+    options, project = run.options, run.place or run.options.project
+    return {
         "schema_version": SCHEMA_VERSION,
         "scope": run.scope,
         "complete": run.is_complete,
         "run": {
             "versions": versions(),
-            "project": options.project,
+            "project": project,
             "options": {
                 "only": options.only,
                 "tla": options.tla,
@@ -244,12 +284,12 @@ def as_json(run: Run) -> str:
                 "accept_model_changes": options.accepts_changes,
                 "replay": options.replay,
                 "save": options.save,
+                "gate": options.gate,
             },
-            # py-fv does not know them. A trusted runner must add them itself.
-            "head": None,
-            "dirty": None,
+            "head": run.head,
+            "dirty": run.is_dirty,
         },
-        "subjects": [subject_as_json(subject, options.project) for subject in run.subjects],
+        "subjects": [subject_as_json(subject, project) for subject in run.subjects],
         "comparison": comparison_as_json(run),
         "issues": [
             {
@@ -259,10 +299,7 @@ def as_json(run: Run) -> str:
             }
             for issue in run.issues
         ],
-        "next_action": run.next_action,
-        "exit_code": run.exit_code,
     }
-    return json.dumps(content, indent=2)
 
 
 def versions() -> dict[str, str | None]:
@@ -393,6 +430,7 @@ def replay_as_json(result: Replay) -> dict[str, Any]:
 def result_as_json(result: Result) -> dict[str, Any]:
     return {
         "summary": "CHECKED" if result.ok else result.summary,
+        "outcome": result.outcome,
         "states": result.states,
         "checks_deadlock": result.checks_deadlock,
         **texts(result.details),
@@ -416,6 +454,7 @@ def comparison_as_json(run: Run) -> dict[str, Any] | None:
                 "summary": item.summary,
                 "needs_approval": item.summary.needs_approval,
                 **texts(item.details),
+                "lost": [short(line) for line in item.lost],
                 "old_model": item.old_model and old_model_as_json(item.old_model),
             }
             for item in run.compared.items

@@ -82,7 +82,7 @@ def method(report: Json, name: str) -> Json:
 def compared(project: Path, *options: str) -> tuple[int, str, list[str]]:
     report = report_of(project, "--base", "main", *options)
     [item] = report["comparison"]["items"]
-    return report["exit_code"], item["summary"], item["details"]
+    return report["exit_code"], item["summary"], [*item["details"], *item["lost"]]
 
 
 # --- The registration ------------------------------------------------------------------------
@@ -375,7 +375,8 @@ def test_the_package_of_a_type_counts(tmp_path: Path) -> None:
     commit(project)
     (project / "shop/__init__.py").write_text("LIMIT = 5\n")
     edit(project / "shop/types.py", "Ge(0)", "Ge(10)")
-    details = ["shop/__init__.py", "shop/types.py"]
+    lost = "The new model permits fewer inputs, for example not x=0"
+    details = ["shop/__init__.py", "shop/types.py", lost]
     assert compared(project) == (3, "MODEL CHANGED", details)
 
 
@@ -665,7 +666,7 @@ def test_an_incomplete_run_shows_a_weaker_requirement(text: Path) -> None:
     report = report_of(text, "--base", "main")
     [item] = report["comparison"]["items"]
     assert report["exit_code"] == 2
-    assert "This version requires fewer inputs" in item["details"]
+    assert item["lost"] == ["This version requires fewer inputs"]
 
 
 def test_a_weaker_requirement_is_never_hidden(text: Path) -> None:

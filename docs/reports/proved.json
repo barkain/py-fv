@@ -17,7 +17,8 @@
       "base": null,
       "accept_model_changes": false,
       "replay": null,
-      "save": null
+      "save": null,
+      "gate": false
     },
     "head": null,
     "dirty": null
@@ -95,6 +96,7 @@
   ],
   "comparison": null,
   "issues": [],
+  "gate": null,
   "next_action": "run_full",
   "exit_code": 0
 }

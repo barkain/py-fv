@@ -14,6 +14,8 @@ from typing import Any
 from pyfv.base import Comparison, OldModel, Summary
 from pyfv.config import PROVE, TEST, Case
 from pyfv.evaluation import Question, evaluate
+from pyfv.facts import decision_as_data, facts_in
+from pyfv.gate import decide
 from pyfv.proving import Report, Translation, name_of_goal
 from pyfv.schema import REPORT, check_form
 from pyfv.solve import Answer, Check, Status, combine
@@ -38,7 +40,7 @@ METHODS = (PROVE, TEST, "tlc", "replay")
 RESULTS = {  # the fields of a check that ran
     *("outcomes", "confirmation", "plan", "generator_version", "sample", "findings"),
     *("reason", "goal_count", "goals", "not_compared"),
-    *("states", "checks_deadlock", "details", "omitted_details"),
+    *("outcome", "states", "checks_deadlock", "details", "omitted_details"),
 }
 
 
@@ -104,6 +106,9 @@ def proofs_in(report: dict[str, Any]) -> list[Proof]:
     require(options.get("save") is None, "the option --save needs --replay")
     names = [(subject["kind"], subject["name"]) for subject in report["subjects"]]
     require(len({*names}) == len(names), "a case or a system appears two times")
+    is_gate, has_gate = options.get("gate") is True, "gate" in options
+    require(has_gate == ("gate" in report), "gate is missing or not correct")
+    require(is_gate == (scope == "gate"), "scope does not belong to the option --gate")
     proofs, results = list[Proof](), list[tuple[tuple[str, str], str]]()
     for (kind, name), subject in zip(names, report["subjects"], strict=True):
         only = options["only"]
@@ -120,7 +125,7 @@ def proofs_in(report: dict[str, Any]) -> list[Proof]:
             if result["summary"] in (NOT_RUN, SKIPPED):
                 require(RESULTS.isdisjoint(result), f"{name}: it has results, but it did not run")
             elif method == "tlc":
-                check_system(name, result)
+                check_system(name, result, has_outcome=has_gate)
             elif method == TEST:
                 check_tests(name, result)
             if method == PROVE:
@@ -166,8 +171,12 @@ def arguments_of(report: dict[str, Any]) -> list[tuple[Argument, ...]]:
     return [w.arguments for w in witnesses if w and w.status is WitnessStatus.CANDIDATE]
 
 
-def check_system(name: str, result: dict[str, Any]) -> None:
+def check_system(name: str, result: dict[str, Any], *, has_outcome: bool) -> None:
     is_ok = result["summary"] == "CHECKED"
+    outcome = result.get("outcome")
+    is_same = is_ok == (outcome == "CHECKED")
+    is_correct = is_same if has_outcome else outcome is None
+    require(is_correct, f"{name}: outcome is not correct")
     found = {result["states"] is not None, result["checks_deadlock"] is not None}
     require(found == {is_ok}, f"{name}: only a complete search has states")
 
@@ -214,15 +223,22 @@ def check_end(
     is_old: bool,
 ) -> None:
     """Compare the end of the report with the results of all cases and systems."""
-    options, comparison, issues = report["run"]["options"], report["comparison"], report["issues"]
+    run, comparison, issues = report["run"], report["comparison"], report["issues"]
+    options = run["options"]
     has_base = options["base"] is not None
     require(has_base == (comparison is not None), "the comparison does not belong to the options")
     if comparison is not None:
-        check_comparison(comparison, names, is_old=is_old, is_full=options["only"] is None)
+        is_full, has_lost = options["only"] is None, "gate" in options
+        check_comparison(comparison, names, is_old=is_old, has_lost=has_lost, is_full=is_full)
     is_compared = not has_base or comparison["status"] != "unavailable"
     # Without a subject, only the run itself knows if it read the registration.
     is_complete = NOT_RUN not in summaries and is_compared and bool(summaries or report["complete"])
     require(report["complete"] == is_complete, "complete is not correct")
+    if options.get("gate"):
+        check_decision(report)
+        return
+    # A runner can add the commit itself. But the strict rules did not decide.
+    require(report.get("gate") is None, "gate needs the option --gate")
     is_partial = report["scope"] == "partial"
     if summaries and (options["only"] is None or SKIPPED in summaries):
         require(is_partial == (SKIPPED in summaries), "scope is not correct")
@@ -240,10 +256,32 @@ def check_end(
     require(report["next_action"] == action, f"next_action must be {action}")
 
 
+def check_decision(report: dict[str, Any]) -> None:
+    """Apply the strict rules again."""
+    run, issues = report["run"], report["issues"]
+    options = run["options"]
+    is_allowed = options["base"] is not None and options["only"] is None
+    is_allowed &= not options["accept_model_changes"]
+    require(is_allowed, "--gate does not permit these options")
+    is_stale = any(issue["code"] == "stale_checkout" for issue in issues)
+    require((run["dirty"] is True) == is_stale, "run.dirty does not agree with the issues")
+    facts = facts_in(report)
+    decision = decide(facts)
+    is_correct = report["gate"] == decision_as_data(facts, decision)
+    require(is_correct, "gate does not agree with the results")
+    require(report["exit_code"] == decision.exit_code, f"exit_code must be {decision.exit_code}")
+    require(report["next_action"] == decision.action, f"next_action must be {decision.action}")
+
+
 def check_comparison(
-    comparison: dict[str, Any], names: Sequence[tuple[str, str]], *, is_old: bool, is_full: bool
+    comparison: dict[str, Any],
+    names: Sequence[tuple[str, str]],
+    *,
+    is_old: bool,
+    has_lost: bool,
+    is_full: bool,
 ) -> None:
-    items = [comparison_in(item, is_old=is_old) for item in comparison["items"]]
+    items = [comparison_in(i, is_old=is_old, has_lost=has_lost) for i in comparison["items"]]
     status, needs_approval = comparison["status"], None
     if status != "unavailable":
         is_same = all(item.summary.is_unchanged for item in items)
@@ -262,7 +300,7 @@ def check_comparison(
     require(is_correct, "comparison.needs_approval is not correct")
 
 
-def comparison_in(item: dict[str, Any], *, is_old: bool) -> Comparison:
+def comparison_in(item: dict[str, Any], *, is_old: bool, has_lost: bool) -> Comparison:
     name, old, old_model = item["name"], item["old_model"], None
     if old is not None:
         proof = old["prove"]
@@ -280,7 +318,10 @@ def comparison_in(item: dict[str, Any], *, is_old: bool) -> Comparison:
     require(is_correct, f"{name}: only a changed model has an old model")
     has_details = not summary.is_unchanged and not summary.is_removed
     require(bool(item["details"]) == has_details, f"{name}: details is not correct")
-    return Comparison(name, summary, tuple(item["details"]), old_model)
+    lost = item.get("lost", ())  # a report from before `--gate` does not have it
+    is_correct = ("lost" in item) == has_lost and (summary.needs_approval or not lost)
+    require(is_correct, f"{name}: lost is not correct")
+    return Comparison(name, summary, tuple(item["details"]), old_model, tuple(lost))
 
 
 # --- One proof -------------------------------------------------------------------------------

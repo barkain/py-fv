@@ -85,7 +85,7 @@ Comments and formatting are not a change. For a proof, an `import` that the mode
 | --- | --- | --- |
 | `MODEL UNCHANGED` | The proof uses the same model as the base version. | No |
 | `NEW CASE` | The base version does not have this case. Review the model. | No |
-| `MODEL CHANGED` | The specification is different. The message names the files. A file can also have the same content in another package. Then its relative imports can have another meaning. The message also names each change of the required methods and of the [plan of the tests](TESTS.md#the-inputs). | Yes |
+| `MODEL CHANGED` | The specification is different. The message names the files. A file can also have the same content in another package. Then its relative imports can have another meaning. The message also names each change of the required methods and of the [plan of the tests](TESTS.md#the-inputs), and [what the new version does not check any more](GATE.md#a-weaker-check). | Yes |
 | `CASE REMOVED` | py-fv no longer checks this function. | Yes |
 | `SPECIFICATION CHANGED` | The TLA+ files, the registration or the Python models of a system are different. | Yes |
 | `SYSTEM REMOVED` | py-fv no longer checks this system. | Yes |
@@ -164,6 +164,8 @@ For a changed model, py-fv also checks the new code with the old files of the sp
 | 2 | The check cannot run, it is not complete, or it checked nothing. |
 | 3 | A person must approve a changed specification. |
 
+The option [`--gate`](GATE.md#what-is-different-from-the-usual-rules) uses the same codes with stricter rules.
+
 The option `--format json` prints the same results for a program. It does not change the exit code. The [report guide](REPORT.md) describes the format. A proof never calls your functions. Only the option [`--replay`](REPLAY.md) and the cases that require [generated tests](TESTS.md) do this.
 
 ## Set up GitHub Actions
@@ -220,6 +222,8 @@ This repository uses the same steps in [`prove.yml`](../.github/workflows/prove.
 The label only tells the job that a person approved the change. It stays on the pull request after new commits. The review of the code owners is the real protection, so do steps 6 to 8.
 
 If your project has TLA+ systems, add `--tla` to the command. The GitHub runners have Java.
+
+The option [`--gate`](GATE.md) uses stricter rules. For example, a new case then needs a review too, and a missing `--tla` is an error. It also prints one decision for the complete project. It does not accept `--accept-model-changes`, so it cannot replace this job yet. But you can add it as a second job that is not required.
 
 For other CI systems, use the same command. `HEAD^1` is correct only if CI checks out a merge commit. If it does not, use your main branch: `--base origin/main`. Then CI must also get the history of that branch.
 

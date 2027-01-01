@@ -363,6 +363,7 @@ def test_an_answer_becomes_exactly_its_objects(answer: tuple[Path, Json]) -> Non
     file = {"path": "a.py", "digest": "0", "package": "", "is_installed": False}
     described: Json = {"files": {"a": file}, "problem": None, "code": None}
     described |= {"files_of_code": {}, "installed": ["a"], "outside": ["a"]}
+    described["permitted"] = {"values": [["x", "Int"]], "invalid": "a", "texts": ["a"]}
     genuine = answer[1] | {"described": {"case f": described}}
     assert decode(encode(asdict(read_as(Answer, genuine)))) == genuine
     results = []

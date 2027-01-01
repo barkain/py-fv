@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 # git sets these variables for its hooks. They would replace the repository of the folder.
@@ -20,6 +21,15 @@ class GitError(Exception):
     """git cannot do this."""
 
 
+@dataclass(frozen=True, slots=True)
+class Checkout:
+    """The version in a folder."""
+
+    head: str  # the commit
+    place: str  # the path of the folder from the root of the repository
+    changes: tuple[str, ...]  # the files that are not as in this commit
+
+
 def environment() -> dict[str, str]:
     """Return the environment without the variables of a git hook."""
     own = {name: value for name, value in os.environ.items() if name not in LOCAL}
@@ -32,13 +42,25 @@ def git(directory: Path, *arguments: str) -> str:
         command, cwd=directory, env=environment(), capture_output=True, check=False
     )
     if result.returncode != 0:
-        raise GitError(f"git {arguments[0]}: {result.stderr.decode(errors='replace').strip()}")
+        name = next(word for word in arguments if not word.startswith("-"))
+        raise GitError(f"git {name}: {result.stderr.decode(errors='replace').strip()}")
     return result.stdout.decode(errors="surrogateescape")
 
 
 def files(directory: Path, *arguments: str) -> frozenset[str]:
     """Return the output of a git command that lists files with the option `-z`."""
     return frozenset(filter(None, git(directory, *arguments, "-z").split("\0")))
+
+
+def checkout_of(directory: Path) -> Checkout:
+    """Compare the complete repository with HEAD. This leaves out the files that git ignores."""
+    root = Path(git(directory, "rev-parse", "--show-toplevel").removesuffix("\n"))
+    options = ("--porcelain", "--no-renames", "--untracked-files=all", "--ignore-submodules=none")
+    found = {line[3:] for line in files(root, "--no-optional-locks", "status", *options)}
+    # A person can tell git not to look at a file. Then `status` does not show its changes.
+    found |= {line[2:] for line in files(root, "ls-files", "-v") if line[0] != "H"}
+    place = directory.resolve().relative_to(root.resolve()).as_posix()
+    return Checkout(git(root, "rev-parse", "HEAD").strip(), place, tuple(sorted(found)))
 
 
 def common_version(directory: Path, ref: str) -> str:

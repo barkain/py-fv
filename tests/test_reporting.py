@@ -209,6 +209,7 @@ def test_a_system(project: Path) -> None:
     checked, skipped = report_of(project, "--tla"), report_of(project)
     assert tlc(checked) == {
         "summary": "CHECKED",
+        "outcome": "CHECKED",
         "states": 4324,
         "checks_deadlock": True,
         "details": [],
@@ -574,6 +575,15 @@ def test_the_examples_in_the_documents(
     example = json.loads((DOCS / f"reports/{name}.json").read_text())
     validate(example)
     assert comparable(example) == comparable(report_of(project, *options))
+
+
+@pytest.mark.parametrize("name", ["review", "replay"])
+def test_a_report_from_before_the_strict_rules(name: str) -> None:
+    text = (Path(__file__).parent / f"old_reports/{name}_before_gate.json").read_text()
+    old = json.loads(text)
+    assert '"gate"' not in text and '"lost"' not in text
+    Draft202012Validator(SCHEMA).validate(old)
+    validate(old)
 
 
 @pytest.mark.parametrize("name", ["failed", "review"])

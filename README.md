@@ -243,7 +243,7 @@ A pull request can weaken the code and the model together. To find this, compare
 uv run pyfv examples --base origin/main
 ```
 
-If the model, its rules, its types or its required methods are different, the exit code is 3. Then a person must review the change. The [CI guide](docs/CI.md) shows how to set this up in GitHub Actions.
+If the model, its rules, its types or its required methods are different, the exit code is 3. Then a person must review the change. The [CI guide](docs/CI.md) shows how to set this up in GitHub Actions. The option [`--gate`](docs/GATE.md) uses stricter rules, and prints one decision for the complete project.
 
 ## Results
 

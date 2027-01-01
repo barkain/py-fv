@@ -31,6 +31,7 @@ ISSUE: Json = {"code": "program_error", "message": "x", "subjects": []}
 STOPPED: Json = {"complete": False, "issues": [ISSUE], "exit_code": 2, "next_action": "hold"}
 CHECKED: Json = {
     "summary": "CHECKED",
+    "outcome": "CHECKED",
     "states": 1,
     "checks_deadlock": True,
     "details": [],
@@ -53,7 +54,7 @@ def report_in(name: str) -> Any:
 
 def compared(name: str, summary: str, *, needs_approval: bool = True, **parts: Any) -> Json:
     item = {"kind": "case", "name": name, "summary": summary, "needs_approval": needs_approval}
-    return item | {"details": [], "omitted_details": 0, "old_model": None} | parts
+    return item | {"details": [], "omitted_details": 0, "lost": [], "old_model": None} | parts
 
 
 def changed(name: str, changes: Json) -> Json:
@@ -100,6 +101,16 @@ CONTRADICTIONS: list[tuple[str, str, Json]] = [
         "proved",
         ONLY_SYSTEM | {f"{CASE}.methods.tlc.states": None, f"{OPTIONS}.tla": True},
     ),
+    *(
+        (
+            "queue: outcome is not correct",
+            "proved",
+            ONLY_SYSTEM | {f"{CASE}.methods.tlc.{key}": value, f"{OPTIONS}.tla": True},
+        )
+        for key, value in [("outcome", MISSING), ("outcome", "VIOLATION"), ("summary", "FAILED")]
+    ),
+    ("checkout: lost is not correct", "review", {f"{UNCHANGED}.lost": MISSING}),
+    ("checkout: lost is not correct", "review", {f"{UNCHANGED}.lost": ["a proof"]}),
     (
         "the issue program_error names a case or a system without a result",
         "proved",

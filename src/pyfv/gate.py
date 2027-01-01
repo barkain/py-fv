@@ -1,7 +1,7 @@
 """Decide what can happen to a change: strict rules for a protected CI job.
 
 This module only applies rules to facts. It runs no check, reads no file and calls no service. The
-command `pyfv` does not use it yet. `docs/GATE.md` describes the rules.
+option `--gate` uses it, and `facts` collects the facts. `docs/GATE.md` describes the rules.
 
 Nothing passes by silence. A result is a success only if it is the one positive outcome of its
 method, and a value that the rules do not know stops the change.
@@ -99,6 +99,8 @@ OUTCOMES: dict[str, dict[str, Reason]] = {
         "VIOLATION": Reason.FAILED_CHECK,
         "WARNING": Reason.FAILED_CHECK,
         "ZERO_STATES": Reason.FAILED_CHECK,
+        "OPEN": Reason.FAILED_CHECK,
+        "UNSUPPORTED": Reason.FAILED_CHECK,
     },
 }
 
@@ -288,7 +290,8 @@ def about_change(facts: Facts) -> Iterator[Finding]:
     if facts.comparison == "unchanged":
         yield Finding(Reason.UNCHANGED, "the specification did not change")
     elif facts.comparison == "unavailable":
-        yield Finding(Reason.BASE_UNAVAILABLE, "the comparison with the base version did not run")
+        detail = "a part of the comparison with the base version is missing"
+        yield Finding(Reason.BASE_UNAVAILABLE, detail)
     elif is_one_of(facts.comparison, CHANGED):
         # A reduction also contains the normal approval, but not the other way round.
         enough = ("reduction",) if facts.comparison == "weakened" else ("owner", "reduction")
