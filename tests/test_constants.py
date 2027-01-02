@@ -2,6 +2,7 @@
 
 import ast
 import importlib
+import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -84,6 +85,56 @@ def test_the_value_of_a_text(make_module: MakeModule) -> None:
     assert prove(other.code, other.model).verdict == "FAILED"
     unknown = make_module(START + code.replace("s == PAID", 's == "open"').format("new") + model)
     assert Status.REFUTED in {c.status for c in prove(unknown.code, unknown.model).failures}
+
+
+@pytest.mark.parametrize("operator", ["+", "*"])
+def test_a_name_that_occurs_many_times(make_module: MakeModule, operator: str) -> None:
+    """Without a memory, this proof would calculate `B0` 2**60 times."""
+    first = {"+": 1, "*": -1}[operator]
+    lines = [f"B{i} = B{i - 1} {operator} B{i - 1}\n" for i in range(1, 61)]
+    text = f"B0 = {first}\n" + "".join(lines) + "def f(x: int) -> int:\n    return x + B60\n"
+    module = make_module(text)
+    model = f"def f(x: int) -> int:\n    return x + {module.B60}\n"
+    assert prove(module.f, make_module(model).f).ok
+
+
+def test_the_memory_keeps_modules_apart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two files can have the same text, and the names can have different values."""
+    for name, value in (("one", 1), ("two", 2)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "base.py").write_text(f"LIMIT = {value}\n")
+        (tmp_path / name / "limits.py").write_text("from .base import LIMIT\nK = LIMIT * 10\n")
+    use = "import one.limits\nimport two.limits\n\ndef f(x: int) -> int:\n    return x + "
+    (tmp_path / "same_text.py").write_text(use + "one.limits.K * 100 + two.limits.K\n")
+    (tmp_path / "same_text_model.py").write_text("def f(x: int) -> int:\n    return x + 1020\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    code, model = map(importlib.import_module, ("same_text", "same_text_model"))
+    assert prove(code.f, model.f).ok
+
+
+@pytest.mark.parametrize(
+    ("text", "is_allowed"),
+    [
+        ("2 ** 6000", True),
+        ("2 ** 9999", True),
+        ("2 ** 10000", False),
+        ("(-2) ** 9999", True),
+        ("3 ** 6309", True),  # 10,000 bits
+        ("3 ** 6310", False),
+        ("1 ** (2 ** 9999)", True),
+        ("(-1) ** (2 ** 9999)", True),
+        ("0 ** (2 ** 9999)", True),
+        ("2 ** (2 ** 9999)", False),
+    ],
+)
+def test_the_largest_power(text: str, is_allowed: bool) -> None:
+    """Only the size of the result counts, and py-fv never calculates a much larger number."""
+    node = ast.parse(text, mode="eval").body
+    if is_allowed:
+        assert read_constant(node, Module("nothing")) == eval(text)
+        return
+    with pytest.raises(Untranslatable, match="too large"):
+        read_constant(node, Module("nothing"))
 
 
 def test_a_constant_as_a_divisor(make_module: MakeModule) -> None:
@@ -315,6 +366,83 @@ def test_a_constant_in_tla(make_module: MakeModule) -> None:
         for parts in (("LIMIT = 5", "LIMIT"), ("", "5"))
     ]
     assert texts[0] == texts[1]
+
+
+HEAD = "from settings import LIMIT\n"
+USE = "\n\ndef f(x: int) -> int:\n    return x + {}\n"
+ROW = """
+from dataclasses import dataclass
+from settings import LIMIT
+
+@dataclass(frozen=True)
+class Row:
+    size: int
+
+    def __post_init__(self) -> None:
+        assert self.size <= CONDITION
+"""
+ROW_HEAD = "from shapes import Row\n" + HEAD
+
+
+@pytest.mark.parametrize(
+    ("code", "model", "shared"),
+    [
+        (HEAD + USE.format("LIMIT"), HEAD + USE.format("LIMIT"), ["settings.LIMIT"]),
+        (HEAD + "K: int = LIMIT" + USE.format("K"), HEAD + USE.format("LIMIT"), ["settings.LIMIT"]),
+        (
+            HEAD + "K = 2 * LIMIT" + USE.format("K"),
+            HEAD + USE.format("LIMIT * 2"),
+            ["settings.LIMIT"],
+        ),
+        (
+            HEAD + "K = LIMIT + 1\nM = K - 1" + USE.format("M"),
+            "import settings\nN = -settings.LIMIT" + USE.format("-N"),
+            ["settings.LIMIT"],
+        ),
+        (  # both names, because the value of one comes from the other
+            "from settings import TWICE" + USE.format("TWICE"),
+            "from settings import TWICE" + USE.format("TWICE"),
+            ["settings.LIMIT", "settings.TWICE"],
+        ),
+        (  # a local name of the function is not the name in the other constant
+            HEAD + "K = 2 * LIMIT\n\n\n"
+            "def f(x: int) -> int:\n    LIMIT = x\n    return LIMIT + K\n",
+            HEAD + USE.format("LIMIT * 2"),
+            ["settings.LIMIT"],
+        ),
+        ("K = 5" + USE.format("K"), "K = 5" + USE.format("K"), []),
+        (HEAD + USE.format("LIMIT"), USE.format("5"), []),
+    ],
+)
+def test_the_names_that_nothing_compares(
+    tmp_path: Path, code: str, model: str, shared: list[str]
+) -> None:
+    project = write_case(tmp_path / "project", code, model)
+    (project / "settings.py").write_text("LIMIT = 5\nTWICE = LIMIT * 2\n")
+    assert not_compared(project) == shared
+
+
+@pytest.mark.parametrize("condition", ["LIMIT", "K - 1"])
+def test_a_constant_that_an_assert_promises(tmp_path: Path, condition: str) -> None:
+    """The type is the only reason for this proof. So a person must see the constant."""
+    project = write_case(
+        tmp_path / "project",
+        ROW_HEAD + "\n\ndef f(x: Row) -> bool:\n    return x.size <= LIMIT\n",
+        ROW_HEAD + "\n\ndef f(x: Row) -> bool:\n    return True\n",
+    )
+    (project / "settings.py").write_text("LIMIT = 5\n")
+    row = ROW.replace("@dataclass(", "K = LIMIT + 1\n\n@dataclass(")
+    (project / "shapes.py").write_text(row.replace("CONDITION", condition))
+    expected = ["settings.LIMIT", "shapes.K"] if "K" in condition else ["settings.LIMIT"]
+    assert not_compared(project) == expected
+
+
+def not_compared(project: Path) -> list[str]:
+    result = pyfv(project, "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    [subject] = json.loads(result.stdout)["subjects"]
+    found: list[str] = subject["methods"]["prove"]["not_compared"]
+    return found
 
 
 # --- Random texts ----------------------------------------------------------------------------

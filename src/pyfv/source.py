@@ -468,7 +468,7 @@ def class_module(cls: type) -> Module:
     return Module(name if type(name) is str else "")
 
 
-def class_asserts(cls: type) -> tuple[Module, list[ast.expr]]:
+def class_asserts(cls: Any) -> tuple[Module, list[ast.expr]]:
     """Return the conditions that are true for each object of the class, and where they are."""
     methods = [item for item in class_node(cls).body if isinstance(item, ast.FunctionDef)]
     module = class_module(cls)

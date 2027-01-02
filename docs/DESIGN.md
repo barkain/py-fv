@@ -131,7 +131,7 @@ Every rule of a type is a goal for the code that creates a value. For a value th
 
 An object of a subclass is also a valid value for Python. But the subclass can have its own `__post_init__`, so the `assert` of the first class does not run. py-fv rejects a dataclass if the program has a subclass of it.
 
-An `assert` of a type can call a function that the code calls too. Then the type promises the result of this function, and nothing compares it with the model. The same is true for a function or a [constant](#constants) that both sides use directly. In these cases, the output contains `Not compared, because both sides use it` with the name.
+An `assert` of a type can call a function that the code calls too. Then the type promises the result of this function, and nothing compares it with the model. The same is true for a [constant](#constants) in such an `assert`, and for a function or a constant that both sides use directly. In these cases, the output contains `Not compared, because both sides use it` with the name.
 
 The same rules apply to the TLA+ operator of a dataclass, such as `ValidJob`. First it compares the value with a set of records, so the value must have exactly the fields of the class, with the correct types. After that, it contains only what is true for every existing value, because a specification can use it to select states. The other goals must be proved first.
 
@@ -194,7 +194,7 @@ A function can use `LIMIT` or `settings.LIMIT`. For such a name, three things mu
 - **Python has the same value after the import**, with the same type. So `1` and `True` are different.
 - **The name is global in the function.** Python decides this for the complete function. If one path gives a value to a local name `LIMIT`, then `LIMIT` never means the constant, also on the other paths.
 
-Write the number in the model again. Then a wrong number in the code refutes the proof. If both sides import the same constant, nothing compares it, and the output says so.
+Write the number in the model again. Then a wrong number in the code refutes the proof. If both sides use the same constant, nothing compares it, and the output says so. This includes a constant that gives the value of another one: for `PRICE = 2 * LIMIT`, the output also names `LIMIT`. The limits in a type annotation are not in this list, because they are a part of the specification.
 
 **Limit:** a program can change a constant after the import, in the same way as it can replace a function. If a function of the same file does this with `global`, py-fv rejects the constant. But py-fv does not see an assignment in another module, for example `settings.LIMIT = 7` in a function that reads the command line. Give such a value to the function as a parameter.
 

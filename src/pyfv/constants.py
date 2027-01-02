@@ -9,6 +9,7 @@ import operator
 from collections.abc import Callable
 from typing import Any
 
+from pyfv.isolation import PROOF
 from pyfv.source import Definition, Module, find, reject
 
 type Constant = int | str  # a bool is an int too
@@ -39,17 +40,31 @@ def calculated(node: ast.expr, module: Module) -> Constant:
             return -read_number(operand, module)
         case ast.BinOp(left=left, op=op, right=right) if type(op) in ARITHMETIC:
             a, b = read_number(left, module), read_number(right, module)
-            if type(op) is ast.Pow and (b < 0 or a.bit_length() * b > MOST_BITS):
+            # A result has more than `(a.bit_length() - 1) * b` bits, and at most two times as many.
+            if type(op) is ast.Pow and (b < 0 or (a.bit_length() - 1) * b >= MOST_BITS):
                 raise reject(node, module, "the exponent is too large, or it is negative")
             return ARITHMETIC[type(op)](a, b)
         case ast.Name() | ast.Attribute():
             found = find(node, module)
             if text := text_of_constant(found):
-                constant = read_constant(text, found.module)
+                constant = value_in_source(found, text)
                 if type(found.value) is type(constant) and found.value == constant:
                     return constant
                 raise reject(node, module, "Python uses another value than the source file")
     raise reject(node, module, "a constant must be an int, a bool or a text, without a call")
+
+
+def value_in_source(found: Definition, text: ast.expr) -> Constant:
+    """Calculate each constant only one time in a proof.
+
+    With `B = A + A`, `C = B + B` and so on, each new line would make the work two times longer.
+    """
+    proof = PROOF.get()
+    known = proof.constants if proof else {}
+    place = found.module.name, found.name
+    if place not in known:
+        known[place] = read_constant(text, found.module)
+    return known[place]
 
 
 def read_number(node: ast.expr, module: Module) -> int:

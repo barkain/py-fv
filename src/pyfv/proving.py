@@ -1,7 +1,7 @@
 """Prove that a function returns the same result as its model."""
 
 import ast
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from itertools import zip_longest
@@ -21,7 +21,15 @@ from pyfv.annotations import (
 from pyfv.constants import is_global, text_of_constant
 from pyfv.isolation import Untranslatable, find_generated, one_proof
 from pyfv.solve import Check, Problem, Status, problem_of, solve_all
-from pyfv.source import Module, class_node, find, function_node, location, object_of
+from pyfv.source import (
+    Module,
+    class_asserts,
+    class_node,
+    find,
+    function_node,
+    location,
+    object_of,
+)
 from pyfv.translate import (
     Env,
     Goal,
@@ -37,7 +45,7 @@ from pyfv.translate import (
 from pyfv.witness import Parameter, is_short
 
 type Function = Callable[..., Any]
-type Place = tuple[tuple[int, int] | None, str]  # the file and the name of a function
+type Place = tuple[tuple[int, int] | None, str]  # the file, and a name in it
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,10 +204,12 @@ def used_by(function: Function) -> dict[Place, str]:
         node: ast.AST
         if is_record(current):
             node, types = class_node(current), field_types(current)
+            inside, texts = class_asserts(current)
+            found |= constants_in(texts, inside)
         else:
             node, types = function_node(current), function_types(current)
             found[place] = f"{module.name}.{current.__name__}"
-            found |= constants_in(node, module.inside(current))
+            found |= constants_in(node.body, module.inside(current))
         new += [tp for tp in (item_type(tp) or tp for tp in types.values()) if is_record(tp)]
         for call in (part for part in ast.walk(node) if isinstance(part, ast.Call)):
             with suppress(Untranslatable):  # the proof has read each call that can run
@@ -208,16 +218,21 @@ def used_by(function: Function) -> dict[Place, str]:
     return found
 
 
-def constants_in(function: ast.FunctionDef, module: Module) -> dict[Place, str]:
-    """Return the constants in the body of a function. The types are a part of both sides."""
+def constants_in(texts: Sequence[ast.AST], module: Module) -> dict[Place, str]:
+    """Return the constants in these texts, and the constants that give their values."""
     found: dict[Place, str] = {}
-    for part in (part for statement in function.body for part in ast.walk(statement)):
-        if isinstance(part, ast.Name | ast.Attribute) and is_global(part, module):
-            with suppress(Untranslatable):  # the proof has read each constant that it needs
-                definition = find(part, module)
-                if text_of_constant(definition):
-                    owner, name = definition.module, definition.name
-                    found[place_in(owner, name)] = f"{owner.name}.{name}"
+    new = [(text, module) for text in texts]
+    while new:
+        text, user = new.pop()
+        for part in ast.walk(text):
+            if isinstance(part, ast.Name | ast.Attribute) and is_global(part, user):
+                with suppress(Untranslatable):  # the proof has read each constant that it needs
+                    definition = find(part, user)
+                    if value := text_of_constant(definition):
+                        owner, name = Module(definition.module.name), definition.name
+                        if (place := place_in(owner, name)) not in found:
+                            found[place] = f"{owner.name}.{name}"
+                            new.append((value, owner))
     return found
 
 
