@@ -3,8 +3,10 @@
 import ast
 import importlib
 import json
+import os
 import re
-from collections.abc import Iterator
+import shutil
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType
 
@@ -439,6 +441,27 @@ def test_a_constant_that_an_assert_promises(tmp_path: Path, condition: str) -> N
     (project / "shapes.py").write_text(row.replace("CONDITION", condition))
     expected = ["settings.LIMIT", "shapes.K"] if "K" in condition else ["settings.LIMIT"]
     assert not_compared(project) == expected
+
+
+@pytest.mark.parametrize("order", ["a + b", "b + a"])
+@pytest.mark.parametrize("link", [os.symlink, os.link, shutil.copyfile])
+def test_two_modules_with_one_file(
+    tmp_path: Path, order: str, link: Callable[[Path, Path], object]
+) -> None:
+    """Each module imports its own `RATE`, also if both modules have the same file."""
+    project = write_case(
+        tmp_path / "project",
+        "from east.fee import K as a\nfrom west.fee import K as b\n\n\n"
+        f"def f(x: int) -> int:\n    return x + {order}\n",
+        "from west.rates import RATE\n\n\ndef f(x: int) -> int:\n    return x + 10 + RATE * 10\n",
+    )
+    for number, name in enumerate(("east", "west"), 1):
+        (project / name).mkdir()
+        (project / name / "__init__.py").write_text("")
+        (project / name / "rates.py").write_text(f"RATE = {number}\n")
+    (project / "east/fee.py").write_text("from .rates import RATE\n\nK = RATE * 10\n")
+    link(project / "east/fee.py", project / "west/fee.py")
+    assert not_compared(project) == ["west.rates.RATE"]
 
 
 def not_compared(project: Path) -> list[str]:

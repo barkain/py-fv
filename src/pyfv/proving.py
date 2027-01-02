@@ -235,6 +235,7 @@ def record_in(tp: Any) -> Any | None:
 def constants_in(texts: Sequence[ast.AST], module: Module) -> dict[Place, str]:
     """Return the constants in these texts, and the constants that give their values."""
     found: dict[Place, str] = {}
+    seen = set[tuple[str, str]]()  # two modules with one file can import different values
     new = [(text, module) for text in texts]
     while new:
         text, user = new.pop()
@@ -244,8 +245,9 @@ def constants_in(texts: Sequence[ast.AST], module: Module) -> dict[Place, str]:
                     definition = find(part, user)
                     if value := text_of_constant(definition):
                         owner, name = Module(definition.module.name), definition.name
-                        if (place := place_in(owner, name)) not in found:
-                            found[place] = f"{owner.name}.{name}"
+                        if (owner.name, name) not in seen:
+                            seen.add((owner.name, name))
+                            found[place_in(owner, name)] = f"{owner.name}.{name}"
                             new.append((value, owner))
     return found
 
