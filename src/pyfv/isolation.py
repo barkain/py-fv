@@ -73,6 +73,7 @@ class Proof:
     constants: dict[tuple[str, str], int | str] = field(default_factory=dict)  # module, name
     modules: set[str] = field(default_factory=set)  # each module whose text py-fv has read
     compiled: list[CodeType] = field(default_factory=list)  # code that py-fv makes itself
+    steps: int = 0  # see `count_steps`
     makes_class: bool = False  # `dataclass` compiles the methods of a new class
     # More names of Python that `source.find` permits. A real proof never has one.
     names: dict[str, object] = field(default_factory=dict)
@@ -81,6 +82,7 @@ class Proof:
 
 
 PROOF: ContextVar[Proof | None] = ContextVar("PROOF", default=None)
+MOST_STEPS = 200_000  # the largest example of the repository needs about 3,500
 ONE_AT_A_TIME = RLock()  # the guard and the garbage collector belong to the whole process
 
 
@@ -102,6 +104,15 @@ def one_proof() -> Iterator[Proof]:
             raise Untranslatable(reason) from error
         finally:
             PROOF.reset(token)
+
+
+def count_steps(number: int = 1) -> None:
+    """Stop a translation that grows without an end, after the same step on each computer."""
+    if proof := PROOF.get():
+        proof.steps += number
+        if proof.steps > MOST_STEPS:
+            reason = f"the translation needs more than {MOST_STEPS:,} steps"
+            raise Untranslatable(f"{reason}. Each call of a function repeats its complete work")
 
 
 def new_state() -> z3.Context:

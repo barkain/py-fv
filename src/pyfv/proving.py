@@ -154,7 +154,8 @@ def decide(translation: Translation, timeout_ms: int = 20_000) -> Report:
 
 
 def translation_of(code: Function, model: Function, rules: Function | None) -> Translation:
-    with one_proof():
+    with one_proof() as proof:
+        proof.steps = 0  # each case has its own limit
         problems = tuple(problem_of(goal) for goal in goals_for(code, model, rules))
         by_code, by_model = used_by(code), used_by(model)
         by_rules = used_by(rules) if rules else {}
