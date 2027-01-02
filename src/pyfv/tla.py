@@ -350,7 +350,8 @@ def checked_by(project: Path, system: System) -> set[str]:
     except (SettingsError, OSError):  # then the check of this version fails
         return set()
     named = (settings.sections.get(keyword, []) for keyword in (*INVARIANTS, *PROPERTIES))
-    return {*chain(*named), *(["deadlocks"] if settings.checks_deadlock else [])}
+    # An invariant can have each name without a space.
+    return {*chain(*named), *(["possible deadlocks"] if settings.checks_deadlock else [])}
 
 
 def is_name(word: str) -> bool:

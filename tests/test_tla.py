@@ -877,7 +877,9 @@ def test_what_a_configuration_checks(tmp_path: Path) -> None:
     file.write_text("INVARIANT A\nINVARIANTS B\nPROPERTY C\nPROPERTIES D E\nCHECK_DEADLOCK FALSE\n")
     assert checked_by(tmp_path, system) == {*"ABCDE"}
     file.write_text("INVARIANT A\n")
-    assert checked_by(tmp_path, system) == {"A", "deadlocks"}
+    assert checked_by(tmp_path, system) == {"A", "possible deadlocks"}
+    file.write_text("INVARIANT deadlocks\nCHECK_DEADLOCK FALSE\n")  # only a name
+    assert checked_by(tmp_path, system) == {"deadlocks"}
     file.write_text("SYMMETRY A\n")  # the check of this version fails
     assert checked_by(tmp_path, system) == set()
 

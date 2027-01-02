@@ -42,7 +42,13 @@ In all other situations, the exit code is the same. If several situations occur 
 
 ### One commit
 
-The result must be about a commit, and not about other files in the folder. So py-fv compares the complete repository with `HEAD` before and after the checks. A changed file, a new file, a staged file and a changed submodule are not permitted. The [report](REPORT.md) contains the commit in `run.head`.
+The result must be about a commit, and not about other files in the folder. So py-fv compares the complete repository with `HEAD` before and after the checks. Each entry of the folder must be in the commit, or git must ignore it. So these are not permitted:
+
+- a changed file, a new file or a staged file
+- an entry that `git status` does not show: a named pipe, a socket, an empty folder, or a folder that py-fv cannot read
+- a submodule without its files, or with another commit. Use `git submodule update --init --recursive`. The same rules apply to the files of each submodule.
+
+The [report](REPORT.md) contains the commit in `run.head`.
 
 Files that git ignores are permitted, for example a file that a build step writes. If the code uses such a file, the job must write it from the same commit.
 
@@ -56,7 +62,7 @@ Files that git ignores are permitted, for example a file that a build step write
 | `That project does not check it any more` | Another project does not register the case or the system any more. Perhaps it moved to this project. |
 | `This version does not require a proof any more`, or `generated tests` | `require` has one method less. |
 | `This version requires fewer inputs` | `testing.samples` is smaller. |
-| `This version does not check X any more` | `X` is the earlier function in `code` or `rules`, an operator of a system, or an invariant, a property or `deadlocks` in the `.cfg` file. |
+| `This version does not check X any more` | `X` is the earlier function in `code` or `rules`, an operator of a system, or an invariant, a property or `possible deadlocks` in the `.cfg` file. |
 | `The new model permits fewer inputs, for example not X` | A type of a parameter is smaller. Both solvers compare the types of the two models. |
 | `py-fv does not know if the new model permits fewer inputs` | For example, the model has other parameters, or py-fv cannot read the old one. |
 
@@ -129,5 +135,5 @@ An approval never changes a failed check. A failed check gives the exit code 1 o
 - **The check is only as good as its base version.** The command accepts each version after `--base`. The job must use the target branch.
 - **The rules do not limit a repair.** The program that starts an agent must also check the number of attempts and the files that the agent changed.
 - **One project.** Each run makes a decision about one project. If a repository has several projects, each one needs its own run.
-- **git can miss a change.** git looks at the time and the size of a file before it reads the file. A program can change a file and then restore both.
+- **git can miss a change.** git looks at the time and the size of a file before it reads the file. A program can change a file and then restore both. git also compares a file only after its own conversions, for example of the line ends.
 - **The pilot has its own facts.** The program in [`pilot`](../pilot/README.md) collects them from the report of a check and the report of a replay, for the repair of one case.

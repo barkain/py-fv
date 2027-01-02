@@ -103,6 +103,30 @@ def test_the_rules_of_a_dataclass(
     assert (found is None) if lost is None else lost in (found or "")
 
 
+@pytest.mark.parametrize(
+    ("old", "new", "lost"),
+    [
+        ("x: tuple[Tag, ...]", "", UNKNOWN),
+        ("x: Tag", "", UNKNOWN),
+        ("x: Tag", "x: tuple[Tag, ...]", UNKNOWN),
+        ("x: Tag", "x: int", UNKNOWN),
+        ("x: Tag", "y: Tag", UNKNOWN),
+        ("x: Tag", "x: Tag", None),
+        ("x: Row", "x: Open", UNKNOWN),
+    ],
+)
+def test_a_dataclass_without_fields(
+    make_module: MakeModule, old: str, new: str, lost: str | None
+) -> None:
+    start = (
+        f'{START}@dataclass(frozen=True)\nclass Tag:\n    """A mark."""\n\n\n'
+        "@dataclass(frozen=True)\nclass Row:\n    tag: Tag\n    size: int\n\n\n"
+        "@dataclass(frozen=True)\nclass Open:\n    size: int\n\n\n"
+    )
+    found = lost_inputs(permitted(make_module, old, start), permitted(make_module, new, start))
+    assert (found is None) if lost is None else (found or "").startswith(lost)
+
+
 def test_an_unknown_type_is_perhaps_smaller(make_module: MakeModule) -> None:
     known = permitted(make_module, "x: int")
     assert lost_inputs(None, known) == lost_inputs(known, None) == UNKNOWN
@@ -161,4 +185,4 @@ def test_random_limits(make_module: MakeModule) -> None:
 def test_all_parameters_are_there(make_module: MakeModule) -> None:
     found = permitted(make_module, "a: int, /, b: str, *, c: Table, d: tuple[bool, ...]", RECORD)
     names = [name for name, _ in found.values]
-    assert names == ["a", "b", "c.row.kind", "c.row.size", "c.is_open", "d[]"]
+    assert names == ["a", "b", "c", "c.row", "c.row.kind", "c.row.size", "c.is_open", "d[]"]

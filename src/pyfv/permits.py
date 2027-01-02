@@ -63,6 +63,7 @@ def permitted_by(reference: str) -> Permitted:
 
 def leaves(name: str, value: Value) -> Iterator[tuple[str, str]]:
     if isinstance(value, Record):
+        yield name, "record"  # a dataclass without fields is also a parameter
         for key, part in value.fields.items():
             yield from leaves(f"{name}.{key}", part)
     else:

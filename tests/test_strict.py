@@ -2,10 +2,12 @@
 
 import json
 import os
+import shutil
 from collections.abc import Callable
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
+from socket import AF_UNIX, socket
 from typing import Any
 
 import pytest
@@ -358,7 +360,150 @@ def test_a_change_in_a_submodule(small: Path, tmp_path: Path) -> None:
     commit(small)
     assert checkout_of(small).changes == ()
     (small / "sub/new").write_text("")
+    assert checkout_of(small).changes == ("project/sub/new",)
+    commit(small / "sub")
     assert checkout_of(small).changes == ("project/sub",)
+
+
+def without_files(project: Path) -> str:
+    git(project, "submodule", "deinit", "-q", "-f", "lib")
+    return "project/lib (a submodule without its files)"
+
+
+def without_repository(project: Path) -> str:
+    """git uses the outer repository if this folder is not complete."""
+    (project / "lib/.git").unlink()
+    (project / "lib/.git").mkdir()
+    (project / "lib/__init__.py").write_text(CODE)
+    return "project/lib (a submodule without its files)"
+
+
+def without_folder(project: Path) -> str:
+    shutil.rmtree(project / "lib")
+    return "project/lib, project/lib (a submodule without its files)"
+
+
+def another_folder(project: Path) -> str:
+    """git looks at the copy, and Python uses the files of the submodule."""
+    shutil.copytree(project / "lib", project.parent.parent / "copy")
+    git(project / "lib", "config", "core.worktree", str(project.parent.parent / "copy"))
+    (project / "lib/__init__.py").write_text(CODE)
+    return "project/lib (a submodule without its files)"
+
+
+def hidden_in_submodule(project: Path) -> str:
+    git(project / "lib", "update-index", "--skip-worktree", "__init__.py")
+    (project / "lib/__init__.py").write_text(CODE)
+    return "project/lib/__init__.py"
+
+
+def pipe_in_submodule(project: Path) -> str:
+    os.mkfifo(project / "lib/running")
+    return "project/lib/running"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        without_files,
+        without_repository,
+        without_folder,
+        another_folder,
+        hidden_in_submodule,
+        pipe_in_submodule,
+    ],
+)
+def test_an_incomplete_submodule(
+    small: Path, tmp_path: Path, change: Callable[[Path], str]
+) -> None:
+    """Python can import another file, for example `lib.py` and not `lib/__init__.py`."""
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "__init__.py").write_text(CODE.replace("return ", "return 1 + "))
+    git(other, "init", "-q", "-b", "main")
+    commit(other)
+    git(small, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(other), "lib")
+    (small / "lib.py").write_text(CODE)
+    settings = (small / "pyproject.toml").read_text()
+    (small / "pyproject.toml").write_text(settings.replace("implementation:", "lib:"))
+    commit(small)
+    assert outcome(strict(small)) == (1, "investigate")
+    name = change(small)
+    report = strict(small)
+    assert outcome(report) == (2, "hold")
+    assert report["issues"][0]["message"].endswith(f": {name}")
+
+
+def pipe(project: Path) -> str:
+    os.mkfifo(project / "running")
+    return "project/running"
+
+
+def own_socket(project: Path) -> str:
+    with socket(AF_UNIX) as server:
+        server.bind(os.path.relpath(project / "running"))  # a complete path can be too long
+    return "project/running"
+
+
+def empty_folder(project: Path) -> str:
+    """Some programs use a folder as a lock."""
+    (project / "running").mkdir()
+    return "project/running/"
+
+
+def closed_folder(project: Path) -> str:
+    (project / "running").mkdir()
+    (project / "running/file").write_text("")
+    (project / "running").chmod(0)
+    is_closed = not os.access(project / "running", os.R_OK)  # root can read each folder
+    return "project/running/" if is_closed else "project/running/file"
+
+
+def own_repository(project: Path) -> str:
+    (project / "running").mkdir()
+    git(project / "running", "init", "-q")
+    return "project/running/.git"
+
+
+def file_in_the_way(project: Path) -> str:
+    (project / "other/.git").write_text("")
+    return "project/other/.git"
+
+
+@pytest.mark.parametrize(
+    "change", [pipe, own_socket, empty_folder, closed_folder, own_repository, file_in_the_way]
+)
+def test_git_status_does_not_show_each_entry(small: Path, change: Callable[[Path], str]) -> None:
+    (small / "other").mkdir()
+    (small / "other/file").write_text("")
+    commit(small)
+    try:
+        assert checkout_of(small).changes == ()
+        name = change(small)
+        assert checkout_of(small).changes == (name,)
+        assert outcome(strict(small)) == (2, "hold")
+        (small / ".gitignore").write_text("running\n")
+        ignored = () if "running" in name else (name,)
+        assert checkout_of(small).changes == ("project/.gitignore", *ignored)
+    finally:
+        if (small / "running").is_dir():
+            (small / "running").chmod(0o700)
+
+
+@pytest.mark.parametrize("name", ["*", ":(top)x", "-n", "new\nline", "é", "a b", "!x", "\udcff"])
+def test_git_ignores_only_this_name(small: Path, name: str) -> None:
+    root = small.parent
+    commit(small)
+    try:
+        (root / name).write_text("")
+    except OSError:
+        pytest.skip("this file system does not support the name")
+    assert checkout_of(small).changes == (name,)
+    (root / ".gitignore").write_text("x\n")
+    assert set(checkout_of(small).changes) == {".gitignore", name}
+    (root / ".gitignore").write_text("?*\n!.gitignore\n!y\n")
+    (root / "y").write_text("")
+    assert checkout_of(small).changes == (".gitignore", "y")
 
 
 def test_git_can_ignore_a_file(small: Path) -> None:
@@ -474,7 +619,7 @@ def test_a_system_without_its_check(system: Path) -> None:
     ("file", "old", "new", "lost"),
     [
         ("Counter.cfg", " NotNegative", "", "NotNegative"),
-        ("Counter.cfg", "INIT", "CHECK_DEADLOCK FALSE\nINIT", "deadlocks"),
+        ("Counter.cfg", "INIT", "CHECK_DEADLOCK FALSE\nINIT", "possible deadlocks"),
         ("pyproject.toml", ', Other = "reference:f"', "", "Other"),
     ],
 )
