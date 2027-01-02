@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import urllib.request
 import zipfile
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import cache
@@ -26,10 +26,11 @@ import z3
 
 from pyfv.annotations import field_types, function_types, is_record
 from pyfv.config import System
-from pyfv.isolation import Untranslatable, find_generated, one_proof
+from pyfv.isolation import Untranslatable, count_steps, find_generated, one_proof
 from pyfv.solve import Problem, Status, problem_of, solve
 from pyfv.translate import (
     Record,
+    Term,
     Translator,
     Value,
     fresh,
@@ -127,17 +128,54 @@ def quote(text: str | None) -> str:
     return '"' + "".join(ESCAPES.get(c, c) for c in text) + '"'
 
 
-def expression(value: Value) -> str:
-    """Write a symbolic value as TLA+. The names of the inputs are TLA+ names already."""
+def expression(value: Value, free: str) -> str:
+    """Write a symbolic value as TLA+. The names of the inputs are TLA+ names already.
+
+    A part that occurs several times gets a name that starts with `free`. Without this, the text
+    can be two times longer after each `if`.
+    """
+    uses, new = Counter[int](), list(terms_in(value))
+    while new:
+        term = new.pop()
+        uses[term.get_id()] += 1
+        if uses[term.get_id()] == 1:
+            count_steps()
+            new += term.children()
+    names, definitions = dict[int, str](), list[str]()
+
+    def written(term: Value) -> str:
+        if isinstance(term, Record):
+            return f"[{', '.join(f'{k} |-> {written(v)}' for k, v in term.fields.items())}]"
+        if name := names.get(key := term.get_id()):
+            return name
+        text = form(term, [written(part) for part in term.children()])
+        if uses[key] == 1 or not term.children():
+            return text
+        names[key] = f"{free}{len(names) + 1}"
+        definitions.append(f"{names[key]} == {text}")
+        return names[key]
+
+    result = written(value)
+    return f"(LET {' '.join(definitions)} IN {result})" if definitions else result
+
+
+def terms_in(value: Value) -> Iterator[Term]:
+    """Return each number, bool and text of a value."""
+    count_steps()
     if isinstance(value, Record):
-        return "[" + ", ".join(f"{k} |-> {expression(v)}" for k, v in value.fields.items()) + "]"
+        for part in value.fields.values():
+            yield from terms_in(part)
+    else:
+        yield value
+
+
+def form(value: Term, parts: list[str]) -> str:
+    """Write one term with the texts of its parts."""
     if z3.is_int_value(value):
         return str(value) if value.as_long() >= 0 else f"({value})"
     if z3.is_bv_value(value):
         return quote(text_of(value))
-    kind = value.decl().kind()
-    parts = [expression(child) for child in value.children()]
-    match kind:
+    match value.decl().kind():
         case z3.Z3_OP_TRUE:
             return "TRUE"
         case z3.Z3_OP_FALSE:
@@ -154,12 +192,12 @@ def expression(value: Value) -> str:
             return parts[0]
         case z3.Z3_OP_DISTINCT if len(parts) != 2:
             pass
-        case _ if kind in INFIX and len(parts) > 1:
+        case kind if kind in INFIX and len(parts) > 1:
             return "(" + f" {INFIX[kind]}".join(parts) + ")"
     raise Untranslatable(f"`{value.decl().name()}` has no TLA+ form")
 
 
-def operator(name: str, target: Any) -> tuple[str, list[Problem]]:
+def operator(name: str, target: Any, others: Iterable[str]) -> tuple[str, list[Problem]]:
     """Write a model function, or the rules of a dataclass, as a TLA+ operator.
 
     TLA+ cannot show a wrong type or an error in Python. So also return the goals which say that
@@ -176,31 +214,33 @@ def operator(name: str, target: Any) -> tuple[str, list[Problem]]:
         for goal in translator.goals
     ]
     head = f"{name}({', '.join(inputs)}) ==\n    " if inputs else f"{name} ==\n    "
-    valid = " /\\ ".join(is_valid(k, types[k], value) for k, value in inputs.items())
+    # TLA+ does not accept two meanings for a name. So this name is longer than all others.
+    free = f"part_{max([*inputs, *others], key=len)}"
+    valid = " /\\ ".join(is_valid(k, types[k], value, free) for k, value in inputs.items())
     if result is None:
         return head + valid, problems
     if not inputs:
-        return head + expression(result), problems
+        return head + expression(result, free), problems
     # The proof is only about valid inputs, so TLC must stop for all others.
     # TLC stops at a function without values, and it shows the argument.
-    none = max(inputs, key=len) + "_"  # TLA+ does not accept a second meaning for a name
-    error = f'[{none} \\in {{}} |-> {none}]["{name}: an input is not valid for its type"]'
-    return f"{head}IF {valid}\n    THEN {expression(result)}\n    ELSE {error}", problems
+    error = f'[{free} \\in {{}} |-> {free}]["{name}: an input is not valid for its type"]'
+    return f"{head}IF {valid}\n    THEN {expression(result, free)}\n    ELSE {error}", problems
 
 
-def is_valid(name: str, tp: Any, value: Value) -> str:
+def is_valid(name: str, tp: Any, value: Value, free: str) -> str:
     """Write the condition that a value belongs to a type.
 
     First compare the whole value with a set. So a record must have exactly the fields of its
     class. Only what is true for every existing value follows, because a specification can assume
     it.
     """
-    rules = [expression(rule.claim) for rule in rules_of(tp, value) if rule.assumable]
+    rules = [expression(rule.claim, free) for rule in rules_of(tp, value) if rule.assumable]
     return " /\\ ".join([rf"{name} \in {set_of(tp)}", *rules])
 
 
 def set_of(tp: Any) -> str:
     """Return the TLA+ set for a type. The limits and the texts have rules of their own."""
+    count_steps()
     if is_record(tp):
         fields = [f"{name}: {set_of(kind)}" for name, kind in field_types(tp).items()]
         if not fields:
@@ -213,7 +253,7 @@ def set_of(tp: Any) -> str:
 def generate(module: str, targets: dict[str, Any]) -> Operators:
     """Write the module with an operator for each function or class."""
     with one_proof():
-        parts = [operator(name, target) for name, target in targets.items()]
+        parts = [operator(name, target, targets) for name, target in targets.items()]
     body = "\n\n".join(text for text, _ in parts)
     if not body.isascii():
         raise Untranslatable("TLA+ supports only ASCII characters in names and texts")
@@ -276,7 +316,7 @@ def tlc(module: str, folder: Path) -> list[str]:
 
 
 def java(folder: Path) -> list[str]:
-    options = ["-XX:+UseParallelGC", f"-Djava.io.tmpdir={folder}"]
+    options = ["-XX:+UseParallelGC", "-Xss8m", f"-Djava.io.tmpdir={folder}"]
     return ["java", *options, "-cp", str(tools())]
 
 
@@ -471,6 +511,8 @@ class Specification:
         """Return for each parameter of a definition if the definition uses it."""
         found = self.entries[number].iterfind("params/leibnizparam/FormalParamNodeRef")
         names = [name.findtext("UID", "") for name in found]
+        if not names:
+            return []
         if number not in self.parameters:
             self.parameters[number] = set(names)  # for a definition that uses itself
             if self.origin(number) not in standard():
@@ -632,7 +674,11 @@ def check_system(project: Path, system: System, operators: Operators) -> Result:
         result = read_output(run.returncode, run.stdout, checks_deadlock=settings.checks_deadlock)
         if result.ok:
             specification = read_specification(folder, spec.stem)
-            if mistake := reason_against(specification, system, settings):
+            try:
+                mistake = reason_against(specification, system, settings)
+            except RecursionError:
+                mistake = "the specification contains an expression that is too long"
+            if mistake:
                 return failed(mistake)
     return result
 

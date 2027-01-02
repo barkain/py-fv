@@ -177,7 +177,7 @@ For a program, py-fv also gives the values of a refuted goal in an exact form, t
 | Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro`, `InitVar`, `ClassVar`, base classes and subclasses, a class that the program changes later, `eq=False` |
 | [Constants](#constants) of a module, also in the limits of a type | A number, a `bool`, a text, another constant, and `+ - * **` of numbers | All other values, for example a `float`, a tuple, `None`, and a value from a call, a file or the environment |
 
-**Limit:** a proof has at most 200,000 steps. A step is one expression in the source, or one fact that a goal can assume. The example `checkout` needs about 2,000 steps. The number is the same on each computer. py-fv reads a helper again for each call. So if each helper calls the next one two times, ten levels of helpers need about 1,000 times the work. Above the limit, the result is `NOT TRANSLATABLE`.
+**Limit:** a proof has at most 200,000 steps. A step is one expression in the source, one field of an object that py-fv examines, or one fact that a goal can assume. The example `checkout` needs about 2,000 steps. The number is the same on each computer. py-fv reads a helper again for each call. So if each helper calls the next one two times, ten levels of helpers need about 1,000 times the work. Above the limit, the result is `NOT TRANSLATABLE`.
 
 ### 5.1 Text and program
 
@@ -215,7 +215,7 @@ Python stores the types of a dataclass in more than one place: in the class, in 
 
 These rules protect against errors, not against attacks. A worker imports the project (section 5.3), so a hostile project could change the translation in this worker.
 
-`int` is unbounded in Python, so it maps exactly to ℤ. z3 division is Euclidean and Python's is floor division. They agree for a positive divisor, which is why other divisors are rejected.
+`int` is unbounded in Python, so it maps exactly to ℤ. z3 division is Euclidean and Python's is floor division. They agree for a positive divisor, which is why other divisors are rejected. The divisor can be a different constant on each path.
 
 Use integer minor units, such as cents, for money.
 
@@ -343,6 +343,8 @@ models/job.py: step ─▶ z3 terms ─┬─▶ goals: jobs/machine.py gives th
 ```
 
 So the production code equals the model, and TLC examines the same model in the system. Both paths use the same translation. A test compares the generated operators with real Python.
+
+If an operator uses a value several times, the value gets a name in a `LET` expression. Without this, each `if` could make the text two times longer.
 
 A run without errors is not enough for the verdict `CHECKED`. py-fv also requires all of these:
 

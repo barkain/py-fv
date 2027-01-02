@@ -199,6 +199,7 @@ def sort_of(tp: Any) -> Any:
 
 def rules_of(tp: Any, value: Value) -> list[Rule]:
     """Return what a type promises about a value. The names say which part of the type it is."""
+    count_steps()
     if is_record(tp):
         if not isinstance(value, Record) or value.cls is not tp:
             raise Untranslatable(f"expected a {tp.__name__}")
@@ -253,6 +254,7 @@ def limit_rule(limit: Any, value: Term) -> Term:
 
 def choose(condition: Term, a: Value, b: Value) -> Value:
     """Return the symbolic value of `a if condition else b`."""
+    count_steps()
     if isinstance(a, Record) and isinstance(b, Record) and a.cls is b.cls:
         return Record(a.cls, {k: choose(condition, a.fields[k], b.fields[k]) for k in a.fields})
     if isinstance(a, Record) or isinstance(b, Record) or a.sort() != b.sort():
@@ -260,8 +262,25 @@ def choose(condition: Term, a: Value, b: Value) -> Value:
     return a if a.eq(b) else z3.If(condition, a, b)
 
 
+def divided(a: Term, b: Term, *, is_rest: bool) -> Term | None:
+    """Return `a // b` or `a % b`, or None if the divisor is not a positive constant.
+
+    Each path can have its own constant. z3 division is Euclidean. It equals Python's only for a
+    positive divisor.
+    """
+    count_steps()
+    if z3.is_int_value(b) and b.as_long() > 0:
+        return a % b if is_rest else a / b
+    if not z3.is_app_of(b, z3.Z3_OP_ITE):
+        return None
+    condition, *choices = b.children()
+    first, second = (divided(a, choice, is_rest=is_rest) for choice in choices)
+    return None if first is None or second is None else z3.If(condition, first, second)
+
+
 def shape(value: Value) -> Any:
     """Return the type of a value. The proof of a loop keeps the rules of the first type."""
+    count_steps()
     if isinstance(value, Record):
         return value.cls, {key: shape(part) for key, part in value.fields.items()}
     return str(value.sort())
@@ -276,6 +295,12 @@ def merge(paths: list[tuple[tuple[Term, ...], Value]]) -> Value:
 
 def all_of(conditions: tuple[Term, ...]) -> Term:
     return conditions[0] if len(conditions) == 1 else z3.And(*conditions)
+
+
+def under(conditions: tuple[Term, ...], claims: list[Term]) -> list[Term]:
+    """Return what the goals of one path say about each input."""
+    count_steps(len(claims))
+    return [z3.Implies(all_of(conditions), c) for c in claims] if conditions else claims
 
 
 def join(paths: list[Outcome], *, is_everything: bool) -> list[Outcome]:
@@ -454,9 +479,8 @@ class Translator:
             case ast.Mult():
                 return a * b
             case ast.FloorDiv() | ast.Mod():
-                # z3 division is Euclidean. It equals Python's only for a positive divisor.
-                if z3.is_int_value(b) and b.as_long() > 0:
-                    return a / b if isinstance(node.op, ast.FloorDiv) else a % b
+                if (result := divided(a, b, is_rest=isinstance(node.op, ast.Mod))) is not None:
+                    return result
                 raise reject(node, module, "the divisor must be a positive constant")
         raise reject(node, module, "this operator is not supported")
 
@@ -521,18 +545,21 @@ class Translator:
                 before = len(self.claimed)
                 for end in self.block(body, env, module):
                     ends.append(replace(end, conditions=(choice, *end.conditions)))
-                claims += [z3.Implies(choice, claim) for claim in self.claimed[before:]]
+                claims += under((choice,), self.claimed[before:])
         return ends, claims
 
     def _after(
-        self, ends: list[Outcome], claims: list[Term], rest: list[ast.stmt], module: Module
+        self, ends: list[Outcome], known: list[Term], rest: list[ast.stmt], module: Module
     ) -> list[Outcome]:
         """Run the statements after an `if`, and return all complete paths."""
         complete = [end for end in ends if end.kind != "next"]
+        self.claimed += known  # also for the statements after an outer `if`
         for path in join([end for end in ends if end.kind == "next"], is_everything=not complete):
             with self.assuming(*path.conditions):
-                self.claimed += claims
+                before = len(self.claimed)
                 tails = self.block(rest, path.env, module)
+                claims = self.claimed[before:]
+            self.claimed += under(path.conditions, claims)
             complete += [
                 replace(tail, conditions=(*path.conditions, *tail.conditions)) for tail in tails
             ]

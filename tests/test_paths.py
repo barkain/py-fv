@@ -23,6 +23,7 @@ from typing import Annotated, Literal
 from annotated_types import Ge
 
 type Nat = Annotated[int, Ge(0)]
+LOSS = -3
 
 @dataclass(frozen=True)
 class Low:
@@ -239,6 +240,23 @@ def test_the_fields_count_too(make_module: MakeModule, monkeypatch: pytest.Monke
         assert (report.untranslatable is None) is is_allowed
 
 
+def test_the_fields_of_a_new_object_count_too(
+    make_module: MakeModule, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python makes only 14 objects, but the last one contains 2**14 numbers."""
+    monkeypatch.setattr(isolation, "MOST_STEPS", 1_000)
+    level = "@dataclass(frozen=True)\nclass Level{0}:\n    left: {1}\n    right: {1}\n\n"
+    names = ["int", *(f"Level{i}" for i in range(1, 15))]
+    levels = "".join(level.format(i, names[i - 1]) for i in range(1, 15))
+    for number, is_allowed in ((5, True), (14, False)):
+        calls = "".join(f"    t{i} = Level{i}(t{i - 1}, t{i - 1})\n" for i in range(1, number + 1))
+        code = f"def f(x: int) -> int:\n    t0 = x\n{calls}    return t{number}{'.left' * number}\n"
+        module = make_module(f"{START}\n{levels}{code}\ndef g(x: int) -> int:\n    return x\n")
+        report = prove(module.f, module.g)
+        assert (report.verdict == "PROVED") is is_allowed
+        assert (report.untranslatable is None) is is_allowed
+
+
 def verdict(make_module: MakeModule, code: str, model: str) -> str:
     """Compare two bodies of `f`."""
     head = START + "\ndef f(x: int, xs: tuple[int, ...]) -> int:\n"
@@ -272,6 +290,30 @@ def test_the_paths_after_an_if(make_module: MakeModule, code: str, expected: str
     assert expected in verdict(make_module, code, "return x")
 
 
+DIVISOR = "d = 5\nif x > 0:\n    d = 2\n    if x > 9:\n        d = 1\nelif x < -9:\n    d = {}\n"
+
+
+@pytest.mark.parametrize(
+    ("result", "expected_result"), [("x // d", "x // {0}"), ("x % d", "x - x // {0} * {0}")]
+)
+@pytest.mark.parametrize(
+    ("last", "model", "expected"),
+    [
+        ("3", "3", "PROVED"),
+        ("3", "4", "FAILED"),
+        ("0", "3", "the divisor must be a positive constant"),
+        ("LOSS", "3", "the divisor must be a positive constant"),
+        ("x", "3", "the divisor must be a positive constant"),
+    ],
+)
+def test_each_path_has_its_own_divisor(
+    make_module: MakeModule, result: str, expected_result: str, last: str, model: str, expected: str
+) -> None:
+    parts = [expected_result.format(d) for d in (1, 2, model, 5)]
+    by_hand = "return {} if x > 9 else {} if x > 0 else {} if x < -9 else {}".format(*parts)
+    assert expected in verdict(make_module, f"{DIVISOR.format(last)}return {result}", by_hand)
+
+
 SUM = "for item in xs:\n    y += item\nreturn y"
 
 
@@ -293,12 +335,29 @@ def test_an_if_before_a_loop(make_module: MakeModule, before: str, expected: str
     assert expected in verdict(make_module, before + SUM, "y = max(x, 0)\n" + SUM)
 
 
-def test_a_goal_of_a_branch_is_a_fact_later(make_module: MakeModule) -> None:
-    """It is true only for the inputs of this branch, so the fact contains the condition."""
-    body = "    y = 0\n    if x > 0:\n        y = less(x)\n    return less(y + 1)\n"
-    function = make_module(START + "def f(x: int) -> Nat:\n" + body).f
+@pytest.mark.parametrize(
+    ("branch", "conditions"),
+    [
+        ("y = less(x)", ["0 < x"]),
+        ("if x > 2:\n    y = less(x)", ["0 < x", "2 < x"]),
+        ("if x > 2:\n    y = 2\ny = less(x)", ["0 < x"]),
+        ("if x > 2:\n    return 0\ny = less(x)", ["0 < x", "Not(And(2 < x))"]),
+    ],
+)
+def test_a_goal_of_a_branch_is_a_fact_later(
+    make_module: MakeModule, branch: str, conditions: list[str]
+) -> None:
+    """It is true only for the inputs of this branch, so the fact contains the conditions."""
+    inner = "\n".join(indented(branch.splitlines()))
+    body = indented(f"y = 1\nif x > 0:\n{inner}\nreturn less(y + 1)".splitlines())
+    function = make_module(START + "def f(x: int) -> Nat:\n" + "\n".join(body)).f
     with one_proof():
         translator, x = Translator(), z3.Int("x", state())
         translator.call(function, {"x": x})
-        facts = [str(fact) for goal in translator.goals for fact in goal.premises]
-    assert any(re.fullmatch(r"Implies\(.*0 < x\)?, x - 1 >= 0\)", fact) for fact in facts)
+        facts = [str(fact) for fact in translator.goals[-1].premises]
+    # A solver cannot check this, because each of these conditions alone implies the claim.
+    found = [fact for fact in facts if re.search(r"x - 1 >= 0\)*$", fact)]
+    assert len(found) == 1, facts
+    places = [found[0].find(condition) for condition in conditions]
+    assert places == sorted(places) and -1 not in places, found
+    assert found[0].count("<") == len(conditions), found

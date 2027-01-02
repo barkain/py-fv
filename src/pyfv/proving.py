@@ -19,7 +19,7 @@ from pyfv.annotations import (
     signature,
 )
 from pyfv.constants import is_global, text_of_constant
-from pyfv.isolation import Untranslatable, find_generated, one_proof
+from pyfv.isolation import Untranslatable, count_steps, find_generated, one_proof
 from pyfv.solve import Check, Problem, Status, problem_of, solve_all
 from pyfv.source import (
     Module,
@@ -293,6 +293,7 @@ def parameters_of(function: Function) -> tuple[Parameter, ...]:
 
 def fields_of(tp: Any, path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
     """Return the path of each value in a result of this type, as in `compare`."""
+    count_steps()
     if not is_record(tp):
         return [path]
     return [f for name, part in field_types(tp).items() for f in fields_of(part, (*path, name))]
@@ -393,6 +394,7 @@ def compare(
     is_result: bool = False,
     path: tuple[str, ...] = (),
 ) -> None:
+    count_steps()
     if isinstance(code, Record) and isinstance(model, Record) and code.cls is model.cls:
         for key in model.fields:
             ours, theirs = code.fields[key], model.fields[key]
