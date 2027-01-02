@@ -231,9 +231,7 @@ def test_a_system(project: Path) -> None:
 
 TESTED = "coupon: TESTED (1000 generated inputs, this is not a proof)\n"
 SKIPPED = "job_queue: NOT CHECKED (use --tla)\n"
-PROVED = (
-    "checkout: PROVED (116/116 goals)\nbilling: PROVED (3/3 goals)\njob: PROVED (70/70 goals)\n"
-)
+PROVED = "checkout: PROVED (35/35 goals)\nbilling: PROVED (3/3 goals)\njob: PROVED (70/70 goals)\n"
 REASON = "billing.py:5: `round`: this name is not supported"
 COMPARED = """
 Specification compared with HEAD (COMMIT):

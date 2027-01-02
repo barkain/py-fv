@@ -49,7 +49,7 @@ uv run pyfv examples
 The result is:
 
 ```
-checkout: PROVED (116/116 goals)
+checkout: PROVED (35/35 goals)
 billing: PROVED (3/3 goals)
 job: PROVED (70/70 goals)
 job_queue: NOT CHECKED (use --tla)
@@ -71,7 +71,7 @@ git restore examples/shop/checkout.py
 Change `* 5 // 100` to `* 50 // 100`.
 
 ```
-checkout: FAILED (115/116 goals)
+checkout: FAILED (34/35 goals)
   refuted: result.discount equals the model (z3: refuted, cvc5: refuted)
 ```
 
@@ -82,7 +82,7 @@ The VIP discount in the code is not the same as in the model.
 Change `max(0, left - 50)` to `left - 50`.
 
 ```
-checkout: FAILED (111/116 goals)
+checkout: FAILED (34/35 goals)
   refuted: Bill is valid: gift_used [checkout.py:46] (z3: refuted, cvc5: refuted)
 ```
 
@@ -93,7 +93,7 @@ The value of `gift_used` can now be negative. For example, a tax-exempt VIP cust
 Change `(net + shipping) * 17 // 100` to `net * 17 // 100 + shipping * 17 // 100`.
 
 ```
-checkout: PROVED (116/116 goals)
+checkout: PROVED (35/35 goals)
 ```
 
 This change looks dangerous, because it rounds two times. But each shipping price is a full number of dollars, so the tax on shipping has no fraction. The result is always the same.
@@ -104,7 +104,7 @@ Change `discount += off` to `discount += round(off)`.
 
 ```
 checkout: NOT TRANSLATABLE
-  checkout.py:25: `round(off)`: this call is not supported
+  checkout.py:25: `round`: this name is not supported
 ```
 
 py-fv does not know the meaning of `round`. It does not guess, and the check fails.

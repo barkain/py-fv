@@ -99,6 +99,11 @@ A case can also say which methods it needs: `require = ["prove"]` (the default),
 
 The checker runs both functions on symbolic inputs. Each path gives a condition and a result. For each field of the result, the solvers look for an input where the code and the model differ. If both prove that none exists, the goal is proved.
 
+After an `if`, the paths that continue become one path again. Each name then has the value "`a` if the condition is true, else `b`". So the rest of the function runs only one time, and a function with 100 independent `if` statements is not a problem. Two cases are different:
+
+- **A name with a value on only one path** has no value after the `if`. On the other path, a use of this name is an error in Python. So py-fv rejects each later use, until the name gets a new value.
+- **Names with different types on two paths**, for example objects of two classes, need separate paths. Then the rest of the function runs one time for each path.
+
 ### 4.2 Functions with a loop
 
 The number of items is unknown, so the proof uses induction. The two loops run side by side:
@@ -115,7 +120,7 @@ The totals are matched by name. The fields of a dataclass count as separate tota
 
 ### 4.3 Order of the goals
 
-Each goal can assume the goals before it on the same path. For example, the goal for `gift_used` can assume that `tax` is already equal. This makes later goals much easier for the solvers.
+Each goal can assume the goals before it on the same path. After an `if`, a goal of one branch is known only for the inputs that go through this branch. For example, the goal for `gift_used` can assume that `tax` is already equal. This makes later goals much easier for the solvers.
 
 It is sound because a case passes only if every goal is proved. By induction over the order, no goal then depends on a false one. If a goal fails, the later goals of that path say nothing, so developers should fix the first failure first.
 
@@ -172,7 +177,7 @@ For a program, py-fv also gives the values of a refuted goal in an exact form, t
 | Definitions | Functions and classes at the top level of a module | Nested functions and classes, metaclasses, other class decorators, field names that Python already uses, such as `__class__` and `mro`, `InitVar`, `ClassVar`, base classes and subclasses, a class that the program changes later, `eq=False` |
 | [Constants](#constants) of a module, also in the limits of a type | A number, a `bool`, a text, another constant, and `+ - * **` of numbers | All other values, for example a `float`, a tuple, `None`, and a value from a call, a file or the environment |
 
-**Limit:** each `if` can double the number of paths through the rest of a function, and the proof reads all of them. With about 10 independent `if` statements in one function, the solvers can run out of time. The goal then stays open. Split such a function, or use conditional expressions.
+**Limit:** a proof has at most 200,000 steps. A step is one expression in the source, one field of an object that py-fv examines, or one fact that a goal can assume. The example `checkout` needs about 2,000 steps. The number is the same on each computer. py-fv reads a helper again for each call. So if each helper calls the next one two times, ten levels of helpers need about 1,000 times the work. Above the limit, the result is `NOT TRANSLATABLE`.
 
 ### 5.1 Text and program
 
@@ -210,7 +215,7 @@ Python stores the types of a dataclass in more than one place: in the class, in 
 
 These rules protect against errors, not against attacks. A worker imports the project (section 5.3), so a hostile project could change the translation in this worker.
 
-`int` is unbounded in Python, so it maps exactly to ℤ. z3 division is Euclidean and Python's is floor division. They agree for a positive divisor, which is why other divisors are rejected.
+`int` is unbounded in Python, so it maps exactly to ℤ. z3 division is Euclidean and Python's is floor division. They agree for a positive divisor, which is why other divisors are rejected. The divisor can be a different constant on each path.
 
 Use integer minor units, such as cents, for money.
 
@@ -338,6 +343,8 @@ models/job.py: step ─▶ z3 terms ─┬─▶ goals: jobs/machine.py gives th
 ```
 
 So the production code equals the model, and TLC examines the same model in the system. Both paths use the same translation. A test compares the generated operators with real Python.
+
+If an operator uses a value several times, the value gets a name in a `LET` expression. Without this, each `if` could make the text two times longer.
 
 A run without errors is not enough for the verdict `CHECKED`. py-fv also requires all of these:
 

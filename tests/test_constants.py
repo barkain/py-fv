@@ -231,8 +231,10 @@ def test_a_local_name_without_a_value(make_module: MakeModule, body: str) -> Non
     text = f"LIMIT = 5\n\ndef code(x: int) -> int:\n{body}"
     with pytest.raises(UnboundLocalError):
         make_module(START + text).code(0)
+    is_on_one_path = body == LOCAL["a value on one path"]
+    reason = "this name has no value on one path" if is_on_one_path else "not in the supported"
     for expected in ("x + 5", "x + 6", "x + 1 if x > 0 else x + 5"):
-        assert "`LIMIT`: not in the supported subset" in verdict(make_module, text, expected)
+        assert f"`LIMIT`: {reason}" in verdict(make_module, text, expected)
 
 
 def test_a_local_name_replaces_the_constant(make_module: MakeModule) -> None:
@@ -263,7 +265,8 @@ def test_a_constant_in_a_loop(make_module: MakeModule) -> None:
     bad = make_module(model + text("code", line))
     with pytest.raises(UnboundLocalError):
         bad.code((0,))
-    assert "`LIMIT`: not in the supported subset" in str(prove(bad.code, bad.model).untranslatable)
+    reason = str(prove(bad.code, bad.model).untranslatable)
+    assert "`LIMIT`: this name has no value on one path" in reason
 
 
 RECORD = """

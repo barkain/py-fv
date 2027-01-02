@@ -111,6 +111,65 @@ def test_arithmetic_matches_python(tmp_path: Path, make_module: MakeModule) -> N
     assert "No error has been found" in output, output[-2000:]
 
 
+SHARED = """
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Pair:
+    low: int
+    high: int
+
+    def __post_init__(self) -> None:
+        assert self.low <= self.high
+
+def f(pair: Pair, k: int) -> Pair:
+    y = pair.low
+    z = 0
+IFS
+    return Pair(min(y, z), max(y, z))
+"""
+
+
+STEP = """    if y > z + {0} or k == {0}:
+        old = y
+        y = z
+        z = old - {0}
+    elif k > {0}:
+        y += 1"""
+
+
+def shared(count: int) -> str:
+    """Each `if` uses the earlier values of `y` and `z` several times."""
+    return SHARED.replace("IFS", "\n".join(map(STEP.format, range(count))))
+
+
+def test_shared_parts_match_python(tmp_path: Path, make_module: MakeModule) -> None:
+    """The text of TLA+ has no variables for them. So each one gets a name."""
+    program = make_module(shared(12))
+    numbers = range(-7, 15, 3)
+    cases = [(program.Pair(a, b), k) for a in numbers for b in numbers if a <= b for k in numbers]
+    output = assumptions(tmp_path, "F", program.f, cases)
+    assert "No error has been found" in output, output[-2000:]
+
+
+def test_the_text_grows_slowly(make_module: MakeModule) -> None:
+    """Without names for the shared parts, each `if` makes this text four times longer."""
+    small, large = (len(generate("M", {"F": make_module(shared(n)).f}).text) for n in (1, 4))
+    assert large < 4 * small
+
+
+@pytest.mark.parametrize("operator", ["Add", "WF"])
+@pytest.mark.parametrize("name", ["k", "part_x", "part_Add1", "part_part_WF1"])
+def test_a_shared_part_has_its_own_name(
+    tmp_path: Path, make_module: MakeModule, name: str, operator: str
+) -> None:
+    """TLA+ does not accept two meanings for a name, and a name cannot start with `WF_`."""
+    body = "    y = x + 1\n    z = y * y\n    return z * z\n"
+    add = make_module(f"def add(x: int, {name}: int) -> int:\n{body}").add
+    output = assumptions(tmp_path, operator, add, [(2, 0), (-5, 1)])
+    assert "No error has been found" in output, output[-2000:]
+
+
 TEXTS = ["", "a b", "a\\nb", "a\nb", "a\\b", "\\", 'q"q', "\t\r\f", "(* c *)", '" \\/ TRUE \\/ "']
 TEXTS.append("".join(c for c in map(chr, range(32, 127)) if c != "`"))
 
@@ -969,9 +1028,31 @@ def test_an_operator_without_parameters(tmp_path: Path, make_module: MakeModule)
     assert result == Result(True, "CHECKED (all 4 states)", states=4, checks_deadlock=True)
 
 
-def test_a_parameter_with_the_name_none(make_module: MakeModule) -> None:
-    program = make_module("def same(none: int, none_: int) -> int:\n    return none\n")
-    assert "[none__ \\in {} |-> none__]" in generate("M", {"Same": program.same}).text
+DEEP = """---- MODULE Rows ----
+EXTENDS Integers, RowsPython
+VARIABLES x, y
+Init == x = 0 /\\ y = Step(0)
+Next == x' = (x + 1LONG) % 9 /\\ y' = Step(x')
+Same == y = Step(x) /\\ y <= x
+Spec == Init /\\ [][Next]_<<x, y>>
+Later == [][y' = Step(x)']_<<x, y>>
+====
+"""
+
+
+@pytest.mark.parametrize(("long", "expected"), [(0, "CHECKED (all 9 states)"), (900, "FAILED")])
+def test_a_model_with_many_branches(
+    tmp_path: Path, make_module: MakeModule, long: int, expected: str
+) -> None:
+    """Each branch uses the one before it. So the text is not long, but it is deep."""
+    ifs = "".join(f"    if x > {i}:\n        y += 1\n" for i in range(200))
+    step = make_module(f"def step(x: int) -> int:\n    y = 0\n{ifs}    return y\n").step
+    (tmp_path / "Rows.tla").write_text(DEEP.replace("LONG", " + 1 - 1" * long))
+    (tmp_path / "Rows.cfg").write_text("SPECIFICATION Spec\nINVARIANT Same\nPROPERTY Later\n")
+    result = check_model(tmp_path, System("Rows.tla", {"Step": "target"}), lambda _: step)
+    assert result.summary == expected, result
+    if long:
+        assert result.details == ("the specification contains an expression that is too long",)
 
 
 @pytest.mark.parametrize("keyword", ["ALIAS", "POSTCONDITION"])
