@@ -1,7 +1,7 @@
 """Prove that a function returns the same result as its model."""
 
 import ast
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from itertools import zip_longest
@@ -18,9 +18,18 @@ from pyfv.annotations import (
     item_type,
     signature,
 )
+from pyfv.constants import is_global, text_of_constant
 from pyfv.isolation import Untranslatable, find_generated, one_proof
 from pyfv.solve import Check, Problem, Status, problem_of, solve_all
-from pyfv.source import Module, class_node, find, function_node, location, object_of
+from pyfv.source import (
+    Module,
+    class_asserts,
+    class_node,
+    find,
+    function_node,
+    location,
+    object_of,
+)
 from pyfv.translate import (
     Env,
     Goal,
@@ -36,7 +45,7 @@ from pyfv.translate import (
 from pyfv.witness import Parameter, is_short
 
 type Function = Callable[..., Any]
-type Place = tuple[tuple[int, int] | None, str]  # the file and the name of a function
+type Place = tuple[tuple[int, int] | None, str]  # the file, and a name in it
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +55,7 @@ class Translation:
     problems: tuple[Problem, ...] = ()
     texts: tuple[str, ...] = ()  # the texts that have numbers in the problems
     untranslatable: str | None = None
-    shared: tuple[str, ...] = ()  # functions that both sides call, so nothing compares them
+    shared: tuple[str, ...] = ()  # what both sides use, so nothing compares it
     depends_on_code: str | None = None  # why a proof is trivial, if it is
     parameters: tuple[Parameter, ...] | None = None  # to give a refuted goal an exact input
 
@@ -147,8 +156,8 @@ def decide(translation: Translation, timeout_ms: int = 20_000) -> Report:
 def translation_of(code: Function, model: Function, rules: Function | None) -> Translation:
     with one_proof():
         problems = tuple(problem_of(goal) for goal in goals_for(code, model, rules))
-        by_code, by_model = used_functions(code), used_functions(model)
-        by_rules = used_functions(rules) if rules else {}
+        by_code, by_model = used_by(code), used_by(model)
+        by_rules = used_by(rules) if rules else {}
         shared = tuple(sorted(by_code[place] for place in by_code.keys() & by_model.keys()))
         reasons = [
             f"{user} {target.__module__}.{target.__name__}"
@@ -170,14 +179,17 @@ def translation_of(code: Function, model: Function, rules: Function | None) -> T
 
 
 def place_of(function: Function) -> Place:
+    return place_in(Module(function.__module__), function.__name__)
+
+
+def place_in(module: Module, name: str) -> Place:
     """Return the place of the source. One file can have two names, also in the file system."""
-    path = Module(function.__module__).path
-    file = path.stat() if path else None
-    return (file.st_dev, file.st_ino) if file else None, function.__name__
+    file = module.path.stat() if module.path else None
+    return (file.st_dev, file.st_ino) if file else None, name
 
 
-def used_functions(function: Function) -> dict[Place, str]:
-    """Return the function and all functions that it can call, with their names.
+def used_by(function: Function) -> dict[Place, str]:
+    """Return the function, all functions that it can call, and their constants.
 
     The `assert` of a dataclass can call a function too. So look also at the types.
     """
@@ -192,14 +204,35 @@ def used_functions(function: Function) -> dict[Place, str]:
         node: ast.AST
         if is_record(current):
             node, types = class_node(current), field_types(current)
+            inside, texts = class_asserts(current)
+            found |= constants_in(texts, inside)
         else:
             node, types = function_node(current), function_types(current)
             found[place] = f"{module.name}.{current.__name__}"
+            found |= constants_in(node.body, module.inside(current))
         new += [tp for tp in (item_type(tp) or tp for tp in types.values()) if is_record(tp)]
         for call in (part for part in ast.walk(node) if isinstance(part, ast.Call)):
             with suppress(Untranslatable):  # the proof has read each call that can run
                 target = object_of(find(call.func, module))
                 new += [target] if type(target) is FunctionType or is_record(target) else []
+    return found
+
+
+def constants_in(texts: Sequence[ast.AST], module: Module) -> dict[Place, str]:
+    """Return the constants in these texts, and the constants that give their values."""
+    found: dict[Place, str] = {}
+    new = [(text, module) for text in texts]
+    while new:
+        text, user = new.pop()
+        for part in ast.walk(text):
+            if isinstance(part, ast.Name | ast.Attribute) and is_global(part, user):
+                with suppress(Untranslatable):  # the proof has read each constant that it needs
+                    definition = find(part, user)
+                    if value := text_of_constant(definition):
+                        owner, name = Module(definition.module.name), definition.name
+                        if (place := place_in(owner, name)) not in found:
+                            found[place] = f"{owner.name}.{name}"
+                            new.append((value, owner))
     return found
 
 

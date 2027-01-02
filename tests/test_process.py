@@ -248,6 +248,8 @@ def test_a_signal_stops_the_complete_check(tmp_path: Path, condition: str) -> No
         os.kill(int(started.read_text()), 0)
 
 
+# Python reads this number, but it does not write it as a text. So z3 stops with a ValueError.
+LARGE = f"0x1{'0' * 4000}"
 HOOK = """
 import builtins
 python_import = builtins.__import__
@@ -260,7 +262,7 @@ builtins.__import__ = lambda *args, **kinds: python_import(*args, **kinds)
 def test_an_error_in_one_case_keeps_the_other_verdicts(
     tmp_path: Path, hook: str, base: bool
 ) -> None:
-    """The guard stops the hook in each case. Without it, only one case has an error."""
+    """The guard stops the hook in each case."""
     repository = Repository(tmp_path / "repository")
     good = CASE.format("policy")
     bad = (
@@ -269,14 +271,15 @@ def test_an_error_in_one_case_keeps_the_other_verdicts(
         .replace("policy:charge", "worse:model")
     )
     head = "from typing import Annotated\nfrom annotated_types import Le\n"
-    text = "def {}(n: Annotated[int, Le(10**5000)]) -> int:\n    return n + 1\n"
+    number = 1 if hook else LARGE  # the hook is the only error of its case
+    text = f"def {{}}(n: Annotated[int, Le(9)]) -> int:\n    return n + {number}\n"
     files = {"pyproject.toml": good + bad}
     files |= {
         "impl.py": hook + charge(1),
         "policy.py": charge(1),
         "bad.py": head + text.format("charge"),
+        "worse.py": head + text.format("model"),
     }
-    files["worse.py"] = head + text.format("model")
     repository.commit(files)
     command = [sys.executable, "-B", "-m", "pyfv.cli", ".", *(["--base", "HEAD"] if base else [])]
     result = subprocess.run(command, cwd=repository.root, capture_output=True, text=True)
@@ -298,8 +301,7 @@ def test_an_error_in_one_system_keeps_the_other_verdicts(tmp_path: Path, error: 
         f'operators = {{ F = "{name}:charge" }}\n'
         for name in ("bad", "good")
     )
-    head = "from typing import Annotated\nfrom annotated_types import Le\n"
-    bad = f"{head}def charge(n: Annotated[int, Le(10**5000)]) -> int:\n    return n + 1\n"
+    bad = f"def charge(n: int) -> int:\n    return n + {LARGE}\n"
     files = {"pyproject.toml": case + systems, "impl.py": charge(1), "policy.py": charge(1)}
     write(tmp_path, {**files, "bad.py": bad, "good.py": charge(1)})
     for name in ("bad", "good"):

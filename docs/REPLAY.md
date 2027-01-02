@@ -165,7 +165,7 @@ The job must have a fixed plan: the project, all required cases and systems with
 4. **The same specification.** `fingerprints.specification` is still the approved hash. An agent can also change the model until it agrees with the wrong code. The proof then passes, and only this check, `--base` and the `stale` regressions show the change.
 5. **The regressions.** No saved file is missing or changed, and their replay stops with the exit code 0.
 6. **The complete proof.** A normal run with `--base` and the approved commit stops with the exit code 0, and `subjects` contains everything in the plan. This run does not use `--only`, `--replay` or `--accept-model-changes`. It uses `--tla` if the plan contains a system. A regression is only one input. The option `--base` gives the exit code 3 if the registration of a case changed, or if a case is missing.
-7. **Independent helpers.** `not_compared` in the report of the proof is empty, or a person approved it. A function in `not_compared` is a helper of both sides. If the code calls a helper of the model for the complete calculation, each comparison gives equal results.
+7. **Independent helpers.** `not_compared` in the report of the proof is empty, or a person approved it. A function or a constant in `not_compared` belongs to both sides. If the code calls a helper of the model for the complete calculation, each comparison gives equal results.
 
 ## Limits
 
