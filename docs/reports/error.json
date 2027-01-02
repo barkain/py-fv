@@ -17,7 +17,8 @@
       "base": "missing",
       "accept_model_changes": false,
       "replay": null,
-      "save": null
+      "save": null,
+      "gate": false
     },
     "head": null,
     "dirty": null
@@ -106,6 +107,7 @@
       "subjects": []
     }
   ],
+  "gate": null,
   "next_action": "hold",
   "exit_code": 2
 }

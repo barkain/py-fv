@@ -17,7 +17,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import cache
-from itertools import takewhile
+from itertools import chain, takewhile
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
@@ -90,6 +90,10 @@ WARNINGS = ("Warning:", "!! WARNING:", "*** Warnings:")
 MISTAKES = ("***Parse Error***", "*** Errors:")
 ENDS = ("(Use ", "Computing ", "Finished ", "Parsing ", "Residual ", "Semantic ", "Starting...")
 
+# The exit codes of TLC (EC.ExitStatus) for a deadlock, and if an assumption, an invariant, a
+# property or an `Assert` is false. With another code, TLC did not finish its work.
+VIOLATIONS = range(10, 15)
+
 # The levels of a formula in SANY, and the kind of a declared constant.
 FIXED, STATE, TEMPORAL = "0", "1", "3"
 CONSTANT = "2"
@@ -115,6 +119,7 @@ class Result:
     details: tuple[str, ...] = ()
     states: int | None = None  # only for a complete search without errors
     checks_deadlock: bool | None = None
+    outcome: str = "ERROR"  # the evidence for `gate`
 
 
 # --- Python model to TLA+ --------------------------------------------------------------------
@@ -331,6 +336,22 @@ def read_settings(text: str) -> Settings:
         else:
             raise SettingsError(f"the .cfg file contains `{keyword}`, which py-fv does not read")
     return Settings(tuple(words), sections, constants, checks_deadlock)
+
+
+def settings_of(spec: Path) -> Settings:
+    content = spec.with_suffix(".cfg").read_bytes().decode(errors="replace")
+    return read_settings(content.replace("\r\n", "\n"))
+
+
+def checked_by(project: Path, system: System) -> set[str]:
+    """Return what TLC checks: the invariants, the properties, and perhaps deadlocks."""
+    try:
+        settings = settings_of(project / system.spec)
+    except (SettingsError, OSError):  # then the check of this version fails
+        return set()
+    named = (settings.sections.get(keyword, []) for keyword in (*INVARIANTS, *PROPERTIES))
+    # An invariant can have each name without a space.
+    return {*chain(*named), *(["possible deadlocks"] if settings.checks_deadlock else [])}
 
 
 def is_name(word: str) -> bool:
@@ -589,20 +610,19 @@ def check_system(project: Path, system: System, operators: Operators) -> Result:
     if not spec.with_suffix(".cfg").exists() or not spec.exists():
         return failed(f"{system.spec} or its .cfg file does not exist")
     files = spec_files(project, system)  # before py-fv reads one of them
-    content = spec.with_suffix(".cfg").read_bytes().decode(errors="replace")
     try:
-        settings = read_settings(content.replace("\r\n", "\n"))
-    except SettingsError as reason:
-        return failed(str(reason))
-    if error := settings_error(settings, system.operators):
-        return failed(error)
+        settings = settings_of(spec)
+    except SettingsError as error:
+        return failed(str(error))
+    if reason := settings_error(settings, system.operators):
+        return failed(reason)
     if (spec.parent / f"{module}.tla").exists():
         return failed(f"{module}.tla must not exist: py-fv generates it")
     if operators.untranslatable:
-        return Result(False, "NOT TRANSLATABLE", (operators.untranslatable,))
+        return untranslatable(operators.untranslatable)
     for problem in operators.problems:
         if solve(problem, (), GOAL_TIMEOUT_MS).status is not Status.PROVED:
-            return Result(False, "NOT TRANSLATABLE", (problem.name,))
+            return untranslatable(problem.name)
     if shutil.which("java") is None:
         raise ToolsError("Java is not installed")
     special = {name.lower() for name in standard()}  # some file systems ignore the letter case
@@ -628,7 +648,8 @@ def check_system(project: Path, system: System, operators: Operators) -> Result:
                 timeout=TIMEOUT_S,
             )
         except subprocess.TimeoutExpired:
-            return Result(False, "OPEN", (f"TLC did not finish in {TIMEOUT_S} seconds",))
+            late = f"TLC did not finish in {TIMEOUT_S} seconds"
+            return Result(False, "OPEN", (late,), outcome="OPEN")
         result = read_output(run.returncode, run.stdout, checks_deadlock=settings.checks_deadlock)
         if result.ok:
             specification = read_specification(folder, spec.stem)
@@ -637,8 +658,12 @@ def check_system(project: Path, system: System, operators: Operators) -> Result:
     return result
 
 
-def failed(reason: str) -> Result:
-    return Result(False, "FAILED", (reason,))
+def untranslatable(reason: str) -> Result:
+    return Result(False, "NOT TRANSLATABLE", (reason,), outcome="UNSUPPORTED")
+
+
+def failed(reason: str, outcome: str = "ERROR") -> Result:
+    return Result(False, "FAILED", (reason,), outcome=outcome)
 
 
 @cache
@@ -655,14 +680,14 @@ def read_output(code: int, output: str, *, checks_deadlock: bool = True) -> Resu
     finished = "Model checking completed. No error has been found." in output
     if warnings := messages(output, WARNINGS):
         # For example, TLC does not look at all steps of the specification.
-        return Result(False, "FAILED", ("TLC gives a warning:", *warnings))
+        return Result(False, "FAILED", ("TLC gives a warning:", *warnings), outcome="WARNING")
     if code == 0 and finished and states:
         if states[-1] == "0":
-            return failed("no state was found, so nothing was checked")
+            return failed("no state was found, so nothing was checked", "ZERO_STATES")
         note = "" if checks_deadlock else ", without a deadlock check"
         number = int(states[-1].replace(",", ""))
         summary = f"CHECKED (all {states[-1]} states{note})"
-        return Result(True, summary, states=number, checks_deadlock=checks_deadlock)
+        return Result(True, summary, (), number, checks_deadlock, "CHECKED")
     if mistakes := messages(output, MISTAKES):
         return Result(False, "FAILED", ("Error: TLC cannot read the specification:", *mistakes))
     text = output[output.find("Error:") :] if "Error:" in output else "no result"
@@ -675,7 +700,8 @@ def read_output(code: int, output: str, *, checks_deadlock: bool = True) -> Resu
         if part and part[0].startswith("Error:") and "behavior" not in part[0]
         for line in part
     ]
-    return Result(False, "FAILED", (*(errors or text.splitlines()[:20]), *steps(text)))
+    details = (*(errors or text.splitlines()[:20]), *steps(text))
+    return Result(False, "FAILED", details, outcome="VIOLATION" if code in VIOLATIONS else "ERROR")
 
 
 def messages(output: str, starts: tuple[str, ...]) -> list[str]:

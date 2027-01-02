@@ -20,11 +20,12 @@
       "const": 1
     },
     "scope": {
-      "description": "`local`: the run included each registered case and system. `partial`: it left out at least one. `replay`: the run used `--replay`, so it proved nothing.",
+      "description": "`local`: the run included each registered case and system. `partial`: it left out at least one. `replay`: the run used `--replay`, so it proved nothing. `gate`: the run used `--gate`, so it included everything that is registered.",
       "enum": [
         "local",
         "partial",
-        "replay"
+        "replay",
+        "gate"
       ]
     },
     "complete": {
@@ -80,7 +81,7 @@
           }
         },
         "project": {
-          "description": "The folder, as on the command line.",
+          "description": "The folder, as on the command line. With `--gate`: its path from the root of the repository.",
           "type": "string"
         },
         "options": {
@@ -124,18 +125,22 @@
                 "string",
                 "null"
               ]
+            },
+            "gate": {
+              "description": "Whether the strict rules decide. A report of an earlier version does not contain this field.",
+              "type": "boolean"
             }
           }
         },
         "head": {
-          "description": "Always null in version 1. py-fv does not say which commit it checked.",
+          "description": "The checked commit. Without `--gate`, py-fv writes null, and the runner can add it.",
           "type": [
             "string",
             "null"
           ]
         },
         "dirty": {
-          "description": "Always null in version 1.",
+          "description": "True if the folder did not have exactly the files of `head`, without the files that git ignores. Null if this is not known. Without `--gate`, py-fv writes null, and the runner can add it.",
           "type": [
             "boolean",
             "null"
@@ -174,14 +179,27 @@
         "$ref": "#/$defs/issue"
       }
     },
+    "gate": {
+      "description": "The decision of the strict rules, or null without `--gate`. A report of an earlier version does not contain this field.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/gate"
+        }
+      ]
+    },
     "next_action": {
-      "description": "A suggestion. It is never a permission to merge.",
+      "description": "A suggestion. It is never a permission to merge. With `--gate`, it is the action of the strict rules.",
       "enum": [
         "none",
         "run_full",
         "investigate",
         "review",
-        "hold"
+        "hold",
+        "repair",
+        "eligible"
       ]
     },
     "exit_code": {
@@ -883,6 +901,18 @@
             "NOT TRANSLATABLE"
           ]
         },
+        "outcome": {
+          "description": "The cause as a fixed value. A report of an earlier version does not contain this field.",
+          "enum": [
+            "CHECKED",
+            "VIOLATION",
+            "WARNING",
+            "ZERO_STATES",
+            "OPEN",
+            "UNSUPPORTED",
+            "ERROR"
+          ]
+        },
         "states": {
           "description": "The number of different states, only for `CHECKED`.",
           "type": [
@@ -1004,6 +1034,13 @@
           "type": "integer",
           "minimum": 0
         },
+        "lost": {
+          "description": "What the base version checks, and this version perhaps does not. A report of an earlier version does not contain this field.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "old_model": {
           "oneOf": [
             {
@@ -1055,6 +1092,149 @@
         }
       }
     },
+    "gate": {
+      "description": "The facts for the strict rules, and each reason of the decision. The plan and the results are in `subjects`.",
+      "type": "object",
+      "required": [
+        "integrity",
+        "comparison",
+        "approval",
+        "replay",
+        "findings"
+      ],
+      "properties": {
+        "integrity": {
+          "description": "`valid` only for a complete run about exactly the files of one commit.",
+          "enum": [
+            "valid",
+            "partial",
+            "incomplete",
+            "stale"
+          ]
+        },
+        "comparison": {
+          "description": "The summary of `comparison.items`.",
+          "enum": [
+            "unchanged",
+            "changed",
+            "weakened",
+            "bootstrap",
+            "unavailable"
+          ]
+        },
+        "approval": {
+          "description": "py-fv does not know an approval. A trusted program must add it.",
+          "enum": [
+            "none"
+          ]
+        },
+        "replay": {
+          "description": "What is known about the inputs for which the code and the model differ.",
+          "enum": [
+            "none",
+            "confirmed",
+            "unavailable",
+            "unstable"
+          ]
+        },
+        "findings": {
+          "description": "The most important one is the first, and its action is the decision.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/finding"
+          }
+        }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "required": [
+        "action",
+        "reason",
+        "detail",
+        "obligation"
+      ],
+      "properties": {
+        "action": {
+          "enum": [
+            "hold",
+            "investigate",
+            "repair",
+            "review",
+            "eligible"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "invalid_fact",
+            "invalid_plan",
+            "invalid_result",
+            "missing_result",
+            "unexpected_result",
+            "duplicate_result",
+            "not_checked",
+            "report_not_valid",
+            "base_unavailable",
+            "contradiction",
+            "unstable_replay",
+            "no_replay",
+            "failed_check",
+            "specification_changed_too",
+            "difference",
+            "needs_approval",
+            "passed",
+            "unchanged",
+            "approved"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "obligation": {
+          "description": "The method that the finding is about, or null if it is about the complete run.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/obligation"
+            }
+          ]
+        }
+      }
+    },
+    "obligation": {
+      "description": "One method that must succeed for one case or system.",
+      "type": "object",
+      "required": [
+        "project",
+        "kind",
+        "name",
+        "method"
+      ],
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "case",
+            "system"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "method": {
+          "enum": [
+            "prove",
+            "test",
+            "tlc"
+          ]
+        }
+      }
+    },
     "issue": {
       "description": "A reason for the exit code 2.",
       "type": "object",
@@ -1078,7 +1258,8 @@
             "invalid_input",
             "incomplete_replay",
             "not_saved",
-            "replay_unavailable"
+            "replay_unavailable",
+            "stale_checkout"
           ]
         },
         "message": {

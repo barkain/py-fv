@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from pyfv.config import Case
+from pyfv.facts import outcomes_of
 from pyfv.gate import (
     ACTIONS,
     APPROVALS,
@@ -381,23 +382,6 @@ def test_each_reason_has_an_action() -> None:
 # --- Real reports ----------------------------------------------------------------------------
 
 
-GOALS = {"proved": "PROVED", "refuted": "REFUTED", "open": "OPEN", "conflict": "CONFLICT"}
-
-
-def outcomes_of(result: dict[str, Any]) -> tuple[str, ...]:
-    """Return each cause of a failure. Only a complete list of proved goals is a success."""
-    if result["summary"] == "NOT TRANSLATABLE":
-        return ("UNSUPPORTED",)
-    if result["summary"] not in ("PROVED", "FAILED"):
-        return ("NOT_CHECKED",)
-    found = {GOALS.get(goal["status"], "ERROR") for goal in result["goals"]}
-    failures = tuple(sorted(found - {"PROVED"}))
-    is_complete = result["goal_count"] == len(result["goals"]) > 0
-    if not is_complete or (result["summary"] == "PROVED") != (not failures):
-        return ("ERROR",)  # the parts of the report do not fit together
-    return failures or ("PROVED",)
-
-
 def from_report(report: dict[str, Any]) -> Facts:
     """Take the facts from a JSON report with cases. A real adapter also needs the approved plan.
 
@@ -406,7 +390,7 @@ def from_report(report: dict[str, Any]) -> Facts:
     evidence = [
         Evidence(
             Obligation(subject["project"], subject["kind"], subject["name"], "prove"),
-            outcomes_of(subject["methods"]["prove"]),
+            outcomes_of("prove", subject["methods"]["prove"]),
         )
         for subject in report["subjects"]
     ]
@@ -485,7 +469,7 @@ def test_a_report_without_a_proof_is_not_a_proof(
 def test_a_report_with_parts_that_do_not_fit_together(change: dict[str, Any]) -> None:
     report = json.loads((REPORTS / "proved.json").read_text())
     result = report["subjects"][0]["methods"]["prove"]
-    assert outcomes_of(result) == ("PROVED",)
-    assert outcomes_of(result | change) in [("ERROR",), ("NOT_CHECKED",)]
+    assert outcomes_of("prove", result) == ("PROVED",)
+    assert outcomes_of("prove", result | change) in [("ERROR",), ("NOT_CHECKED",)]
     failed = [result["goals"][0] | {"status": "open"}, *result["goals"][1:]]
-    assert outcomes_of(result | {"goals": failed}) == ("ERROR",)
+    assert outcomes_of("prove", result | {"goals": failed}) == ("ERROR",)

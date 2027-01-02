@@ -314,6 +314,10 @@ The code and the model must be independent:
 
 A case can move to another project of the same repository. Then it looks new there. So the checker also compares the registrations of all other projects with the base version.
 
+Some changes make each later check weaker: the new version checks fewer functions, methods or inputs. The comparison names each such loss that it finds. For the inputs, each version describes the types of its model as a formula, and both solvers must prove that the new model permits each input of the old one. If this is not possible, the message says that it is not known. The list of these losses is not complete, for example for a changed rule. So a person must still read the complete change.
+
+The option [`--gate`](GATE.md) makes one decision for the project from all of these results. It reads only the data of the JSON report. It accepts only a complete run about exactly the files of one commit.
+
 ### 6.1 Concurrency
 
 A function model cannot describe interleavings. For these, a person writes a TLA+ specification of the system. The state transitions in it are not written by hand:
@@ -397,6 +401,7 @@ The checker imports the modules that it checks, so their top-level code runs. Wi
 | D17 | Generated tests have their own generator, and they do not use the translation. | Then an error in the translation cannot hide a difference. The generator is small, needs no other package, and gives the same inputs in each version of Python. |
 | D18 | A case says which methods it needs, and py-fv never changes a method. | A failed proof with 1000 equal samples is still a failed proof. If a project wants a weaker check, its registration must say it, and a person reviews this change. |
 | D19 | For a model without a proof, py-fv compares all files that it imports. If its text uses something outside these files and a fixed list of Python modules, a person must always look at it. | The proof knows the meaning of each line, and a test does not. An additional review is better than a wrong `MODEL UNCHANGED`. A run shows only some of the ways to use a file, and it depends on the inputs, their order and the folder. A text does not. |
+| D20 | The strict rules need their own option, `--gate`. They read only the data of the report, and a missing fact stops the change. | The usual exit codes stay the same. Each program can calculate the decision again. The command does not know who approved a change, so it never says that an approval exists. |
 
 D1 to D3 replace the design of draft v0.2, which used annotations in the code and specs in the language of each prover.
 

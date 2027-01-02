@@ -20,6 +20,7 @@ from pyfv.isolation import Untranslatable
 from pyfv.tla import (
     Result,
     check_system,
+    checked_by,
     generate,
     is_translated,
     java,
@@ -195,7 +196,9 @@ def test_error_is_found(
 ) -> None:
     result = run_example(tmp_path, make_module, file, old, new)
     assert not result.ok
-    assert message in "\n".join(result.details)
+    text = "\n".join(result.details)
+    assert message in text
+    assert result.outcome == ("VIOLATION" if "violated" in text else "ERROR")  # else TLC stopped
 
 
 ROW = """
@@ -320,7 +323,9 @@ def test_the_checked_formulas_must_use_the_python_model(
 def test_comments_in_the_settings(tmp_path: Path, make_module: MakeModule) -> None:
     settings = START + "INVARIANT \\* first\r\n  Known \\* second\r\n"
     result = check_rows(tmp_path, make_module, settings)
-    assert result == Result(True, "CHECKED (all 3 states)", states=3, checks_deadlock=True)
+    assert result == Result(
+        True, "CHECKED (all 3 states)", (), states=3, checks_deadlock=True, outcome="CHECKED"
+    )
 
 
 COUNTER = r"""---- MODULE Counter ----
@@ -444,7 +449,9 @@ def test_other_operators_of_tlc_are_allowed(tmp_path: Path, make_module: MakeMod
         /\\ SortSeq(<<2, 1>>, LAMBDA a, b : a < b) = <<1, 2>> /\\ BagIn(1, SetToBag({1})) /\\"""
     rows = rows.replace("Known ==", more)
     result = check_rows(tmp_path, make_module, START + "INVARIANT Known\n", rows)
-    assert result == Result(True, "CHECKED (all 3 states)", states=3, checks_deadlock=True)
+    assert result == Result(
+        True, "CHECKED (all 3 states)", (), states=3, checks_deadlock=True, outcome="CHECKED"
+    )
 
 
 INNER = """---- MODULE Inner ----
@@ -840,7 +847,41 @@ FINISHED = "Model checking completed. No error has been found.\n"
     ],
 )
 def test_unclear_output_is_never_a_pass(code: int, output: str) -> None:
-    assert not read_output(code, output).ok
+    result = read_output(code, output)
+    assert not result.ok and result.outcome != "CHECKED"
+
+
+@pytest.mark.parametrize(
+    ("code", "output", "outcome"),
+    [
+        (0, FINISHED + "5 distinct states found, 0 states left on queue.", "CHECKED"),
+        (0, FINISHED + "0 distinct states found, 0 states left on queue.", "ZERO_STATES"),
+        (
+            0,
+            f"Warning: a reason\n{FINISHED}5 distinct states found, 0 states left on queue.",
+            "WARNING",
+        ),
+        *((code, "Error: a reason", "VIOLATION") for code in (10, 11, 12, 13, 14)),
+        *(
+            (code, "Error: a reason", "ERROR")
+            for code in (0, 1, 75, 76, 77, 150, 151, 152, 153, 255)
+        ),
+    ],
+)
+def test_the_cause_is_a_fixed_value(code: int, output: str, outcome: str) -> None:
+    assert read_output(code, output).outcome == outcome
+
+
+def test_what_a_configuration_checks(tmp_path: Path) -> None:
+    system, file = System("Rows.tla", {"Valid": "target"}), tmp_path / "Rows.cfg"
+    file.write_text("INVARIANT A\nINVARIANTS B\nPROPERTY C\nPROPERTIES D E\nCHECK_DEADLOCK FALSE\n")
+    assert checked_by(tmp_path, system) == {*"ABCDE"}
+    file.write_text("INVARIANT A\n")
+    assert checked_by(tmp_path, system) == {"A", "possible deadlocks"}
+    file.write_text("INVARIANT deadlocks\nCHECK_DEADLOCK FALSE\n")  # only a name
+    assert checked_by(tmp_path, system) == {"deadlocks"}
+    file.write_text("SYMMETRY A\n")  # the check of this version fails
+    assert checked_by(tmp_path, system) == set()
 
 
 LOOP = """
@@ -966,7 +1007,9 @@ def test_an_operator_without_parameters(tmp_path: Path, make_module: MakeModule)
     (tmp_path / "Rows.cfg").write_text(START + "INVARIANT Known\n")
     limit = make_module("def limit() -> int:\n    return 4\n").limit
     result = check_model(tmp_path, System("Rows.tla", {"Valid": "target"}), lambda _: limit)
-    assert result == Result(True, "CHECKED (all 4 states)", states=4, checks_deadlock=True)
+    assert result == Result(
+        True, "CHECKED (all 4 states)", (), states=4, checks_deadlock=True, outcome="CHECKED"
+    )
 
 
 def test_a_parameter_with_the_name_none(make_module: MakeModule) -> None:

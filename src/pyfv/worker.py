@@ -50,6 +50,7 @@ from pyfv.dependencies import imported_with, is_from_library, uses_outside
 from pyfv.git import environment
 from pyfv.isolation import Untranslatable, one_proof
 from pyfv.limits import limit_resources, limits_for, run_limited
+from pyfv.permits import Permitted, permitted_by
 from pyfv.plain import Changes, Entries, Run, compile_each_source, flush
 from pyfv.proving import Translation, fields_of, goals_for, parameters_of, translation_of
 from pyfv.snapshot import (
@@ -89,6 +90,7 @@ class Specification:
     files_of_code: Snapshot = field(default_factory=dict)  # also its types and helpers
     installed: tuple[str, ...] = ()  # models and rules that are not files of the repository
     outside: tuple[str, ...] = ()  # what a model without a proof uses, and what is not in `files`
+    permitted: Permitted | None = None  # the inputs of the model. None if py-fv cannot read them
 
 
 type Described = dict[str, Specification]
@@ -783,6 +785,10 @@ def description_of(
         with suppress(Untranslatable), one_proof() as proof:
             modules_of_code = proof.modules
             problem_of(code)
+    permitted = None
+    if code and problem is None:
+        with suppress(Exception):  # then a person must compare the types
+            permitted = permitted_by(references[0])
     file = file_of(tree, module_of(code)) if code else None
     places = {reference: file_of(tree, module_of(reference)) for reference in references}
     installed = {name: file for name, file in places.items() if not file or file.is_installed}
@@ -793,6 +799,7 @@ def description_of(
         files_of_code=files_of_code(tree, modules_of_code),
         installed=tuple(f"{name} in {file and file.path}" for name, file in installed.items()),
         outside=used_outside,
+        permitted=permitted,
     )
 
 

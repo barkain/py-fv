@@ -209,11 +209,14 @@ STOPPED = top(complete=False, issues=[ISSUE], exit_code=2, next_action="hold")
 UNKNOWN = {"z3": "no answer", "cvc5": "refuted"}
 NO_VALUES = witness(**NO_INPUT)
 ITEM: Json = {"kind": "case", "name": "f", "summary": "MODEL CHANGED", "needs_approval": True}
-ITEM |= {"details": ["reference.py"], "omitted_details": 0, "old_model": None}
+ITEM |= {"details": ["reference.py"], "omitted_details": 0, "lost": [], "old_model": None}
 COMPARED: Json = {"status": "changed", "commit": "0" * 40, "needs_approval": True, "items": [ITEM]}
 REPLAY = {"prove": {"summary": "NOT RUN"}, "replay": {"summary": "SAME RESULTS"}}
 DETAILS: Json = {"details": [], "omitted_details": 0}
-CHECKED = several(as_system("CHECKED", states=1, checks_deadlock=True, **DETAILS), option(tla=True))
+CHECKED = several(
+    as_system("CHECKED", outcome="CHECKED", states=1, checks_deadlock=True, **DETAILS),
+    option(tla=True),
+)
 FINGERPRINTS = {"specification": HASH, "program": None}
 
 INVALID: dict[str, Change] = {

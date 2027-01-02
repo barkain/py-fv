@@ -27,7 +27,7 @@ Read the fields in this order:
 1. **`schema_version`** must be `1`. Reject another version.
 2. **`exit_code`** is the same as the exit code of the process. `0` is the only success.
 3. **`complete`** is `false` if a selected check has no result, or if the comparison did not run. `issues` gives the reason.
-4. **`scope`** is `local` if the run included each registered case and system. It is `partial` if `--only` left out a case or a system, and also if a system was skipped because `--tla` is missing. So `--only` can also give `local`, if it selects everything. It is `replay` if the run used `--replay`. Such a run proves nothing.
+4. **`scope`** is `local` if the run included each registered case and system. It is `partial` if `--only` left out a case or a system, and also if a system was skipped because `--tla` is missing. So `--only` can also give `local`, if it selects everything. It is `replay` if the run used `--replay`. Such a run proves nothing. It is `gate` if the run used [`--gate`](GATE.md). Such a run always includes everything that is registered.
 5. **`subjects`** contains each selected case and system with its result.
 6. **`comparison`** contains the result of `--base`. It is `null` without this option.
 
@@ -47,8 +47,10 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 | Did the specification change? | `comparison.status` is `changed`. |
 | Must a person approve this change? | `comparison.needs_approval` is `true`. This does not depend on `--accept-model-changes`. A new case changes the specification, but does not need an approval. |
 | Does the new code agree with the old model? | `old_model.agrees` in `comparison.items`: `true`, `false`, or `null` if this is not certain. It does not replace the approval. |
+| What does this version not check any more? | `lost` in `comparison.items`. See [the messages](GATE.md#a-weaker-check). |
+| Why did TLC fail? | `methods.tlc.outcome` is a fixed value, for example `VIOLATION`. |
 
-`next_action` is a suggestion:
+`next_action` is a suggestion. With `--gate`, it is the [action of the strict rules](GATE.md#order-of-the-rules). Without this option, it is one of these:
 
 | Value | Meaning |
 | --- | --- |
@@ -57,6 +59,40 @@ A report can contain a failed proof, a changed model and an issue at the same ti
 | `investigate` | A check failed. |
 | `review` | A person must approve a changed specification. |
 | `hold` | The check could not run completely. |
+
+## The decision of the strict rules
+
+`gate` is `null` without the option [`--gate`](GATE.md). With it, `gate` contains the facts and the reasons. This is the end of a report for a case with a smaller type:
+
+```json
+"gate": {
+  "integrity": "valid",
+  "comparison": "weakened",
+  "approval": "none",
+  "replay": "none",
+  "findings": [
+    {
+      "action": "review",
+      "reason": "needs_approval",
+      "detail": "the comparison is weakened, and the approval is none",
+      "obligation": null
+    },
+    {
+      "action": "eligible",
+      "reason": "passed",
+      "detail": "the outcome is PROVED",
+      "obligation": {"project": ".", "kind": "case", "name": "billing", "method": "prove"}
+    }
+  ]
+},
+"next_action": "review",
+"exit_code": 3
+```
+
+- **The first finding decides.** The other findings stay in the list.
+- **The facts come only from the other parts of the report.** So a program can calculate them again, and compare.
+- **`run.head` is the commit**, and `run.dirty` must be `false`. Without `--gate`, both are `null`, and the runner can add them.
+- **`project` is the path from the root of the repository.** Without `--gate`, it is the path in the command.
 
 ## The witness of a failed goal
 
@@ -131,6 +167,7 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 | `not_tested` | The generated tests of a case are not complete. `findings` contains the reason. |
 | `tool_error` | TLC cannot run, for example because Java is missing. Or the generated tests cannot start, for example on Windows. Or py-fv stopped, because it has a mistake: then the message starts with `py-fv stopped`. |
 | `base_unavailable` | The comparison with `--base` is not possible. |
+| `stale_checkout` | The folder does not have exactly the files of one commit, or they changed during the check. Only with [`--gate`](GATE.md#one-commit). |
 | `nothing_checked` | No selected case or system was checked. Or the path after `--replay` has no input for the case. |
 | `invalid_input` | A file after `--replay` does not exist or is not valid. Or its functions do not belong to its hashes or to its case. Or a report contradicts the present program: it has other goals, an input does not break its goal, an input breaks a proved goal, or another report refutes it. Or two files contradict each other. Or a file about the present model has arguments or result fields that this model cannot have. Or a saved input names a goal that did not fail for its arguments. |
 | `incomplete_replay` | At least one input is `stale` or `failed`. |
@@ -139,8 +176,8 @@ An issue always gives the exit code 2. The results before the issue stay in the 
 
 ## Limits of version 1
 
-- **The report is not a permission to merge.** A program can write any JSON file. A CI system must run py-fv itself, and decide with its own rules. [GATE.md](GATE.md) describes strict rules for this, but the command does not use them yet.
-- **The report does not name the checked commit.** `head` and `dirty` are always `null`. The runner knows them, and must add them.
+- **The report is not a permission to merge.** A program can write any JSON file. A CI system must run py-fv itself, and decide with its own rules. [GATE.md](GATE.md) describes strict rules for this.
+- **The report does not always name the checked commit.** Without `--gate`, `head` and `dirty` are `null`. The runner knows them, and must add them.
 - **`display_values` are texts for a person.** They are not Python code, so do not evaluate them. They can also be incomplete or empty. A program must use `witness`.
 - **`witness` supports only `int` and `bool` now.** A parameter with a `Literal`, a dataclass or a tuple gives `incomplete`.
 - **`old_model.agrees` is `null` in many cases.** It is `false` only if a goal about the results is refuted outside a loop. It is also `null` if the check used an old file for the new code. `message` and `prove` contain the details.

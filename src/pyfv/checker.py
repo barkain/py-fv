@@ -19,7 +19,7 @@ from subprocess import SubprocessError
 from pyfv.base import StateError, in_repository, translate_and_compare
 from pyfv.config import PROVE, TEST, Case, ProgramError, System, read_cases, read_systems
 from pyfv.evaluation import EvaluationError
-from pyfv.git import GitError
+from pyfv.git import GitError, checkout_of
 from pyfv.inputs import Found, InputError, check_reports, read_inputs
 from pyfv.limits import SECONDS
 from pyfv.proving import decide
@@ -33,6 +33,7 @@ from pyfv.reporting import (
     as_json,
     lines_of,
     lines_of_comparison,
+    lines_of_decision,
     one_block,
     printable,
 )
@@ -44,8 +45,11 @@ from pyfv.worker import Answer, Identity, Registered, run
 EXIT_CODES = (
     "Exit codes: 0 = each required proof and test succeeds, 1 = one of them fails, 2 = the check "
     "is not complete, 3 = a person must approve a changed specification. With --replay: 0 = the "
-    "results are equal for all inputs, 1 = they are not, 2 = an input has no result."
+    "results are equal for all inputs, 1 = they are not, 2 = an input has no result. With --gate, "
+    "a new case or system also gives 3, and each missing part gives 2."
 )
+
+MOST_NAMES = 10  # the files in one message
 
 type Show = Callable[[list[str]], None]
 
@@ -98,9 +102,38 @@ def check(found: Run, search_path: list[str], options_of_python: list[str], show
         issues.append(problem)
     if issues:
         raise Stop(*issues)
-    needs_approval = found.exit_code == 3
+    needs_approval = found.needs_approval and not options.accepts_changes
     if not needs_approval and not any(subject.results for subject in found.subjects):
         raise Stop(Issue("nothing_checked", "Nothing was checked"))
+
+
+def check_commit(
+    found: Run, search_path: list[str], options_of_python: list[str], show: Show
+) -> None:
+    """Check exactly the files of one commit, for the strict rules."""
+    project, issues = Path(found.options.project).absolute(), list[Issue]()
+    select(found, project)
+    try:
+        before = checkout_of(project)
+        found.head, found.place = before.head, before.place
+        if before.changes:
+            found.is_dirty = True
+            names = ", ".join(before.changes[:MOST_NAMES])
+            message = f"These files are not the ones of the commit {before.head[:7]}: {names}"
+            raise Stop(Issue("stale_checkout", message))
+        try:
+            check(found, search_path, options_of_python, show)
+        except Stop as stop:
+            issues += stop.issues
+        found.is_dirty = checkout_of(project) != before
+    except (GitError, OSError) as error:
+        message = f"Cannot compare with {found.options.base}: {error}"
+        raise Stop(*issues, Issue("base_unavailable", message)) from error
+    if found.is_dirty:
+        message = "The commit or a file of the repository changed during the check"
+        issues.append(Issue("stale_checkout", message))
+    if issues:
+        raise Stop(*issues)
 
 
 def check_replay(
@@ -301,7 +334,20 @@ def main(argv: list[str], search_path: list[str], options_of_python: list[str]) 
     parser.add_argument(
         "--save", metavar="FOLDER", help="save each input for which --replay finds a difference"
     )
+    parser.add_argument(
+        "--gate",
+        action="store_true",
+        help="use the strict rules for a protected CI job. It needs --base and a clean checkout",
+    )
     options = parser.parse_args(argv)
+    if options.gate and options.base is None:
+        parser.error("--gate compares the models with the approved version, so it needs --base REF")
+    if options.gate and (
+        options.only is not None or options.accept_model_changes or options.replay is not None
+    ):
+        parser.error(
+            "--gate checks everything. Use it without --only, --accept-model-changes and --replay"
+        )
     if options.replay is not None and options.only is None:
         parser.error("--replay runs the functions of the project, so it needs --only NAME")
     if options.replay is not None and (
@@ -321,11 +367,13 @@ def main(argv: list[str], search_path: list[str], options_of_python: list[str]) 
             accepts_changes=options.accept_model_changes,
             replay=options.replay,
             save=options.save,
+            gate=options.gate,
         )
     )
     is_text = options.format == "text"
     try:
         work = check if options.replay is None else check_replay
+        work = check_commit if options.gate else work
         work(found, search_path, options_of_python, show_text if is_text else lambda _: None)
     except Stop as stop:
         found.issues += stop.issues
@@ -336,4 +384,6 @@ def main(argv: list[str], search_path: list[str], options_of_python: list[str]) 
         found.issues.append(Issue("tool_error", f"py-fv stopped: {type(error).__name__}: {error}"))
     if not is_text:
         print(as_json(found), flush=True)
+    elif decision := found.decision:
+        show_text(lines_of_decision(decision))
     return found.exit_code

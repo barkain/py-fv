@@ -17,7 +17,8 @@
       "base": "HEAD",
       "accept_model_changes": false,
       "replay": null,
-      "save": null
+      "save": null,
+      "gate": false
     },
     "head": null,
     "dirty": null
@@ -105,6 +106,7 @@
         "needs_approval": false,
         "details": [],
         "omitted_details": 0,
+        "lost": [],
         "old_model": null
       },
       {
@@ -116,6 +118,7 @@
           "models/billing.py"
         ],
         "omitted_details": 0,
+        "lost": [],
         "old_model": {
           "agrees": true,
           "message": "The new code agrees with the old specification.",
@@ -179,6 +182,7 @@
         "needs_approval": false,
         "details": [],
         "omitted_details": 0,
+        "lost": [],
         "old_model": null
       },
       {
@@ -188,6 +192,7 @@
         "needs_approval": false,
         "details": [],
         "omitted_details": 0,
+        "lost": [],
         "old_model": null
       },
       {
@@ -197,11 +202,13 @@
         "needs_approval": false,
         "details": [],
         "omitted_details": 0,
+        "lost": [],
         "old_model": null
       }
     ]
   },
   "issues": [],
+  "gate": null,
   "next_action": "review",
   "exit_code": 3
 }

@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "scope": "replay",
+  "complete": true,
+  "run": {
+    "versions": {
+      "python": "3.13.18",
+      "tlc": "1.7.4",
+      "pyfv": "0.1.0",
+      "z3": "5.5.0.0",
+      "cvc5": "1.5.0"
+    },
+    "project": "examples",
+    "options": {
+      "only": "billing",
+      "tla": false,
+      "base": null,
+      "accept_model_changes": false,
+      "replay": "failed.json",
+      "save": "regressions"
+    },
+    "head": null,
+    "dirty": null
+  },
+  "subjects": [
+    {
+      "project": "examples",
+      "kind": "case",
+      "name": "billing",
+      "references": {
+        "code": "shop.billing:additional_charge",
+        "model": "models.billing:additional_charge",
+        "rules": null
+      },
+      "required": [
+        "prove"
+      ],
+      "methods": {
+        "prove": {
+          "summary": "NOT RUN"
+        },
+        "replay": {
+          "summary": "DIFFERENT RESULTS",
+          "confirmation": "confirmed",
+          "reports": [
+            {
+              "file": "failed.json",
+              "sha256": "ed2ee048e7c1901ccd01579706ea5e3b323de32dc822af37672796ab7305eec8"
+            }
+          ],
+          "inputs": [
+            {
+              "file": "failed.json",
+              "goal": "result equals the model",
+              "outcome": "different",
+              "reason": null,
+              "confirms_goal": true,
+              "arguments": [
+                {
+                  "name": "price",
+                  "kind": "positional_or_keyword",
+                  "type": "int",
+                  "value": "2"
+                },
+                {
+                  "name": "paid",
+                  "kind": "positional_or_keyword",
+                  "type": "int",
+                  "value": "1"
+                }
+              ],
+              "model": {
+                "returned": {
+                  "type": "int",
+                  "value": "1"
+                }
+              },
+              "code": {
+                "returned": {
+                  "type": "int",
+                  "value": "2"
+                }
+              },
+              "saved_as": "regressions/billing-615d673f1a9b23cc.json"
+            }
+          ],
+          "unused_inputs": []
+        }
+      },
+      "fingerprints": {
+        "specification": "251a1f887c36aad6de3b1e94dfe13937b014fc3648bb69706c27b7039889764e",
+        "program": "5ada69d817edcb02dd6d33e747401dda0340f40ee7746ef154e6c596c17bf0d9"
+      }
+    }
+  ],
+  "comparison": null,
+  "issues": [],
+  "next_action": "investigate",
+  "exit_code": 1
+}

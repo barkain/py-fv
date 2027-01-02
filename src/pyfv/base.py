@@ -13,7 +13,7 @@ versions before any production code can change what they mean.
 import os
 import shutil
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
@@ -30,9 +30,10 @@ from pyfv.git import (
     link_other_files,
     reason_against,
 )
+from pyfv.permits import lost_inputs
 from pyfv.proving import Report, decide
 from pyfv.snapshot import MISSING, File, Snapshot, Tree, fingerprint
-from pyfv.tla import spec_files
+from pyfv.tla import checked_by, spec_files
 from pyfv.worker import (
     Answer,
     Described,
@@ -68,9 +69,23 @@ class Summary(StrEnum):
         return self in (Summary.MODEL_UNCHANGED, Summary.SPECIFICATION_UNCHANGED)
 
     @property
+    def is_new(self) -> bool:
+        return self in (Summary.NEW_CASE, Summary.NEW_SYSTEM)
+
+    @property
+    def is_compared(self) -> bool:
+        """Return False if nobody knows what changed."""
+        return "NOT COMPARED" not in self and self is not Summary.MODEL_DEPENDS_ON_THE_CODE
+
+    @property
+    def loses_all(self) -> bool:
+        """Return True if this version does not check something at all any more."""
+        return self.endswith("REMOVED")
+
+    @property
     def needs_approval(self) -> bool:
         """Return True for each change. The base version has nothing to compare with a new case."""
-        return not self.is_unchanged and self not in (Summary.NEW_CASE, Summary.NEW_SYSTEM)
+        return not self.is_unchanged and not self.is_new
 
     @property
     def is_present(self) -> bool:
@@ -113,9 +128,10 @@ class Comparison:
     summary: Summary
     details: tuple[str, ...] = ()
     old_model: OldModel | None = None
+    lost: tuple[str, ...] = ()  # what the base version checks, and this version perhaps does not
 
     def lines(self) -> list[str]:
-        lines = [*self.details]
+        lines = [*self.details, *self.lost]
         if self.old_model:
             lines.append(self.old_model.message)
             report = self.old_model.report
@@ -281,11 +297,12 @@ def other_projects(base: Tree, tree: Tree, *, is_new: bool) -> list[Comparison]:
         if any(old) and not any(new):
             found.append(Comparison(str(folder), Summary.PROJECT_REMOVED, details))
         elif is_new:
-            cases = [name for name, case in old[0].items() if new[0].get(name) != case]
-            systems = [name for name, system in old[1].items() if new[1].get(name) != system]
+            changed = lost_in_another_project(old, new)
             found += [
-                Comparison(f"{folder}: {name}", Summary.CHANGED_IN_ANOTHER_PROJECT, details)
-                for name in (*cases, *systems)
+                Comparison(
+                    f"{folder}: {name}", Summary.CHANGED_IN_ANOTHER_PROJECT, details, lost=lost
+                )
+                for name, lost in changed
             ]
     return found
 
@@ -324,7 +341,9 @@ def compare_system(
     changes += [earlier.problem] if earlier.problem else []
     if not changes:
         return Comparison(name, Summary.SPECIFICATION_UNCHANGED)
-    return Comparison(name, Summary.SPECIFICATION_CHANGED, tuple(changes))
+    settings = not_checked(checked_by(base.tree.project, old) - checked_by(tree.project, new))
+    lost = (*lost_by_system(old, new), *settings)
+    return Comparison(name, Summary.SPECIFICATION_CHANGED, tuple(changes), lost=lost)
 
 
 def tla_files(tree: Tree, system: System) -> Snapshot:
@@ -375,7 +394,8 @@ def compare_case(
         summary = Summary.MODEL_NOT_COMPARED
     elif changes and summary is Summary.MODEL_UNCHANGED:
         summary = Summary.MODEL_CHANGED
-    return replace(found, summary=summary, details=(*found.details, *outside, *changes))
+    lost = (*found.lost, *(lost_by_case(old, new) if old else ()))
+    return replace(found, summary=summary, details=(*found.details, *outside, *changes), lost=lost)
 
 
 def compare_model(
@@ -412,18 +432,18 @@ def compare_model(
         changes.append("The old model needs files that are not in the base version.")
     elif old.code == new.code and PROVE in new.require and is_same_way:
         old_model = check_old_model(name, old, earlier.files, after, base, tree)
-    return Comparison(name, Summary.MODEL_CHANGED, tuple(changes), old_model)
+    lost = lost_inputs(earlier.permitted, after.permitted)
+    return Comparison(
+        name, Summary.MODEL_CHANGED, tuple(changes), old_model, () if lost is None else (lost,)
+    )
 
 
 def changed_requirement(old: Case, new: Case) -> list[str]:
-    """Describe each change of the methods and of the plan, and what the new version loses."""
-    names = {PROVE: "a proof", TEST: "generated tests"}
+    """Describe each change of the methods and of the plan."""
     changes = []
     if old.require != new.require:
         before, after = (", ".join(case.require) for case in (old, new))
         changes.append(f"registration: require = {after} (before: {before})")
-        lost = [names[method] for method in old.require if method not in new.require]
-        changes += [f"This version does not require {what} any more" for what in lost]
     if old.testing and new.testing:
         plan, present = asdict(old.testing), asdict(new.testing)
         changes += [
@@ -431,9 +451,45 @@ def changed_requirement(old: Case, new: Case) -> list[str]:
             for name, value in present.items()
             if value != plan[name]
         ]
-        if present["samples"] < plan["samples"]:
-            changes.append("This version requires fewer inputs")
     return changes
+
+
+def lost_in_another_project(old: Registered, new: Registered) -> list[tuple[str, tuple[str, ...]]]:
+    """Return each case and each system that is different there now, and what it lost."""
+    gone = ("That project does not check it any more",)
+    (cases, systems), (new_cases, new_systems) = old, new
+    found = [
+        (name, lost_by_case(case, new_cases[name]) if name in new_cases else gone)
+        for name, case in cases.items()
+        if new_cases.get(name) != case
+    ]
+    return found + [
+        (name, lost_by_system(system, new_systems[name]) if name in new_systems else gone)
+        for name, system in systems.items()
+        if new_systems.get(name) != system
+    ]
+
+
+def lost_by_case(old: Case, new: Case) -> tuple[str, ...]:
+    """Describe what the registration of the base version checks, and the new one does not."""
+    names = {PROVE: "a proof", TEST: "generated tests"}
+    lost = [names[method] for method in old.require if method not in new.require]
+    lines = [f"This version does not require {what} any more" for what in lost]
+    lines += not_checked({old.code} - {new.code})
+    lines += not_checked({old.rules} - {new.rules, None})
+    if old.testing and new.testing and new.testing.samples < old.testing.samples:
+        lines.append("This version requires fewer inputs")
+    return tuple(lines)
+
+
+def lost_by_system(old: System, new: System) -> tuple[str, ...]:
+    return not_checked(old.operators.keys() - new.operators.keys())
+
+
+def not_checked(names: Iterable[str | None]) -> tuple[str, ...]:
+    return tuple(
+        f"This version does not check {name} any more" for name in sorted(filter(None, names))
+    )
 
 
 def changed_files(before: Snapshot, after: Snapshot) -> dict[str, str]:
