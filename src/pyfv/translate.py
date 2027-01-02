@@ -5,11 +5,10 @@ subset raises `Untranslatable`, so unsupported code can never pass by accident.
 """
 
 import ast
-import dataclasses
 import typing
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -18,7 +17,7 @@ from annotated_types import Ge, Gt, Le, Lt
 
 from pyfv.annotations import field_types, function_types, is_record, item_type, signature
 from pyfv.constants import Constant, is_global, read_constant
-from pyfv.isolation import Untranslatable, state
+from pyfv.isolation import Untranslatable, count_steps, state
 from pyfv.source import (
     Module,
     class_asserts,
@@ -96,6 +95,10 @@ class Outcome:
     conditions: tuple[Term, ...] = ()
 
 
+# The value of a name that has a value only on some paths. In Python, a use of it can be an error.
+MISSING = object()
+
+
 @dataclass(frozen=True, slots=True)
 class Loop:
     """A function of the form: setup, one `for` over a tuple parameter, finish."""
@@ -165,6 +168,7 @@ def fresh(tp: Any, name: str) -> Value:
     """Create a symbolic value that stands for every value of a type."""
     if is_record(tp):
         return Record(tp, {k: fresh(h, f"{name}.{k}") for k, h in field_types(tp).items()})
+    count_steps()
     return z3.Const(symbol_of(name), sort_of(tp))
 
 
@@ -199,7 +203,7 @@ def rules_of(tp: Any, value: Value) -> list[Rule]:
         if not isinstance(value, Record) or value.cls is not tp:
             raise Untranslatable(f"expected a {tp.__name__}")
         rules = [
-            dataclasses.replace(rule, name=f"{key}.{rule.name}" if rule.name else key)
+            replace(rule, name=f"{key}.{rule.name}" if rule.name else key)
             for key, hint in field_types(tp).items()
             for rule in rules_of(hint, value.fields[key])
         ]
@@ -253,7 +257,7 @@ def choose(condition: Term, a: Value, b: Value) -> Value:
         return Record(a.cls, {k: choose(condition, a.fields[k], b.fields[k]) for k in a.fields})
     if isinstance(a, Record) or isinstance(b, Record) or a.sort() != b.sort():
         raise Untranslatable("two branches give values of different types")
-    return z3.If(condition, a, b)
+    return a if a.eq(b) else z3.If(condition, a, b)
 
 
 def shape(value: Value) -> Any:
@@ -266,8 +270,31 @@ def shape(value: Value) -> Any:
 def merge(paths: list[tuple[tuple[Term, ...], Value]]) -> Value:
     result = paths[-1][1]
     for conditions, value in reversed(paths[:-1]):
-        result = choose(z3.And(*conditions), value, result)
+        result = choose(all_of(conditions), value, result)
     return result
+
+
+def all_of(conditions: tuple[Term, ...]) -> Term:
+    return conditions[0] if len(conditions) == 1 else z3.And(*conditions)
+
+
+def join(paths: list[Outcome], *, is_everything: bool) -> list[Outcome]:
+    """Make one path from all paths that continue, so the rest of the function runs one time.
+
+    Without this, each `if` makes the work two times longer. Names with different types need
+    separate paths.
+    """
+    if len(paths) < 2:
+        return paths
+    env: Env = dict.fromkeys((name for path in paths for name in path.env), MISSING)
+    names = [n for n in env if all(path.env.get(n, MISSING) is not MISSING for path in paths)]
+    first, *others = [[shape(path.env[name]) for name in names] for path in paths]
+    if any(other != first for other in others):
+        return paths
+    env |= {n: merge([(path.conditions, path.env[n]) for path in paths]) for n in names}
+    # If these are all paths, then the condition of one of them is always true.
+    reached = () if is_everything else (z3.Or(*[all_of(path.conditions) for path in paths]),)
+    return [Outcome("next", env, None, reached)]
 
 
 @dataclass(slots=True)
@@ -327,6 +354,7 @@ class Translator:
         This is sound because a case passes only if every goal is proved.
         """
         known = (*self.premises, *self.claimed)
+        count_steps(len(known))
         if any(claim.eq(other) for other in known):
             return
         goal = Goal(name, where, known, claim, origin, self.is_inside_loop, is_result, path)
@@ -341,6 +369,7 @@ class Translator:
     # Expressions
 
     def expr(self, node: ast.expr, env: Env, module: Module) -> Value:
+        count_steps()
         try:
             return self._expr(node, env, module)
         except z3.Z3Exception as error:
@@ -363,6 +392,8 @@ class Translator:
             case ast.Constant(value=int() | str() as constant):
                 return constant_term(constant)
             case ast.Name(id=name) if name in env:
+                if env[name] is MISSING:
+                    raise reject(node, module, "this name has no value on one path")
                 return env[name]
             case ast.Name() | ast.Attribute() if is_global(node, module):
                 return constant_term(read_constant(node, module))
@@ -456,7 +487,7 @@ class Translator:
     # Statements
 
     def block(self, body: list[ast.stmt], env: Env, module: Module) -> list[Outcome]:
-        """Run statements and return one outcome for each path."""
+        """Run statements and return the paths. Together, their conditions contain each case."""
         if not body:
             return [Outcome("next", env, None)]
         node, rest = body[0], body[1:]
@@ -470,31 +501,42 @@ class Translator:
                 total = ast.copy_location(ast.BinOp(current, op, value), node)
                 return self.block(rest, {**env, name: self.expr(total, env, module)}, module)
             case ast.If(test=test, body=then, orelse=orelse):
-                condition = self.truth(test, env, module)
-                return [
-                    outcome
-                    for choice, branch in ((condition, then), (z3.Not(condition), orelse))
-                    for outcome in self._branch(choice, branch, rest, env, module)
-                ]
+                branches = self._branches(
+                    self.truth(test, env, module), (then, orelse), env, module
+                )
+                return self._after(*branches, rest, module)
             case ast.Continue():
                 return [Outcome("continue", env, None)]
             case ast.Return(value=ast.expr() as value):
                 return [Outcome("return", env, self.expr(value, env, module))]
         raise reject(node, module, "this statement is not supported here")
 
-    def _branch(
-        self, choice: Term, branch: list[ast.stmt], rest: list[ast.stmt], env: Env, module: Module
-    ) -> Iterator[Outcome]:
-        with self.assuming(choice):
-            for end in self.block(branch, env, module):
-                conditions = (choice, *end.conditions)
-                if end.kind != "next":
-                    yield Outcome(end.kind, end.env, end.value, conditions)
-                    continue
-                with self.assuming(*end.conditions):
-                    tails = self.block(rest, end.env, module)
-                for tail in tails:
-                    yield Outcome(tail.kind, tail.env, tail.value, conditions + tail.conditions)
+    def _branches(
+        self, condition: Term, bodies: tuple[list[ast.stmt], ...], env: Env, module: Module
+    ) -> tuple[list[Outcome], list[Term]]:
+        """Run the two branches of an `if`. Return their paths, and what their goals say."""
+        ends, claims = list[Outcome](), list[Term]()
+        for choice, body in zip((condition, z3.Not(condition)), bodies, strict=True):
+            with self.assuming(choice):
+                before = len(self.claimed)
+                for end in self.block(body, env, module):
+                    ends.append(replace(end, conditions=(choice, *end.conditions)))
+                claims += [z3.Implies(choice, claim) for claim in self.claimed[before:]]
+        return ends, claims
+
+    def _after(
+        self, ends: list[Outcome], claims: list[Term], rest: list[ast.stmt], module: Module
+    ) -> list[Outcome]:
+        """Run the statements after an `if`, and return all complete paths."""
+        complete = [end for end in ends if end.kind != "next"]
+        for path in join([end for end in ends if end.kind == "next"], is_everything=not complete):
+            with self.assuming(*path.conditions):
+                self.claimed += claims
+                tails = self.block(rest, path.env, module)
+            complete += [
+                replace(tail, conditions=(*path.conditions, *tail.conditions)) for tail in tails
+            ]
+        return complete
 
     def returned(self, function: Any, body: list[ast.stmt], env: Env) -> Value:
         outcomes = self.block(body, env, Module(function.__module__).inside(function))
@@ -545,7 +587,8 @@ class Translator:
 
         before = self.block(node.body[:index], env, module)
         if len(before) != 1 or before[0].kind != "next":
-            raise reject(loop, module, "no branches are supported before the loop")
+            reason = "before the loop, a name has two types, or a path stops"
+            raise reject(loop, module, reason)
         setup = before[0].env
         if item in setup or iterable in setup:
             raise reject(loop, module, "a loop name is also used for another value")
@@ -557,7 +600,7 @@ class Translator:
         }
         if item in written:
             raise reject(loop, module, "the loop body changes the loop variable")
-        carried = [name for name in setup if name in written]
+        carried = [name for name in setup if name in written and setup[name] is not MISSING]
 
         def step(state: Env, value: Value) -> Env:
             ends = self.block(loop.body, {**setup, **state, item: value}, module)
