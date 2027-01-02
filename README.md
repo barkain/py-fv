@@ -195,7 +195,7 @@ You must have [uv](https://docs.astral.sh/uv/) and Python 3.12 or later.
    The result is:
 
    ```
-   checkout: PROVED (41/41 goals)
+   checkout: PROVED (35/35 goals)
    billing: PROVED (3/3 goals)
    job: PROVED (70/70 goals)
    job_queue: NOT CHECKED (use --tla)

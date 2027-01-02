@@ -1028,7 +1028,7 @@ def test_an_operator_without_parameters(tmp_path: Path, make_module: MakeModule)
     assert result == Result(True, "CHECKED (all 4 states)", states=4, checks_deadlock=True)
 
 
-COUNTER = """---- MODULE Rows ----
+DEEP = """---- MODULE Rows ----
 EXTENDS Integers, RowsPython
 VARIABLES x, y
 Init == x = 0 /\\ y = Step(0)
@@ -1047,7 +1047,7 @@ def test_a_model_with_many_branches(
     """Each branch uses the one before it. So the text is not long, but it is deep."""
     ifs = "".join(f"    if x > {i}:\n        y += 1\n" for i in range(200))
     step = make_module(f"def step(x: int) -> int:\n    y = 0\n{ifs}    return y\n").step
-    (tmp_path / "Rows.tla").write_text(COUNTER.replace("LONG", " + 1 - 1" * long))
+    (tmp_path / "Rows.tla").write_text(DEEP.replace("LONG", " + 1 - 1" * long))
     (tmp_path / "Rows.cfg").write_text("SPECIFICATION Spec\nINVARIANT Same\nPROPERTY Later\n")
     result = check_model(tmp_path, System("Rows.tla", {"Step": "target"}), lambda _: step)
     assert result.summary == expected, result
